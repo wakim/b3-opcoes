@@ -73,6 +73,8 @@ MAX_LIMIT = 40
 DEFAULT_TICKERS = ("PETR4", "VALE3", "BOVA11", "B3SA3", "ITUB4")
 DEFAULT_OUTPUT_ROOT = Path("/data/bench")
 PAUSE_SECONDS = 1.5
+FILL_ATTEMPTS = 4
+FILL_SETTLE_MS = 1_000
 
 SELECTORS = {
     "spot": 'input[id$="-spot"]',
@@ -484,8 +486,9 @@ def challenge_text(page: Page) -> str | None:
     return None
 
 
-def fill_calculator(page: Page, inputs: dict[str, Any]) -> None:
-    """Seleciona Dias úteis e o lado, e preenche S/K/du/r/σ/q na calculadora."""
+def fill_calculator(page: Page, inputs: dict[str, Any]) -> dict[str, str]:
+    """Seleciona Dias úteis e o lado, preenche S/K/du/r/σ/q e devolve o que os
+    campos guardaram (igual ao enviado, ou ``BenchError``)."""
     page.get_by_role("button", name="Dias úteis").first.click(timeout=30_000)
     page.get_by_role("button", name=inputs["side"], exact=True).first.click(timeout=30_000)
     values = {
@@ -496,10 +499,25 @@ def fill_calculator(page: Page, inputs: dict[str, Any]) -> None:
         "sigma": inputs["sigma"],
         "dividend_yield": inputs["q_pct"],
     }
-    for field, value in values.items():
-        locator = page.locator(SELECTORS[field])
-        locator.wait_for(state="visible", timeout=30_000)
-        locator.fill(str(value))
+    # A página pré-preenche a taxa com a SELIC de forma assíncrona e pode
+    # sobrescrever o valor já digitado (medido 28/11/2026: as 10 divergências de
+    # preço/delta/theta de 25/11 e 27/11 são r = 13,65 no lugar do r digitado).
+    # Preencher, ler de volta e só seguir quando TODOS os campos guardaram o valor.
+    for _ in range(FILL_ATTEMPTS):
+        for field, value in values.items():
+            locator = page.locator(SELECTORS[field])
+            locator.wait_for(state="visible", timeout=30_000)
+            locator.fill(str(value))
+        page.wait_for_timeout(FILL_SETTLE_MS)
+        readback = {field: page.locator(SELECTORS[field]).input_value() for field in values}
+        if all(readback[field] == str(value) for field, value in values.items()):
+            return readback
+    raise BenchError(
+        "input_not_kept",
+        f"a calculadora não guardou os valores digitados após {FILL_ATTEMPTS} tentativas: "
+        f"{ {f: readback[f] for f, v in values.items() if readback[f] != str(v)} }",
+        "não grave outputs: o cálculo da página não corresponde aos insumos enviados",
+    )
 
 
 def stable_outputs(page: Page) -> str:
@@ -756,7 +774,7 @@ def capture(
                     f"B3Lab apresentou challenge ({marker})",
                     "sem bypass: use o navegador do dono/outro canal e não grave outputs",
                 )
-            fill_calculator(page, inputs)
+            readback = fill_calculator(page, inputs)
             marker = challenge_text(page)
             if marker is not None:
                 raise BenchError(
@@ -765,6 +783,19 @@ def capture(
                     "sem bypass: abortar e limpar temporários",
                 )
             text = stable_outputs(page)
+            # O pré-preenchimento pode chegar depois da 1ª conferência: confere de
+            # novo com o resultado já estável; divergiu → redigita uma vez e relê.
+            after = {field: page.locator(sel).input_value() for field, sel in SELECTORS.items()}
+            if after != readback:
+                readback = fill_calculator(page, inputs)
+                text = stable_outputs(page)
+                after = {field: page.locator(sel).input_value() for field, sel in SELECTORS.items()}
+                if after != readback:
+                    raise BenchError(
+                        "input_not_kept",
+                        f"campos mudaram depois do cálculo: {after} != {readback}",
+                        "não grave outputs: o cálculo não corresponde aos insumos enviados",
+                    )
             outputs, output_flags = extract_outputs(text)
             b3lab_inputs = {
                 "side": inputs["side"],
@@ -789,6 +820,7 @@ def capture(
                 "b3lab": {
                     "inputs": b3lab_inputs,
                     "outputs": outputs,
+                    "readback": after,
                     "page_text": text,
                     "flags": flags,
                 },

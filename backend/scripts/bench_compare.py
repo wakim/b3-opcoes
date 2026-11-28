@@ -51,9 +51,11 @@ import math
 import os
 import re
 import sys
+import time
 import unicodedata
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
@@ -76,6 +78,14 @@ DEFAULT_OUTPUT = Path(DATA_DIR) / "out"
 PAGE_SIZE = 60
 MAX_SCREEN_PAGES = 200
 HTTP_TIMEOUT = 60.0
+DEFAULT_WORKERS = 4
+MAX_WORKERS = 8
+CHAIN_MAX_ROWS = 60
+"""Teto de linhas por resposta do `/api/t/{t}/chain` (serialize.MAX_ROWS)."""
+CHAIN_MIN_BAND = 1e-6
+"""Largura mínima da banda |Δ| na bissecção; abaixo disso o resto vai ao /api/s."""
+CHAIN_MAX_CALLS_PER_GROUP = 64
+"""Teto de chamadas de cadeia por (papel, vencimento); o resto vai ao /api/s."""
 METRICS: tuple[str, ...] = ("price", "iv", "delta", "gamma", "theta", "vega", "rho")
 
 DATE_ISO = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -896,6 +906,364 @@ def fetch_series(
     )
     data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
     return {"payload": payload, "data": data}
+
+
+def series_outcome(
+    client: ApiClient,
+    ticker: str,
+    maturity: str,
+    session: str,
+    model_version: int,
+    underlying: str | None,
+    *,
+    full_payload: bool,
+) -> tuple[str, dict[str, Any]]:
+    """Uma série pelo ``/api/s``: ``("ok", entrada)`` ou ``("unavailable", registro)``.
+
+    Regras e mensagens idênticas ao laço sequencial original (P6): erro da API
+    vira ``unavailable`` com o ``code`` dela; ``last`` ausente/inválido vira
+    ``internal_last_missing``; último negócio fora da sessão vira
+    ``internal_stale``. ``full_payload`` guarda o payload inteiro (caminho
+    legado); senão guarda só ``data`` sem ``history``, marcado ``source=series``.
+    """
+    try:
+        detail = fetch_series(client, ticker, maturity, session, model_version)
+    except CompareError as exc:
+        return "unavailable", {
+            "source": "api",
+            "code": exc.code,
+            "reason": f"/api/s/{ticker}/{maturity}: {exc.message}",
+        }
+    # Só o último negócio NA SESSÃO DO BENCHMARK pode entrar na comparação:
+    # `/api/s` devolve o último negócio da série, que pode ser anterior à
+    # sessão pedida (ex.: B3SAA107 em 25/11 com last em 23/11). A sessão do
+    # payload já foi conferida em fetch_series; aqui vale a data do negócio.
+    last = detail["data"].get("last")
+    if not isinstance(last, dict):
+        return "unavailable", {
+            "source": "api",
+            "code": "internal_last_missing",
+            "reason": (
+                f"/api/s/{ticker}/{maturity}: last ausente/inválido "
+                f"(ticker={ticker}, maturity={maturity}, session={session})"
+            ),
+        }
+    last_date = last.get("date")
+    last_date_str = str(last_date)[:10] if last_date is not None else ""
+    if not DATE_ISO.match(last_date_str):
+        return "unavailable", {
+            "source": "api",
+            "code": "internal_last_missing",
+            "reason": (
+                f"/api/s/{ticker}/{maturity}: last.date ausente/inválida "
+                f"(ticker={ticker}, maturity={maturity}, "
+                f"last_date={last_date!r}, session={session})"
+            ),
+        }
+    if last_date_str != session:
+        return "unavailable", {
+            "source": "api",
+            "code": "internal_stale",
+            "reason": (
+                f"/api/s/{ticker}/{maturity}: último negócio em {last_date_str} "
+                f"(ticker={ticker}, maturity={maturity}, "
+                f"last_date={last_date_str}, session={session})"
+            ),
+        }
+    if full_payload:
+        stored: dict[str, Any] = detail["payload"]
+    else:
+        stored = {
+            "source": "series",
+            "as_of_session": detail["payload"].get("as_of_session"),
+            "model_version": detail["payload"].get("model_version"),
+            **{key: value for key, value in detail["data"].items() if key != "history"},
+        }
+    return "ok", {
+        "underlying": underlying,
+        "series": [
+            {
+                "ticker": detail["data"].get("ticker", ticker),
+                "maturity": maturity,
+                "side": detail["data"].get("side"),
+                "strike_brl": detail["data"].get("strike_brl"),
+                "last": detail["data"].get("last") or {},
+                "gamma": detail["data"].get("gamma"),
+                "theta_brl": detail["data"].get("theta_brl"),
+                "vega_brl": detail["data"].get("vega_brl"),
+                "payload": stored,
+            }
+        ],
+    }
+
+
+def fetch_chain_group(
+    client: ApiClient,
+    underlying: str,
+    maturity: str,
+    session: str,
+    model_version: int,
+    wanted: set[str],
+) -> dict[str, Any]:
+    """Cadeia inteira de (papel, vencimento) na sessão, por bissecção da banda |Δ|.
+
+    O ``/api/t/{t}/chain`` não pagina (teto de 60 linhas, ordem
+    maturity/strike/side). Com ``liquidity=all`` e banda 0–1 ele devolve a grade
+    com Δ gravado; resposta truncada parte a banda ao meio (intervalos fechados
+    ``low ≤ |Δ| ≤ high``, a sobreposição na borda é deduplicada por ticker).
+    Linha que aparece duas vezes com conteúdo diferente vira ``ambiguous`` e vai
+    para o ``/api/s``. Para cedo quando todos os ``wanted`` já foram vistos.
+    Qualquer erro/guarda da API devolve ``rows=None``: o grupo inteiro cai no
+    ``/api/s``, que reproduz o erro série a série como no caminho legado.
+    """
+    path = f"/api/t/{quote(underlying, safe='')}/chain"
+    found: dict[str, dict[str, Any]] = {}
+    ambiguous: set[str] = set()
+    calls = 0
+    truncated_left = False
+    bands: list[tuple[float, float]] = [(0.0, 1.0)]
+    while bands:
+        if wanted <= (set(found) | ambiguous):
+            break
+        if calls >= CHAIN_MAX_CALLS_PER_GROUP:
+            truncated_left = True
+            break
+        low, high = bands.pop(0)
+        calls += 1
+        try:
+            payload = client.get(
+                path,
+                {
+                    "date": session,
+                    "expiry": maturity,
+                    "liquidity": "all",
+                    "delta_min": low,
+                    "delta_max": high,
+                    "max_rows": CHAIN_MAX_ROWS,
+                },
+            )
+            guard_api_reference(
+                payload, session, model_version, f"{path}?expiry={maturity}"
+            )
+        except CompareError as exc:
+            return {"rows": None, "ambiguous": set(), "calls": calls, "error": exc.code,
+                    "truncated_left": False}
+        data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+        rows = data.get("rows") if isinstance(data.get("rows"), list) else []
+        seen_here: set[str] = set()
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            code = str(row.get("ticker") or "").strip().upper()
+            if not code or str(row.get("maturity") or "")[:10] != maturity:
+                continue
+            if code in seen_here:
+                ambiguous.add(code)
+                continue
+            seen_here.add(code)
+            previous = found.get(code)
+            if previous is not None and previous != row:
+                ambiguous.add(code)
+                continue
+            found[code] = row
+        meta = payload.get("meta") if isinstance(payload.get("meta"), dict) else {}
+        total = meta.get("total")
+        returned = meta.get("returned", len(rows))
+        truncated = meta.get("truncated") is True or (
+            is_number(total) and is_number(returned) and int(returned) < int(total)
+        )
+        if truncated:
+            if high - low > CHAIN_MIN_BAND:
+                middle = (low + high) / 2.0
+                bands.extend([(low, middle), (middle, high)])
+            else:
+                truncated_left = True
+    for code in ambiguous:
+        found.pop(code, None)
+    return {"rows": found, "ambiguous": ambiguous, "calls": calls, "error": None,
+            "truncated_left": truncated_left}
+
+
+def chain_series_entry(
+    ticker: str,
+    maturity: str,
+    row: Mapping[str, Any],
+    session: str,
+    model_version: int,
+    underlying: str,
+) -> dict[str, Any] | None:
+    """Entrada de ``internal_by_key`` a partir da linha da cadeia, ou ``None``.
+
+    Equivalência com ``/api/s`` (mesma linha de ``metrics_series`` na sessão):
+    ``last.close_brl`` e ``last.mid_brl`` do ``/api/s`` são ambos ``m.mid/100``,
+    que na cadeia é ``mid_brl`` — o ``close_brl`` da cadeia é o fechamento do
+    raw ÷ FATCOT e **não** é usado. ``iv_pct``/``delta``/``gamma``/``theta_brl``/
+    ``vega_brl``/``strike_brl``/``side`` são as mesmas colunas, com o mesmo
+    arredondamento de borda. A linha existe só se houve métrica na sessão, então
+    ``last.date == sessão`` por construção. Campo essencial ausente → ``None``
+    (a série vai para o ``/api/s``; nada é aproximado).
+    """
+    mid = row.get("mid_brl")
+    if not is_number(mid) or not isinstance(row.get("side"), str):
+        return None
+    if not is_number(row.get("strike_brl")):
+        return None
+    last = {
+        "date": session,
+        "close_brl": mid,
+        "mid_brl": mid,
+        "iv_pct": row.get("iv_pct"),
+        "delta": row.get("delta"),
+        "strike_brl": row.get("strike_brl"),
+    }
+    return {
+        "underlying": underlying,
+        "series": [
+            {
+                "ticker": ticker,
+                "maturity": maturity,
+                "side": row.get("side"),
+                "strike_brl": row.get("strike_brl"),
+                "last": last,
+                "gamma": row.get("gamma"),
+                "theta_brl": row.get("theta_brl"),
+                "vega_brl": row.get("vega_brl"),
+                "payload": {
+                    "source": "chain",
+                    "as_of_session": session,
+                    "model_version": model_version,
+                    **dict(row),
+                },
+            }
+        ],
+    }
+
+
+def fetch_internal_series(
+    client: ApiClient,
+    pairs: Sequence[tuple[str, str]],
+    underlyings: Mapping[str, str],
+    session: str,
+    model_version: int,
+    *,
+    workers: int,
+    legacy: bool,
+) -> tuple[dict[tuple[str, str], dict[str, Any]], list[dict[str, str]], dict[str, Any]]:
+    """Lado interno das séries: ``(internal_by_key, unavailable, estatística)``.
+
+    ``legacy``: laço sequencial original, um ``/api/s`` por par, payload inteiro.
+    Senão: (1) cadeia por (papel-objeto, vencimento) em paralelo; (2) todo par
+    que a cadeia não cobriu vai ao ``/api/s`` em paralelo, com as mesmas regras.
+    A saída é montada na ordem de ``pairs`` (a mesma do laço legado), então
+    ``unavailable`` e ``internal_by_key`` saem na mesma ordem nos dois modos.
+    """
+    started = time.monotonic()
+    outcomes: dict[tuple[str, str], tuple[str, dict[str, Any]]] = {}
+    stats: dict[str, Any] = {
+        "mode": "legacy_series" if legacy else "chain_then_series",
+        "workers": 1 if legacy else workers,
+        "pairs": len(pairs),
+        "chain_groups": 0,
+        "chain_calls": 0,
+        "chain_group_errors": {},
+        "chain_groups_truncated_left": 0,
+        "chain_ambiguous": 0,
+        "series_from_chain": 0,
+        "series_calls": 0,
+        "endpoint_chain": (
+            None
+            if legacy
+            else "/api/t/{underlying}/chain?date={reference}&expiry={maturity}"
+            "&liquidity=all&delta_min={low}&delta_max={high}&max_rows=60"
+        ),
+    }
+    fallback: list[tuple[str, str]] = []
+    if legacy:
+        fallback = list(pairs)
+    else:
+        groups: dict[tuple[str, str], list[str]] = defaultdict(list)
+        for ticker, maturity in pairs:
+            underlying = underlyings.get(ticker)
+            if underlying and DATE_ISO.match(maturity):
+                groups[(underlying, maturity)].append(ticker)
+            else:
+                fallback.append((ticker, maturity))
+        ordered_groups = sorted(groups)
+        stats["chain_groups"] = len(ordered_groups)
+
+        def run_group(key: tuple[str, str]) -> dict[str, Any]:
+            underlying, maturity = key
+            return fetch_chain_group(
+                client,
+                underlying,
+                maturity,
+                session,
+                model_version,
+                {ticker.strip().upper() for ticker in groups[key]},
+            )
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            group_results = list(pool.map(run_group, ordered_groups))
+        errors: dict[str, int] = defaultdict(int)
+        for key, result in zip(ordered_groups, group_results, strict=True):
+            underlying, maturity = key
+            stats["chain_calls"] += result["calls"]
+            stats["chain_ambiguous"] += len(result["ambiguous"])
+            if result["truncated_left"]:
+                stats["chain_groups_truncated_left"] += 1
+            rows = result["rows"]
+            if rows is None:
+                errors[str(result["error"])] += 1
+                fallback.extend((ticker, maturity) for ticker in groups[key])
+                continue
+            for ticker in groups[key]:
+                row = rows.get(ticker.strip().upper())
+                entry = (
+                    chain_series_entry(
+                        ticker, maturity, row, session, model_version, underlying
+                    )
+                    if row is not None
+                    else None
+                )
+                if entry is None:
+                    fallback.append((ticker, maturity))
+                else:
+                    outcomes[(ticker, maturity)] = ("ok", entry)
+                    stats["series_from_chain"] += 1
+        stats["chain_group_errors"] = dict(sorted(errors.items()))
+        fallback.sort()
+
+    def run_series(pair: tuple[str, str]) -> tuple[str, dict[str, Any]]:
+        ticker, maturity = pair
+        return series_outcome(
+            client,
+            ticker,
+            maturity,
+            session,
+            model_version,
+            underlyings.get(ticker),
+            full_payload=legacy,
+        )
+
+    if legacy:
+        series_results = [run_series(pair) for pair in fallback]
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            series_results = list(pool.map(run_series, fallback))
+    stats["series_calls"] = len(fallback)
+    for pair, outcome in zip(fallback, series_results, strict=True):
+        outcomes[pair] = outcome
+
+    internal_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    unavailable: list[dict[str, str]] = []
+    for pair in pairs:
+        status, value = outcomes[pair]
+        if status == "ok":
+            internal_by_key[pair] = value
+        else:
+            unavailable.append(value)
+    stats["elapsed_s"] = round(time.monotonic() - started, 3)
+    return internal_by_key, unavailable, stats
 
 
 # --------------------------------------------------------------------------- #
@@ -4448,7 +4816,6 @@ def build_output(args: argparse.Namespace) -> dict[str, Any]:
         ],
     }
 
-    internal_by_key: dict[tuple[str, str], dict[str, Any]] = {}
     pairs = sorted(
         {
             (ticker, str(item.get("match", {}).get("maturity") or "")[:10])
@@ -4465,81 +4832,17 @@ def build_output(args: argparse.Namespace) -> dict[str, Any]:
             if ticker and item
         }
     )
-    for ticker, maturity in pairs:
-        try:
-            detail = fetch_series(
-                client, ticker, maturity, args.date, health["model_version"]
-            )
-        except CompareError as exc:
-            unavailable.append(
-                {
-                    "source": "api",
-                    "code": exc.code,
-                    "reason": f"/api/s/{ticker}/{maturity}: {exc.message}",
-                }
-            )
-            continue
-        # Só o último negócio NA SESSÃO DO BENCHMARK pode entrar na comparação:
-        # `/api/s` devolve o último negócio da série, que pode ser anterior à
-        # sessão pedida (ex.: B3SAA107 em 25/11 com last em 23/11). A sessão do
-        # payload já foi conferida em fetch_series; aqui vale a data do negócio.
-        last = detail["data"].get("last")
-        if not isinstance(last, dict):
-            unavailable.append(
-                {
-                    "source": "api",
-                    "code": "internal_last_missing",
-                    "reason": (
-                        f"/api/s/{ticker}/{maturity}: last ausente/inválido "
-                        f"(ticker={ticker}, maturity={maturity}, session={args.date})"
-                    ),
-                }
-            )
-            continue
-        last_date = last.get("date")
-        last_date_str = str(last_date)[:10] if last_date is not None else ""
-        if not DATE_ISO.match(last_date_str):
-            unavailable.append(
-                {
-                    "source": "api",
-                    "code": "internal_last_missing",
-                    "reason": (
-                        f"/api/s/{ticker}/{maturity}: last.date ausente/inválida "
-                        f"(ticker={ticker}, maturity={maturity}, "
-                        f"last_date={last_date!r}, session={args.date})"
-                    ),
-                }
-            )
-            continue
-        if last_date_str != args.date:
-            unavailable.append(
-                {
-                    "source": "api",
-                    "code": "internal_stale",
-                    "reason": (
-                        f"/api/s/{ticker}/{maturity}: último negócio em {last_date_str} "
-                        f"(ticker={ticker}, maturity={maturity}, "
-                        f"last_date={last_date_str}, session={args.date})"
-                    ),
-                }
-            )
-            continue
-        internal_by_key[(ticker, maturity)] = {
-            "underlying": underlyings.get(ticker),
-            "series": [
-                {
-                    "ticker": detail["data"].get("ticker", ticker),
-                    "maturity": maturity,
-                    "side": detail["data"].get("side"),
-                    "strike_brl": detail["data"].get("strike_brl"),
-                    "last": detail["data"].get("last") or {},
-                    "gamma": detail["data"].get("gamma"),
-                    "theta_brl": detail["data"].get("theta_brl"),
-                    "vega_brl": detail["data"].get("vega_brl"),
-                    "payload": detail["payload"],
-                }
-            ],
-        }
+    internal_by_key, series_unavailable, series_stats = fetch_internal_series(
+        client,
+        pairs,
+        underlyings,
+        args.date,
+        health["model_version"],
+        workers=args.workers,
+        legacy=args.legacy_series_fetch,
+    )
+    unavailable.extend(series_unavailable)
+    output["sources"]["api"]["series_fetch"] = series_stats
 
     all_matches: list[dict[str, Any]] = []
     for source, group in (
@@ -4732,6 +5035,23 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="registry 4C/run4 de reuso; lido só depois da guarda do health",
     )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=DEFAULT_WORKERS,
+        help=(
+            f"chamadas concorrentes à API nas etapas de cadeia e de série "
+            f"(default {DEFAULT_WORKERS}, máximo {MAX_WORKERS})"
+        ),
+    )
+    parser.add_argument(
+        "--legacy-series-fetch",
+        action="store_true",
+        help=(
+            "caminho antigo: um /api/s por série, sequencial, payload inteiro "
+            "(só para a prova de equivalência)"
+        ),
+    )
     return parser
 
 
@@ -4759,8 +5079,16 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         if args.output
         else DEFAULT_OUTPUT / f"benchmark-{args.date}.json"
     )
+    if not 1 <= args.workers <= MAX_WORKERS:
+        raise CompareError(
+            "bad_workers",
+            f"--workers deve estar entre 1 e {MAX_WORKERS}, recebido {args.workers!r}",
+            f"use o default {DEFAULT_WORKERS}",
+        )
     return argparse.Namespace(
         date=args.date,
+        workers=args.workers,
+        legacy_series_fetch=bool(args.legacy_series_fetch),
         input_dir=input_dir,
         output=output,
         api_url=args.api_url.rstrip("/"),

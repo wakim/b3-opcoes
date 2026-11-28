@@ -796,3 +796,11 @@ Em qualquer outro caso: adote o default, registre, siga.
 - **Decisão:** `docs/f10-tolerancias.md` fixa, por métrica, gate (construção equivalente) ou alarme de outlier (construção não equivalente), cada um com a base — precisão da fonte, arredondamento da API ou medição registrada antes de 25/11. **A sessão de 25/11 não conta para o aceite** (os limiares foram escritos depois de ver r2/r3). O aceite é julgado na primeira sessão capturada depois deste registro, sem recaptura para melhorar resultado e sem mexer em limiar depois (P-L).
 - **Observação registrada junto:** o OBM publica `du` = interno − 1 (não conta o dia do vencimento). Corrigir a IV do OBM por essa diferença piora a aderência em 25/11 (mediana \|d\| 0,42 → 0,69 p.p. em 15/01): o `du` exibido não explica a diferença de IV.
 - **Pendente:** implementar no comparador os gates que ele ainda não aplica (lista no documento) e então capturar a sessão nova.
+
+## ADR-057 — estilo A/E pelo sufixo depois da raiz (modelo 5)
+
+- **Data:** 2026-11-28 · **Status:** aplicada (decisão do dono: "Vamos ajustar") · **Custo de reverter:** alto (prepare dos 3 anos + backfill)
+- **Contexto:** o gate A4 da captura de aceite de 27/11 (ADR-056) falhou em 35/828 séries, todas calls VALE marcadas `E` pelo lake e `A` pelo opcoes.net. A regra da armadilha 6 decidia por `token.endswith("E")`; numa raiz que já termina em `E` (`VALE`, `WEGE`, `BBSE`…), o token da **americana** é a raiz pura e termina em `E`. Em 27/11 a VALE3 tem 126 calls com token `VALE` e 104 com `VALEE`, todas gravadas `E`. Em 2026: 18 raízes, ~10.900 séries de call.
+- **Decisão:** `E` se o **sufixo** do token depois da raiz termina em `E` (`token[len(raiz):]`), senão `A`. Preserva `BRAVA` (A) / `BRAVAE` (E) e todos os casos que já estavam certos.
+- **`model_version`:** **4 → 5.** O estilo entra no forward (par europeu preferido, ADR-020/§6.2) e na consolidação dos legs; `raw_cotahist` dos 3 anos é refeito por `prepare --year` e as métricas, por backfill integral.
+- **Aceite F10:** 27/11 não é recapturado (P-L); a correção é julgada numa sessão seguinte.

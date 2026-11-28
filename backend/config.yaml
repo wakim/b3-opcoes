@@ -18,7 +18,10 @@ log_level: INFO
 # v4 (28/11/2026): exp_move_1s_30d, forward_30d e implied_div_yield_30d passam a
 # ser levados a 30/252 entre os vencimentos em volta (eram do 1º vencimento cru,
 # contra a spec §6.10). Ver ADR-053.
-model_version: 4
+# v5 (28/11/2026): estilo A/E pelo sufixo depois da raiz — raiz terminada em `E`
+# (VALE, WEGE, BBSE…) com token = raiz pura é americana, e era gravada `E`. Muda o
+# parse (raw_cotahist), os legs e a escolha do par europeu no forward. Ver ADR-057.
+model_version: 5
 
 # Fonte do COTAHIST (medido em 22/11/2026 — ver AGENTS.md):
 # o padrão antigo arquivos.b3.com.br/dados/pregao/cotahist/ está morto (404);

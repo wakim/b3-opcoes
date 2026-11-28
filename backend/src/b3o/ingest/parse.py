@@ -165,7 +165,8 @@ def style_of(ticker: str, corp_name: str) -> str | None:
     `corp_name` (l[27:39]) traz a raiz do ticker + `E` para europeia (`PETRE`) e a raiz
     pura para americana (`PETR`). O ticker sozinho classifica errado: puts europeias usam
     a raiz da call (`PETRV352` com token `PETRE`). Regra validada no arquivo de 2026
-    inteiro (3.060.453 linhas de opção) — não "melhorar" sem medir de novo.
+    inteiro (3.060.453 linhas de opção) e corrigida em 28/11/2026 para raiz que termina
+    em `E` (gate A4 do F10) — não "melhorar" sem medir de novo.
     """
     parts = corp_name.split()
     token = parts[0] if parts else ""
@@ -174,7 +175,9 @@ def style_of(ticker: str, corp_name: str) -> str | None:
         return None
     if len(token) > len(root) + 2:
         return None
-    return "E" if token.endswith("E") else "A"
+    # O estilo está no SUFIXO depois da raiz, não no fim do token: raiz terminada em
+    # `E` (`VALE`, `WEGE`, `BBSE`…) com token = raiz pura é americana (ADR-057).
+    return "E" if token[len(root):].endswith("E") else "A"
 
 
 def _number(line: str, field: slice, name: str) -> int:

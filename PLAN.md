@@ -757,7 +757,7 @@ reproduzir independentemente cada possível bug interno e corrigir o que for rea
 de fórmula exige novo `model_version` e novo backfill integral), fechar a recaptura/lacuna 4A —
 inclusive o bloqueio externo do BDI/OI — e somente então gerar o F10.6 (4B e 4C documental já
 fecharam). **Em 27/11: 4A fechada e gate verde, P6/P7 r2 gerado e F10.6 redigido; restam F10.7
-(correções de bug, se houver) e a Aceitação F10, sem nenhum checkbox marcado.** Recapturas são
+(correções de bug, se houver) e a Aceitação F10, sem nenhum checkbox marcado.** **Em 28/11: tolerâncias pré-registradas em `docs/f10-tolerancias.md` (ADR-056); o aceite será julgado numa captura nova, depois de o comparador aplicar os gates — 25/11 não conta.** Recapturas são
 permitidas apenas para a mesma sessão do lake e sem sobrescrever brutos ou backups. Não reabre
 F6/F7/F9 nem altera a aceitação de uso real.
 

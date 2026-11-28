@@ -788,3 +788,11 @@ Em qualquer outro caso: adote o default, registre, siga.
 - **`model_version`:** **não sobe** — nenhuma fórmula muda; `metrics_series`/`metrics_underlying` saíram com o **mesmo sha256** na regravação de 25/11 (`5eae234f6a77…`/`3618547ed23e…`). A tabela nova é preenchida pelo backfill.
 - **Consequência visível:** onde o pipeline rejeitou o forward, o `term` passa a mostrar `forward_brl = null` (antes mostrava o número sem guarda); estruturas F4 nesses vencimentos ficam sem forward.
 - **Evidência:** ver AGENTS (F10) e `data/out/f10-model4-backfill-20261128/straddle-rule-check-term-table.json`.
+
+## ADR-056 — tolerâncias F10 pré-registradas; aceite só em captura nova
+
+- **Data:** 2026-11-28 · **Status:** registrado (pedido do dono: "declarar as tolerâncias agora") · **Custo de reverter:** baixo (documento)
+- **Contexto:** o F10.6 ficou sem aceite porque o contrato manda fixar tolerância **antes** da comparação e nenhuma foi declarada; o dono decidiu em 27/11 não criar tolerância retroativa.
+- **Decisão:** `docs/f10-tolerancias.md` fixa, por métrica, gate (construção equivalente) ou alarme de outlier (construção não equivalente), cada um com a base — precisão da fonte, arredondamento da API ou medição registrada antes de 25/11. **A sessão de 25/11 não conta para o aceite** (os limiares foram escritos depois de ver r2/r3). O aceite é julgado na primeira sessão capturada depois deste registro, sem recaptura para melhorar resultado e sem mexer em limiar depois (P-L).
+- **Observação registrada junto:** o OBM publica `du` = interno − 1 (não conta o dia do vencimento). Corrigir a IV do OBM por essa diferença piora a aderência em 25/11 (mediana \|d\| 0,42 → 0,69 p.p. em 15/01): o `du` exibido não explica a diferença de IV.
+- **Pendente:** implementar no comparador os gates que ele ainda não aplica (lista no documento) e então capturar a sessão nova.

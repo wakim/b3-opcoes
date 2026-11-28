@@ -1658,6 +1658,78 @@ class QueryService:
             for row in rows
         ]
 
+    def spot_bars_many(
+        self, underlyings: Sequence[str], start: date, end: date
+    ) -> dict[str, list[SpotBar]]:
+        """`spot_bars` de vários papéis numa consulta só (mesma regra, mesma ordem).
+
+        Equivale a chamar `spot_bars(papel, start, end)` para cada papel: a
+        precedência `010` → `020` é por `(ticker, refdate)` e cada lista sai em
+        ordem de `refdate`. Existe para o `b3o metrics` não varrer o COTAHIST
+        inteiro uma vez por papel (~1,5 s por consulta no bind, medido em
+        28/11/2026: ~190 papéis custavam ~5 min antes do 1º bloco). Papel sem
+        linha no intervalo volta com lista vazia.
+        """
+        wanted = sorted({str(ticker) for ticker in underlyings})
+        result: dict[str, list[SpotBar]] = {ticker: [] for ticker in wanted}
+        if not wanted:
+            return result
+        years = range(start.year, end.year + 1)
+        paths = [path for year in years for path in self._partitions(year)]
+        if not paths:
+            return result
+        sql = (
+            "SELECT ticker, refdate, open, high, low, close, tpmerc, qty, volume, trades FROM ("
+            "  SELECT ticker, refdate, open, high, low, close, tpmerc, qty, volume, trades,"
+            "         row_number() OVER ("
+            "           PARTITION BY ticker, refdate"
+            "           ORDER BY CASE WHEN tpmerc = '010' THEN 0 ELSE 1 END"
+            "         ) AS rn"
+            "  FROM read_parquet(?)"
+            "  WHERE ticker IN (SELECT unnest(?::VARCHAR[])) AND tpmerc IN ('010', '020')"
+            "    AND refdate BETWEEN ? AND ?"
+            ") WHERE rn = 1 ORDER BY ticker, refdate"
+        )
+        for row in self._fetch(sql, paths, wanted, start, end):
+            result[str(row[0])].append(
+                SpotBar(
+                    refdate=row[1],
+                    open=int(row[2]),
+                    high=int(row[3]),
+                    low=int(row[4]),
+                    close=int(row[5]),
+                    market=str(row[6]),
+                    qty=int(row[7]),
+                    volume=int(row[8]),
+                    trades=int(row[9]),
+                )
+            )
+        return result
+
+    def option_trades_on(self, refdate: date) -> dict[str, int]:
+        """`ticker -> trades` das opções (`070`/`080`) de **uma** sessão.
+
+        Mesma regra do `series_history` para a linha do dia: se o lake tiver a
+        mesma `(ticker, refdate)` duas vezes, fica a de maior `volume`. É o
+        insumo do `Σ trades` de 5 sessões (§6.9) do `b3o metrics`, que guarda
+        cada sessão uma vez e soma a janela em memória em vez de reler 5
+        sessões por dia. Série sem negócio na sessão não aparece no mapa.
+        """
+        paths = self._partitions(refdate.year)
+        if not paths:
+            return {}
+        rows = self._fetch(
+            "SELECT ticker, trades FROM ("
+            "  SELECT ticker, trades,"
+            "         row_number() OVER (PARTITION BY ticker, refdate ORDER BY volume DESC) AS rn"
+            "  FROM read_parquet(?)"
+            "  WHERE tpmerc IN ('070', '080') AND refdate = ?"
+            ") WHERE rn = 1",
+            paths,
+            refdate,
+        )
+        return {str(ticker): int(trades) for ticker, trades in rows}
+
     def spot_bars_in_market(
         self, underlying: str, start: date, end: date, market: str
     ) -> list[SpotBar]:

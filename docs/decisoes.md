@@ -804,3 +804,14 @@ Em qualquer outro caso: adote o default, registre, siga.
 - **Decisão:** `E` se o **sufixo** do token depois da raiz termina em `E` (`token[len(raiz):]`), senão `A`. Preserva `BRAVA` (A) / `BRAVAE` (E) e todos os casos que já estavam certos.
 - **`model_version`:** **4 → 5.** O estilo entra no forward (par europeu preferido, ADR-020/§6.2) e na consolidação dos legs; `raw_cotahist` dos 3 anos é refeito por `prepare --year` e as métricas, por backfill integral.
 - **Aceite F10:** 27/11 não é recapturado (P-L); a correção é julgada numa sessão seguinte.
+
+## ADR-058 — pré-registro v2 de A3, A6 e D5 (vale a partir de 30/11/2026)
+
+- **Data:** 2026-11-28 · **Status:** aplicada (decisão do dono: "Sim, pré-registro"), escrita **antes** da captura de 30/11 · **Custo de reverter:** baixo (`bench_gates.py`)
+- **Contexto:** na captura de 27/11 (ADR-056), A3, A6 e D5 falharam por erro do próprio registro, não do número. **A3:** a regra `du_OBM = du_interno − 1` supunha que o OBM não conta o dia do vencimento; na verdade o OBM conta a partir da **data da captura** (25/11 capturada em 26/11 → −1; 27/11 capturada no sábado 28/11 → igual) e conta 24/12 e 31/12/2027 como dia útil (+2 nos vencimentos de 2028). **A6:** o campo de negócios do COTAHIST tem 5 dígitos e trunca acima de 99.999 (B3SA3 113.724 → 13.698), e o OBM soma volume e negócios que não estão no COTAHIST — nem o fracionário (`010+020` passa do OBM) nem o `021` (vazio nesses papéis em 27/11) fecham a diferença de +0,015–0,32%. **D5:** a tolerância 1e-6 é menor que o arredondamento de 6 casas dos três insumos (resíduo de PETR4 −1,0000000010e-6).
+- **Decisão (v2, `docs/f10-tolerancias.md` § "Pré-registro v2"):**
+  - **A3 (gate):** `du_OBM = du_interno − (sessões B3 em (sessão, data da captura]) + (24/12 e 31/12 úteis de anos posteriores ao da sessão em (captura, vencimento])`, em 100% dos vencimentos. A data da captura é o `accessed_at` (BRT) do artefato. Conferida só como explicação: 208/208 em 25/11 e 210/210 em 27/11 (`data/out/f10-capture-2026-11-27/a3_rule_check.txt`); a regra antiga dava 162/208 e 0/210.
+  - **A6 (alarme, sem gate):** volume financeiro com alarme `|d|/volume_OBM > 1%` (o máximo medido em 27/11 foi 0,32%); negócios viram descritivo com a flag `cotahist_trades_truncated` (externo > 99.999). Motivo: não há fonte equivalente — o COTAHIST não reproduz o que o OBM agrega.
+  - **D5 (gate):** `|d_vrp − (d_iv − d_rv30)| ≤ 1,5e-6` (+1e-12 de float): três insumos × meia unidade da 6ª casa (5e-7).
+- **Aplicação:** `bench_gates.py` usa a v2 para sessões `≥ 2026-11-30` e a v1 antes disso. **25/11 e 27/11 continuam julgadas pela v1** (P-L): nada é reavaliado. Nos outros 17 gates nenhum limiar muda. Com a A6 virando alarme, o total de gates cai de 20 para 19.
+- **Não resolve:** B1/B3/B6 (B3Lab) e D3 (ITUB4 rv60) continuam sem causa reproduzida.

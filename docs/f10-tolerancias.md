@@ -74,6 +74,17 @@ Taxa (ETTJ × DI), prazo e modelo dos sites não são os nossos nem estão publi
 
 O `bench_compare.py` atual não aplica todos os gates acima. Falta, sem mudar nenhum limiar: comparar `du` (OBM), estilo A/E (opcoes.net), volume/negócios e OI; calcular o preço teórico **interno** com os inputs do B3Lab (hoje o lado interno é o fechamento); separar prêmio de série sem negócio na sessão; aplicar os gates/alarmes e publicar `pass`/`fail` por linha desta tabela. Mudar o comparador é permitido; mudar limiar não.
 
+## Pré-registro v2 (ADR-058, 28/11/2026) — vale a partir da sessão de 30/11/2026
+
+Escrito **antes** da captura de 30/11, a pedido do dono, para os três erros de registro vistos em 27/11. Substitui só as linhas abaixo; as sessões de 25/11 e 27/11 continuam julgadas pela tabela original (regra de uso 3). `bench_gates.py` aplica a v2 para sessões `≥ 2026-11-30`.
+
+| Linha | Métrica | v1 (até 27/11) | v2 (a partir de 30/11) | Base |
+|---|---|---|---|---|
+| A3 | `du` | `du_OBM = du_interno − 1` | **gate:** `du_OBM = du_interno − L + X` em 100% dos vencimentos; `L` = sessões B3 em (sessão, data da captura], `X` = dias 24/12 e 31/12 úteis de anos posteriores ao da sessão em (captura, vencimento] | o OBM conta a partir da data da captura (`accessed_at`, BRT) e conta 24/12 e 31/12/2027 como úteis; a B3 não tem pregão neles. Explica 208/208 (25/11) e 210/210 (27/11) |
+| A6 | volume do papel | \|d\| ≤ R$ 0,005 | **alarme** \|d\|/volume_OBM > 1%, sem gate | o OBM agrega negócios fora do COTAHIST (`010+020` passa, `021` vazio; +0,015–0,32% em 27/11): `dado_externo` |
+| A6b | negócios do papel | exato | **descritivo**, flag `cotahist_trades_truncated` quando o externo passa de 99.999 | o campo do COTAHIST tem 5 dígitos |
+| D5 | `vrp` | identidade ≤ 1e-6 | **gate:** identidade ≤ 1,5e-6 (+1e-12 de float) | três insumos arredondados em 6 casas: 3 × 5e-7 |
+
 ## O que este registro não faz
 
 - Não marca nenhum item da Aceitação F10.

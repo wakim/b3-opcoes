@@ -33,11 +33,13 @@ import math
 import statistics
 import sys
 from collections import defaultdict
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import duckdb
+
+from b3o.derive.calendar import trading_sessions
 
 SCRIPTS = Path(__file__).resolve().parent
 DATA = Path("/data")
@@ -61,6 +63,14 @@ CARRY_MIN = -0.25
 DTL_REL_TOL = 1e-6
 STRUCT_PREMIUM_TOL = 0.50
 STRUCT_BREAKEVEN_TOL = 0.25
+
+# Pré-registro v2 (ADR-058, 28/11/2026): substitui A3, A6 e D5 a partir da
+# primeira sessão capturada depois do registro. Sessões anteriores (25/11, 27/11)
+# continuam julgadas pela v1 — nada é reavaliado (P-L).
+V2_FROM = date(2026, 11, 30)
+VRP_IDENTITY_TOL_V2 = 1.5e-6  # 3 insumos × meia unidade da 6ª casa (5e-7)
+VRP_FLOAT_EPS = 1e-12
+VOLUME_REL_ALARM_V2 = 0.01  # |d|/volume_OBM; o OBM soma algo fora do COTAHIST
 
 
 def load_bench_compare() -> Any:
@@ -330,6 +340,18 @@ def by_metric(rows: list[dict[str, Any]], metric: str) -> list[dict[str, Any]]:
     return [r for r in rows if r.get("metric") == metric]
 
 
+def obm_extra_days(session: date, captured: date, maturity: date) -> int:
+    """24/12 e 31/12 úteis de anos posteriores ao da sessão em (captura, vencimento]:
+    a B3 não tem pregão neles (o calendário interno os exclui) e o OBM os conta
+    (medido em 25/11 e 27/11: +2 nos vencimentos de 2028)."""
+    return sum(
+        1
+        for year in range(session.year + 1, maturity.year + 1)
+        for day in (date(year, 12, 24), date(year, 12, 31))
+        if captured < day <= maturity and day.weekday() < 5
+    )
+
+
 def black76(side: str, f: float, k: float, t: float, df: float, sigma: float) -> float:
     st = sigma * math.sqrt(t)
     d1 = (math.log(f / k) + 0.5 * st * st) / st
@@ -353,6 +375,22 @@ def evaluate(args: argparse.Namespace) -> dict[str, Any]:
     opc = bc.parse_opcoes(bc.split_capture(capture, "opcoes_net", "opcoes_net"), notes)
     lake = Lake(session)
     options = lake.options()
+    v2 = session >= V2_FROM
+    capture_manifest = json.loads(Path(manifests["capture"]).read_text(encoding="utf-8"))
+    accessed = {
+        e.get("artifact"): e.get("accessed_at") for e in capture_manifest.get("artifacts") or []
+    }
+    lake_sessions = [
+        r[0]
+        for r in lake.con.execute(
+            "SELECT DISTINCT refdate FROM read_parquet('/data/raw_cotahist/year=*/*.parquet')"
+        ).fetchall()
+    ]
+
+    def capture_date(name: str) -> date:
+        """Data (BRT) em que o OBM serviu o artefato; sem registro, a da captura."""
+        stamp = accessed.get(name) or capture_manifest["captured_at"]
+        return datetime.fromisoformat(stamp).date()
     papers = sorted({row.get("underlying") for row in compare["underlying_comparisons"]})
     lines: list[dict[str, Any]] = []
 
@@ -408,6 +446,30 @@ def evaluate(args: argparse.Namespace) -> dict[str, Any]:
                 du_int = internal[venc["code"]]
                 if du_int <= 0:
                     continue
+                if v2:
+                    captured = capture_date(path.name)
+                    maturity = date.fromisoformat(venc["code"])
+                    lag = len(
+                        trading_sessions(
+                            session + timedelta(days=1), captured, known=lake_sessions
+                        )
+                    )
+                    extra = obm_extra_days(session, captured, maturity)
+                    expected = du_int - lag + extra
+                    du_checks.append(
+                        {
+                            "underlying": paper,
+                            "maturity": venc["code"],
+                            "du_obm": venc["du"],
+                            "du_internal": du_int,
+                            "capture_date": captured.isoformat(),
+                            "capture_lag_sessions": lag,
+                            "obm_extra_days": extra,
+                            "du_expected": expected,
+                            "pass": venc["du"] == expected,
+                        }
+                    )
+                    continue
                 du_checks.append(
                     {
                         "underlying": paper,
@@ -422,7 +484,13 @@ def evaluate(args: argparse.Namespace) -> dict[str, Any]:
             "A3",
             "du",
             "OBM `vencimentos[].du`",
-            "du_OBM == du_interno - 1",
+            (
+                "v2 (ADR-058): du_OBM == du_interno − sessões B3 em (sessão, data da "
+                "captura] + dias 24/12 e 31/12 úteis de anos posteriores ao da sessão "
+                "em (captura, vencimento]"
+                if v2
+                else "du_OBM == du_interno - 1"
+            ),
             du_checks,
             note="vencimento da própria sessão (du interno 0) fica fora",
         )
@@ -545,15 +613,56 @@ def evaluate(args: argparse.Namespace) -> dict[str, Any]:
                     "pass": int(tc) == int(lake_spot["trades"]),
                 }
             )
-    lines.append(
-        gate(
-            "A6",
-            "volume, negócios (papel)",
-            "OBM OHLC",
-            "volume |d| <= 0,005; negócios exatos",
-            volume_checks,
+    if v2:
+        vol_rows = [
+            {
+                **{k: v for k, v in c.items() if k != "pass"},
+                "relative": c["difference"] / float(c["external"]) if c["external"] else None,
+            }
+            for c in volume_checks
+            if c["field"] == "volume_financial"
+        ]
+        lines.append(
+            alarm(
+                "A6",
+                "volume financeiro (papel)",
+                "OBM OHLC",
+                f"v2 (ADR-058): alarme |d|/volume_OBM > {VOLUME_REL_ALARM_V2}",
+                vol_rows,
+                VOLUME_REL_ALARM_V2,
+                key="relative",
+                note="o OBM soma negócios que não estão no COTAHIST (nem 010+020 nem 021 "
+                "fecham, medido em 27/11): dado_externo, sem gate de igualdade",
+            )
         )
-    )
+        trade_rows = [
+            {
+                **{k: v for k, v in c.items() if k != "pass"},
+                "cotahist_trades_truncated": int(c["external"]) > 99_999,
+            }
+            for c in volume_checks
+            if c["field"] == "trades_count"
+        ]
+        lines.append(
+            descriptive(
+                "A6b",
+                "negócios (papel)",
+                "OBM OHLC",
+                "v2 (ADR-058): o campo de negócios do COTAHIST tem 5 dígitos e trunca "
+                "acima de 99.999, e o OBM conta além do COTAHIST — descritivo",
+                trade_rows,
+            )
+        )
+    else:
+        lines.append(
+            gate(
+                "A6",
+                "volume, negócios (papel)",
+                "OBM OHLC",
+                "volume |d| <= 0,005; negócios exatos",
+                volume_checks,
+            )
+        )
 
     oi_rows = []
     oi_lake = dict(
@@ -774,7 +883,8 @@ def evaluate(args: argparse.Namespace) -> dict[str, Any]:
             {
                 "underlying": r["underlying"],
                 "residual": resid,
-                "pass": abs(resid) <= VRP_IDENTITY_TOL,
+                "pass": abs(resid)
+                <= ((VRP_IDENTITY_TOL_V2 + VRP_FLOAT_EPS) if v2 else VRP_IDENTITY_TOL),
             }
         )
     lines.append(
@@ -782,7 +892,12 @@ def evaluate(args: argparse.Namespace) -> dict[str, Any]:
             "D5",
             "vrp",
             "identidade dos insumos",
-            f"|d_vrp − (d_iv − d_rv30)| <= {VRP_IDENTITY_TOL}",
+            (
+                f"v2 (ADR-058): |d_vrp − (d_iv − d_rv30)| <= {VRP_IDENTITY_TOL_V2} "
+                f"(+{VRP_FLOAT_EPS} de float)"
+                if v2
+                else f"|d_vrp − (d_iv − d_rv30)| <= {VRP_IDENTITY_TOL}"
+            ),
             vrp_checks,
         )
     )

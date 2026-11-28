@@ -19,6 +19,14 @@ Prompt de continuação, escrito em 28/11/2026. Leia antes: `AGENTS.md` (ordem d
    - Ressalva: o `model_version` da cadeia é o máximo do lake, o do `/api/s` é o da linha. Isso só importa com o lake em modelos misturados.
    - Prova de equivalência: `data/out/f10-bench-compare-speed/equivalence.py` (compara os dois JSONs; tem que dar `n_differences = 0`).
 
+7. **Otimização do backfill de métricas, no branch `perf/metrics-backfill`** (commit `21b50c9`, no GitHub, **não** está no `main`). Mexe em `backend/src/b3o/metrics/pipeline.py` e `backend/src/b3o/query/service.py`, sem mudar fórmula e sem subir `model_version`:
+   - spot em lote (`spot_bars_many`), em vez de varrer o COTAHIST uma vez por papel;
+   - soma de negócios de 5 pregões com cache por sessão (`option_trades_on`), em vez de `series_history` a cada dia;
+   - `log_df` memorizado;
+   - OHLC ajustado preparado uma vez por papel.
+
+   O subagente mediu em memória, contra o `main`, 3 trechos (início do lake, virada do ano, escala do SBSP3): linhas idênticas por `repr`, float bit a bit, e tempo de **353,8 → 29,6 s**, **242,8 → 21,6 s** e **247,3 → 18,9 s**. A estimativa para o backfill inteiro é de ~80 para ~40–50 min, mas não foi medida. **A prova por disco não rodou.** Diagnóstico e scripts em `data/out/f10-metrics-speed/` (`profile_day.txt`, `prove_identical.py`, `selftest_prove.py`, `run_proof.sh`).
+
 ## O que fazer, nesta ordem
 
 1. **Backfill.** Leia `data/out/f10-model5-style-20261128/run.log`.
@@ -39,7 +47,13 @@ Prompt de continuação, escrito em 28/11/2026. Leia antes: `AGENTS.md` (ordem d
    - Critério: `n_differences = 0`. Diferenças em `health_before`/`health_after` não contam. Qualquer outra é bug do caminho novo, e o legado vale até ser corrigido.
    - Registre o tempo e as contagens de chamadas das duas execuções.
 5. **Gates de 27/11 no modelo 5 (só descritivo).** Rode `bench_gates.py` sobre o `new.json` com saída nova (o script se recusa a sobrescrever), para ver o A4 e o que mais mudou. **Isto não é aceite:** pelo P-L, 27/11 não é recapturado nem rejulgado. O aceite do modelo 5 é numa sessão nova, com captura nova (`bench_capture`/`bench_b3lab`/`bench_structures`) e os mesmos limiares, sem mudar nenhum. Pergunte ao dono antes de capturar.
-6. **Documentar e enviar.**
+6. **Provar e integrar a otimização do backfill** (depois dos passos 1–5; o lake oficial em modelo 5 é a referência).
+   - `git switch perf/metrics-backfill`. Rode da raiz `sh data/out/f10-metrics-speed/run_proof.sh short` (~15–25 min): o código de referência é o do `main` (`REF_COMMIT`, padrão `main`) e o novo é o da árvore. Depois rode `full` (~45–60 min; backfill inteiro num lake copiado, comparado com `/data`).
+   - Critério: `RESULT=IDENTICAL` ou `RESULT=CONTENT_IDENTICAL` nas três tabelas. Qualquer `DIFF` impede a integração: a otimização não entra e você relata a primeira divergência.
+   - Registre o tempo por bloco das duas versões e confira quanto disco os lakes copiados ocupam; apague `lake-short`/`lake-new` depois da prova, só com o OK do dono.
+   - Se passar: merge no `main`, rebuild da `app` e do `prepare-watch`, push, e uma armadilha no AGENTS (`spot_bars` por papel custava ~9 min de setup; `stat` no bind 9p ~60 ms cada).
+   - Rode um backfill pesado de cada vez: nunca dois juntos, nem junto com o comparador.
+7. **Documentar e enviar.**
    - Atualize no PLAN § F10 o modelo 5, a prova do comparador e o retrato de 27/11 no modelo 5.
    - Coloque no AGENTS as armadilhas novas: cadeia sem paginação; custo fixo de ~2,5 s por chamada da API.
    - Commit por pacote e push para `origin main` (SSH).

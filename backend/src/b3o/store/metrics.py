@@ -1,4 +1,4 @@
-"""Escrita das tabelas de métrica (Onda F): `metrics_series` e `metrics_underlying`.
+"""Escrita das tabelas de métrica (Onda F): `metrics_series`, `metrics_underlying` e `metrics_term`.
 
 Contrato: `docs/contratos/onda-fg.md` §4.3 (schema exato) e ADR-009
 (`data/<tabela>/year=YYYY/part-0.parquet`). Este módulo é **só escrita** — quem
@@ -51,6 +51,13 @@ METRICS_SERIES_TABLE = "metrics_series"
 METRICS_UNDERLYING_TABLE = "metrics_underlying"
 """`data/metrics_underlying/year=YYYY/part-0.parquet` — uma linha por `(refdate, underlying)`."""
 
+METRICS_TERM_TABLE = "metrics_term"
+"""`data/metrics_term/year=YYYY/part-0.parquet` — uma linha por `(refdate, underlying, maturity)`.
+
+É a estrutura a termo **que o pipeline usou** (ADR-055): forward aceito, straddle
+e expected move de cada vencimento. A API só lê; não reconstrói forward.
+"""
+
 METRICS_SERIES_COLUMNS: list[str] = [
     "refdate",
     "ticker",
@@ -102,6 +109,24 @@ METRICS_UNDERLYING_COLUMNS: list[str] = [
     "model_version",
 ]
 """Ordem canônica das colunas de `metrics_underlying` (contrato §4.3)."""
+
+METRICS_TERM_COLUMNS: list[str] = [
+    "refdate",
+    "underlying",
+    "maturity",
+    "t",
+    "forward",
+    "forward_method",
+    "straddle_strike",
+    "straddle",
+    "exp_move_1s",
+    "flags",
+    "model_version",
+]
+"""Ordem canônica das colunas de `metrics_term` (ADR-055)."""
+
+FORWARD_METHODS: tuple[str, ...] = ("crossing", "ols", "none")
+"""Domínio de `forward_method` (o de `derive.forward`)."""
 
 SIGNAL_CLASSES: tuple[str, ...] = (
     "premium_rich",
@@ -208,11 +233,33 @@ METRICS_UNDERLYING_SPEC: dict[str, _Column] = {
     "model_version": _Column("int"),
 }
 
+METRICS_TERM_SPEC: dict[str, _Column] = {
+    "refdate": _Column("date"),
+    "underlying": _Column("str"),
+    "maturity": _Column("date"),
+    "t": _Column("float"),
+    # forward aceito pelo pipeline, em centavos por ação; None = sem forward
+    # honesto (flags dizem por quê: forward_few_pairs, forward_outlier, …)
+    "forward": _Column("float", nullable=_OPT),
+    "forward_method": _Column("str"),
+    "straddle_strike": _Column("int", nullable=_OPT),
+    "straddle": _Column("float", nullable=_OPT),
+    "exp_move_1s": _Column("float", nullable=_OPT),
+    "flags": _Column("str_list"),
+    "model_version": _Column("int"),
+}
+
 METRICS_SERIES_SCHEMA = _schema(METRICS_SERIES_SPEC)
 METRICS_UNDERLYING_SCHEMA = _schema(METRICS_UNDERLYING_SPEC)
+METRICS_TERM_SCHEMA = _schema(METRICS_TERM_SPEC)
 
 _SERIES_SORT_KEYS = [("refdate", "ascending"), ("ticker", "ascending")]
 _UNDERLYING_SORT_KEYS = [("refdate", "ascending"), ("underlying", "ascending")]
+_TERM_SORT_KEYS = [
+    ("refdate", "ascending"),
+    ("underlying", "ascending"),
+    ("maturity", "ascending"),
+]
 
 
 # --------------------------------------------------------------------------- #
@@ -265,6 +312,37 @@ def write_metrics_series(
         schema=METRICS_SERIES_SCHEMA,
         sort_keys=_SERIES_SORT_KEYS,
         path_for=metrics_series_path,
+        merge_days=_merge_days(refdate_replaced, refdates_replaced),
+    )
+
+
+def metrics_term_path(data_dir: Path, year: int) -> Path:
+    """`data_dir/metrics_term/year=YYYY/part-0.parquet`."""
+    return Path(data_dir) / METRICS_TERM_TABLE / f"year={int(year):04d}" / PARTITION_FILE
+
+
+def write_metrics_term(
+    rows: Iterable[Mapping[str, object]],
+    data_dir: Path,
+    *,
+    refdate_replaced: date | None = None,
+    refdates_replaced: Collection[date] | None = None,
+) -> WriteStats:
+    """Grava `metrics_term` (uma linha por `(refdate, underlying, maturity)`).
+
+    Mesma semântica de partição/merge das outras tabelas de métrica. `forward`,
+    `straddle` e `straddle_strike` em **centavos por ação**; `exp_move_1s` em
+    fração; `t` em dias úteis / 252 (ADR-055).
+    """
+    return _write(
+        rows,
+        data_dir,
+        table=METRICS_TERM_TABLE,
+        columns=METRICS_TERM_COLUMNS,
+        spec=METRICS_TERM_SPEC,
+        schema=METRICS_TERM_SCHEMA,
+        sort_keys=_TERM_SORT_KEYS,
+        path_for=metrics_term_path,
         merge_days=_merge_days(refdate_replaced, refdates_replaced),
     )
 
@@ -792,7 +870,16 @@ def _check_domain(table: str, index: int, row: Mapping[str, object]) -> None:
     for name in ("strike", "t"):
         if name in row and float(row[name]) < 0:  # type: ignore[arg-type]
             raise _bad_row(table, f"linha {index}: {name} não pode ser negativo ({row[name]!r})")
-    for name in ("spot", "forward_30d"):
+    if "forward_method" in row and row["forward_method"] not in FORWARD_METHODS:
+        raise _bad_row(
+            table,
+            f"linha {index}: forward_method {row['forward_method']!r} "
+            f"fora de {list(FORWARD_METHODS)}",
+        )
+    for name in ("straddle_strike", "straddle"):
+        if name in row and row[name] is not None and float(row[name]) <= 0:  # type: ignore[arg-type]
+            raise _bad_row(table, f"linha {index}: {name} precisa ser > 0 ({row[name]!r})")
+    for name in ("spot", "forward_30d", "forward"):
         if name in row and row[name] is not None and float(row[name]) <= 0:  # type: ignore[arg-type]
             raise _bad_row(table, f"linha {index}: {name} precisa ser > 0 ({row[name]!r})")
 
@@ -803,17 +890,23 @@ def _bad_row(table: str, detail: str, *, hint: str = _HINT_SCHEMA) -> SourceFail
 
 
 __all__ = [
+    "FORWARD_METHODS",
     "METRICS_SERIES_COLUMNS",
     "METRICS_SERIES_SCHEMA",
     "METRICS_SERIES_TABLE",
     "METRICS_UNDERLYING_COLUMNS",
     "METRICS_UNDERLYING_SCHEMA",
+    "METRICS_TERM_COLUMNS",
+    "METRICS_TERM_SCHEMA",
+    "METRICS_TERM_TABLE",
     "METRICS_UNDERLYING_TABLE",
     "SIGNAL_CLASSES",
     "metrics_series_path",
+    "metrics_term_path",
     "metrics_underlying_path",
     "read_metrics_series",
     "read_metrics_underlying",
     "write_metrics_series",
+    "write_metrics_term",
     "write_metrics_underlying",
 ]

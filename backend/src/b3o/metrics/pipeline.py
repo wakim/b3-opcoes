@@ -96,6 +96,7 @@ from b3o.store.metrics import (
     read_metrics_series,
     read_metrics_underlying,
     write_metrics_series,
+    write_metrics_term,
     write_metrics_underlying,
 )
 
@@ -154,6 +155,9 @@ ou bracket de 2 pontos). Fora da faixa, o vencimento fica sem `F`, a série ganh
 `forward_outlier` e o ATM não o usa — nunca se "conserta" o forward na mão.
 """
 
+FLAG_FORWARD_FEW_PAIRS = "forward_few_pairs"
+"""Vencimento com menos de `MIN_FORWARD_PAIRS` pares utilizáveis: sem forward (`metrics_term`)."""
+
 MIN_FORWARD_PAIRS = 3
 """Pares call/put utilizáveis mínimos para aceitar o cruzamento da paridade.
 
@@ -188,6 +192,8 @@ class MetricsSummary:
     seconds: float = 0.0
     series_sha256: str = ""
     underlying_sha256: str = ""
+    terms: int = 0
+    term_sha256: str = ""
     iv_atm_median: float | None = None
     first_session: date | None = None
     last_session: date | None = None
@@ -325,10 +331,12 @@ def run_metrics(
     for chunk in chunks:
         series_rows: list[dict[str, object]] = []
         underlying_rows: list[dict[str, object]] = []
+        term_rows: list[dict[str, object]] = []
         for refdate in chunk:
             day = context.compute_day(refdate)
             series_rows.extend(day.series_rows)
             underlying_rows.extend(day.underlying_rows)
+            term_rows.extend(day.term_rows)
             summary.errors.extend(day.errors)
             for row in day.underlying_rows:
                 label = str(row["signal_class"])
@@ -358,6 +366,10 @@ def run_metrics(
             summary.underlyings += len(
                 {(row["refdate"], row["underlying"]) for row in underlying_rows}
             )
+        if term_rows:
+            stats = write_metrics_term(term_rows, data_dir, refdates_replaced=written_dates)
+            summary.term_sha256 = stats.sha256
+            summary.terms += len(term_rows)
         log.info(
             "metrics bloco %s..%s: %d série(s), %d papel(is)",
             chunk[0].isoformat(),
@@ -367,6 +379,7 @@ def run_metrics(
         )
         del series_rows
         del underlying_rows
+        del term_rows
         context.prune(chunk[-1])
 
     summary.iv_atm_median = statistics.median(iv_values) if iv_values else None
@@ -400,6 +413,7 @@ class _DayResult:
 
     series_rows: list[dict[str, object]] = field(default_factory=list)
     underlying_rows: list[dict[str, object]] = field(default_factory=list)
+    term_rows: list[dict[str, object]] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
 
 
@@ -644,7 +658,7 @@ class _Context:
 
         for underlying in sorted(grouped):
             try:
-                row, series = self._paper(
+                row, series, term = self._paper(
                     refdate, underlying, grouped[underlying], trades_5d
                 )
             except (SourceFailure, ValueError, ArithmeticError) as exc:
@@ -654,6 +668,7 @@ class _Context:
                 continue
             result.series_rows.extend(row)
             result.underlying_rows.append(series.to_row())
+            result.term_rows.extend(term)
         return result
 
     # ------------------------------ um papel ----------------------------- #
@@ -696,18 +711,23 @@ class _Context:
 
         dividends = self.dividends_by_paper.get(underlying, frozenset())
         forwards: dict[date, float | None] = {}
+        forward_methods: dict[date, str] = {}
+        forward_flags: dict[date, tuple[str, ...]] = {}
         outlier_maturities: set[date] = set()
         for maturity in maturities:
+            forward_methods[maturity] = "none"
             pairs = self._parity_chain(group, maturity, spot, dividends, refdate)
             usable = _usable_pairs(pairs)
             if len(usable) < MIN_FORWARD_PAIRS:
                 # Cruzamento com 2 pontos é ruído: sem corroboração, sem forward.
                 forwards[maturity] = None
+                forward_flags[maturity] = (FLAG_FORWARD_FEW_PAIRS,)
                 continue
             estimate = forward_by_parity(pairs, spot=spot)
             forward_value = estimate.forward
             if forward_value is None:
                 forwards[maturity] = None
+                forward_flags[maturity] = tuple(estimate.flags)
                 continue
             log_df = log_df_by_maturity[maturity]
             t_value = t_by_maturity[maturity]
@@ -718,8 +738,11 @@ class _Context:
             ):
                 forwards[maturity] = None
                 outlier_maturities.add(maturity)
+                forward_flags[maturity] = (series_mod.FLAG_FORWARD_OUTLIER,)
                 continue
             forwards[maturity] = forward_value
+            forward_methods[maturity] = estimate.method
+            forward_flags[maturity] = tuple(estimate.flags)
 
         scale_today = any(
             day == refdate and kind == "scale"
@@ -866,16 +889,33 @@ class _Context:
         ]
         forward_30 = forward_at_30d(forward_points, spot)
         move_points: list[tuple[float, float]] = []
+        term_rows: list[dict[str, object]] = []
         for maturity in maturities:
             t_value = t_by_maturity[maturity]
-            if t_value <= 0.0:
-                continue
-            straddle = _atm_straddle(
-                by_maturity.get(maturity, []), forwards[maturity], spot
+            # ADR-055: a estrutura a termo gravada é a que o pipeline usou.
+            pick = (
+                _atm_straddle(by_maturity.get(maturity, []), forwards[maturity], spot)
+                if t_value > 0.0
+                else None
             )
-            move = expected_move_cents(straddle, spot)
+            move = expected_move_cents(pick[1], spot) if pick is not None else None
             if move is not None:
                 move_points.append((t_value, move))
+            term_rows.append(
+                {
+                    "refdate": refdate,
+                    "underlying": underlying,
+                    "maturity": maturity,
+                    "t": t_value,
+                    "forward": forwards[maturity],
+                    "forward_method": forward_methods[maturity],
+                    "straddle_strike": pick[0] if pick is not None else None,
+                    "straddle": pick[1] if pick is not None else None,
+                    "exp_move_1s": move,
+                    "flags": sorted(set(forward_flags.get(maturity, ()))),
+                    "model_version": self.model_version,
+                }
+            )
         exp_move = expected_move_at_30d(move_points)
         log_df_30 = (
             log_df_interp_or_none(round(TARGET_T_30D * 252), curve) if curve else None
@@ -1009,7 +1049,7 @@ class _Context:
         for item in evaluated:
             if item.iv_pct is not None:
                 self.state.series_iv[item.quote.leg_id].append(item.iv_pct)
-        return rows, series
+        return rows, series, term_rows
 
     # ------------------------------ peças -------------------------------- #
 
@@ -1212,7 +1252,7 @@ def _atm_straddle(
     evaluated: Sequence[EvaluatedQuote],
     forward: float | None,
     spot: float,
-) -> float | None:
+) -> tuple[int, float] | None:
     """Straddle (call + put por ação) no strike mais próximo de `F` (proxy: spot).
 
     Preço do `close` por ação (ADR-017). Sem strike com as duas pernas → `None`
@@ -1233,7 +1273,7 @@ def _atm_straddle(
         return None
     nearest = min(candidates, key=lambda strike: (abs(strike - reference), strike))
     prices = by_strike[nearest]
-    return prices["C"] + prices["P"]
+    return nearest, prices["C"] + prices["P"]
 
 
 __all__ = [

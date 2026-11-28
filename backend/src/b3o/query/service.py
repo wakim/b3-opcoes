@@ -49,8 +49,6 @@ import duckdb
 from b3o.derive.calendar import business_days, trading_sessions
 from b3o.derive.conventions import SESSIONS_PER_YEAR, log_df_interp_or_none
 from b3o.derive.corporate_events import dividend_dates, event_factor_series, scale_factors
-from b3o.derive.dist import expected_move_1s
-from b3o.derive.forward import ParityQuote, forward_by_parity
 from b3o.derive.liquidity import DAYS_WINDOW, VOLUME_MIN_CENTS
 from b3o.derive.position import (
     aggregate_greeks,
@@ -944,9 +942,9 @@ class TermRow:
     """Um vencimento na estrutura a termo do papel (F3.2).
 
     `iv_atm` é a IV da série com `|Δ|` mais próximo de 0,5 **já gravada** no lake
-    (seleção, não recálculo); `forward_brl` é a paridade put-call reconstruída dos
-    `mid`s gravados com `derive.forward.forward_by_parity` (a mesma função pura do
-    pipeline); `exp_move_1s` é `1,25 × straddle ATM / spot` (§6.10) em **fração**.
+    (seleção, não recálculo); `forward_brl`/`forward_method`/`exp_move_1s` vêm de
+    `metrics_term` — o forward que o pipeline aceitou e o `1,25 × straddle/spot`
+    (§6.10) do strike mais perto dele, em **fração** (ADR-055).
     """
 
     maturity: date
@@ -2190,14 +2188,15 @@ class QueryService:
                     )
 
         rows = self._chain_rows(paper, session) if {"term", "smile"} & wanted else []
-        spot = self._spot_brl(paper, session)
         if {"term", "smile"} & wanted and not rows:
             notes.append(
                 "no_options: nenhuma série de opção do papel com métrica nesta sessão "
                 "(confira o `chain` e o motivo no `screen`)"
             )
 
-        term = _term_rows(rows, spot) if "term" in wanted else []
+        term = (
+            _term_rows(rows, self._stored_term(paper, session)) if "term" in wanted else []
+        )
         if "term" in wanted and rows and not term:
             notes.append("term: nenhum vencimento com série utilizável nesta sessão")
 
@@ -2800,7 +2799,11 @@ class QueryService:
         curve_nodes: list[tuple[int, float]] = []
         if maturity is not None:
             term_row = next(
-                (item for item in _term_rows(rows, spot) if item.maturity == maturity),
+                (
+                    item
+                    for item in _term_rows(rows, self._stored_term(paper, session))
+                    if item.maturity == maturity
+                ),
                 None,
             )
             if term_row is None:
@@ -4286,6 +4289,27 @@ class QueryService:
             paper: (bucket[0], bucket[1], len(expiries[paper])) for paper, bucket in counts.items()
         }
 
+    def _stored_term(self, paper: str, session: date) -> dict[date, _StoredTerm]:
+        """Linhas de `metrics_term` do papel na sessão, por vencimento (ADR-055)."""
+        paths = self._partitions_for("metrics_term", session.year)
+        if not paths:
+            return {}
+        rows = self._fetch(
+            "SELECT maturity, forward, forward_method, exp_move_1s FROM read_parquet(?)"
+            " WHERE refdate = ? AND underlying = ?",
+            paths,
+            session,
+            paper,
+        )
+        return {
+            row[0]: _StoredTerm(
+                forward_cents=_float_or_none(row[1]),
+                forward_method=str(row[2]),
+                exp_move_1s=_float_or_none(row[3]),
+            )
+            for row in rows
+        }
+
     def _screen_metrics(self, session: date) -> dict[str, _ScreenMetrics]:
         """Linhas de `metrics_underlying` da sessão, indexadas por papel."""
         paths = self._partitions_for("metrics_underlying", session.year)
@@ -5158,40 +5182,26 @@ def _atm_row(rows: Sequence[ChainRow], reference: float | None) -> ChainRow | No
     return min(candidates, key=key)
 
 
-def _atm_straddle_brl(
-    by_strike: Mapping[int, Mapping[str, ChainRow]],
-    reference: float | None,
-) -> float | None:
-    """Call + put (R$/ação) no strike mais perto de `reference` com as duas pernas.
+@dataclass(frozen=True, slots=True)
+class _StoredTerm:
+    """Linha de `metrics_term`: o forward/straddle que o pipeline usou (ADR-055)."""
 
-    Mesma regra do `_atm_straddle` do pipeline (ADR-054): só strikes com call
-    **e** put de `mid` positivo; desempate pelo menor strike; sem referência
-    positiva ou sem par → `None` (o expected move não se inventa).
-    """
-    if reference is None or reference <= 0.0:
-        return None
-    candidates = [
-        cents
-        for cents, pair in by_strike.items()
-        if cents > 0
-        and (pair.get("C") is not None and (pair["C"].mid_brl or 0.0) > 0.0)
-        and (pair.get("P") is not None and (pair["P"].mid_brl or 0.0) > 0.0)
-    ]
-    if not candidates:
-        return None
-    nearest = min(candidates, key=lambda cents: (abs(cents / 100.0 - reference), cents))
-    pair = by_strike[nearest]
-    return float(pair["C"].mid_brl) + float(pair["P"].mid_brl)  # type: ignore[arg-type]
+    forward_cents: float | None
+    forward_method: str
+    exp_move_1s: float | None
 
 
-def _term_rows(rows: Sequence[ChainRow], spot: float | None) -> list[TermRow]:
+def _term_rows(
+    rows: Sequence[ChainRow],
+    stored: Mapping[date, _StoredTerm],
+) -> list[TermRow]:
     """Estrutura a termo: um `TermRow` por vencimento (contrato onda-i §4.1).
 
-    O forward é reconstruído por paridade dos `mid`s gravados, com a **mesma**
-    função pura do pipeline (`forward_by_parity`); sem par honesto ele é `None`
-    e `forward_method` diz `none`. `exp_move_1s` usa a constante da spec §6.10
-    sobre o straddle do strike mais perto de F (mesma regra do pipeline, ADR-054);
-    `iv_atm` continua sendo a linha de `|Δ|` mais próximo de 0,5.
+    `forward_brl`, `forward_method` e `exp_move_1s` vêm de `metrics_term` — o
+    que o pipeline aceitou e usou (ADR-055); a leitura **não** reconstrói forward.
+    Vencimento sem linha gravada sai com forward `None`, método `none` e sem
+    expected move. `iv_atm` continua sendo a seleção da série de `|Δ|` mais
+    próximo de 0,5 (desempate pelo strike mais perto do forward gravado).
     """
     by_maturity: dict[date, list[ChainRow]] = defaultdict(list)
     for row in rows:
@@ -5200,33 +5210,15 @@ def _term_rows(rows: Sequence[ChainRow], spot: float | None) -> list[TermRow]:
     for maturity in sorted(by_maturity):
         bucket = by_maturity[maturity]
         by_strike = _group_by_strike(bucket)
-        quotes: list[ParityQuote] = []
-        for cents in sorted(by_strike):
-            pair = by_strike[cents]
-            call = pair.get("C")
-            put = pair.get("P")
-            if call is None or put is None:
-                continue
-            if not call.mid_brl or not put.mid_brl or call.mid_brl <= 0 or put.mid_brl <= 0:
-                continue
-            quotes.append(
-                ParityQuote(
-                    strike=float(cents) / 100.0,
-                    call_mid=call.mid_brl,
-                    put_mid=put.mid_brl,
-                    call_style=call.style,
-                    put_style=put.style,
-                    call_ex_div="american_call_ex_div" in call.flags,
-                )
-            )
-        parity = forward_by_parity(quotes, spot=spot)
-        reference = parity.forward if parity.forward is not None else spot
-        atm = _atm_row(bucket, reference)
+        saved = stored.get(maturity)
+        forward_brl = (
+            saved.forward_cents / 100.0
+            if saved is not None and saved.forward_cents is not None
+            else None
+        )
+        atm = _atm_row(bucket, forward_brl)
         t_value = _maturity_t(bucket, maturity)
-        # ADR-054: o straddle do expected move segue a regra do pipeline
-        # (strike mais perto de F com call e put no dia), não a linha ATM por Δ.
-        straddle = _atm_straddle_brl(by_strike, reference) if t_value > 0.0 else None
-        exp_move = None if straddle is None or spot is None else expected_move_1s(straddle, spot)
+        exp_move = saved.exp_move_1s if saved is not None else None
         strikes = {cents for cents in by_strike if cents > 0}
         liquid_strikes = {
             cents for cents in strikes if any(row.is_liquid for row in by_strike[cents].values())
@@ -5237,8 +5229,8 @@ def _term_rows(rows: Sequence[ChainRow], spot: float | None) -> list[TermRow]:
                 t=t_value,
                 iv_atm=None if atm is None else atm.iv_pct,
                 atm_strike_brl=None if atm is None else atm.strike_brl,
-                forward_brl=parity.forward,
-                forward_method=parity.method,
+                forward_brl=forward_brl,
+                forward_method=saved.forward_method if saved is not None else "none",
                 exp_move_1s=exp_move,
                 n_strikes=len(strikes),
                 n_liquid_strikes=len(liquid_strikes),

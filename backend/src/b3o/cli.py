@@ -1480,6 +1480,11 @@ def metrics(
             f"partição   metrics_series sha256 {summary.series_sha256[:12]}… · "
             f"metrics_underlying sha256 {summary.underlying_sha256[:12]}…"
         )
+    if summary.term_sha256:
+        typer.echo(
+            f"partição   metrics_term {summary.terms} vencimento(s) · "
+            f"sha256 {summary.term_sha256[:12]}…"
+        )
 
 
 @app.command()

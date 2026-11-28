@@ -161,6 +161,10 @@ Uma linha por `(ticker, refdate)`, com o *leg* (trecho entre ajustes).
 
 `iv_atm_30d`, `iv_rank_252`, `iv_pct_252`, `rv20`, `rv30`, `rv60`, `vrp`, `vrp_z_252`, `rr25`, `bfly25`, `ts_slope_30_90`, `exp_move_1s_30d`, `implied_div_yield_30d`, `days_to_liquidate`, `forward_30d`, `rate_source`, `model_version`.
 
+### 5.3b `core.metrics_term` (ADR-055)
+
+Uma linha por `(refdate, underlying, maturity)`: `t` (du/252), `forward` (centavos por ação, `null` quando o pipeline não aceitou — flags `forward_few_pairs`, `forward_outlier` ou as de `derive.forward`), `forward_method` (`crossing` | `ols` | `none`), `straddle_strike` e `straddle` (centavos por ação; call + put no strike mais perto do forward aceito, spot sem forward), `exp_move_1s` (fração; `null` no vencimento do dia), `flags[]`, `model_version`. É a estrutura a termo **que o pipeline usou** para os campos `_30d`; o `term` da API e o forward das estruturas (F4) só a leem — a leitura não reconstrói forward.
+
 ### 5.4 `core.metrics_series`
 
 `iv`, `delta`, `gamma`, `theta_brl`, `theta_pct`, `vega_brl`, `rho`, `iv_pct_252`, `flags[]` (`wide_spread`, `no_trade_5d`, `bfly_negative`, `sparse_chain`, `one_sided`, `iv_extrapolated`, `scale_event`, `american_call_ex_div`).

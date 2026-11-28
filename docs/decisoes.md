@@ -776,3 +776,15 @@ Em qualquer outro caso: adote o default, registre, siga.
 - **`model_version`:** **não sobe.** O `term` é reconstruído na leitura e não é gravado; nenhuma linha de `metrics_*` muda e rank/z não são afetados.
 - **Evidência:** `data/out/f10-model4-backfill-20261128/straddle-rule-check.json` — `exp_move_1s` do `term` levado a 30 du × `exp_move_1s_30d` gravado, tolerância 1e-6 fixada antes: **77/96** papéis exatos em 25/11 e **84/109** em 27/11 (antes da mudança, ITUB4 errava 0,009).
 - **Resíduo (não resolvido aqui):** 41 das 44 divergências são papéis em que o **pipeline rejeitou o forward** do vencimento (`< 3` pares utilizáveis ou carry fora da faixa da ADR-020 → `forward_outlier`, straddle pelo spot), enquanto o `term` reconstrói e exibe o forward de paridade sem essas guardas (ECOR3 27/11: term 0,238 × gravado 0,302). As 3 restantes (MRVE3, RADL3, VIVA3 em 25/11) vêm da montagem dos pares (o pipeline escolhe a série europeia e o maior volume por strike; o `term` fica com a última linha do strike). É a mesma causa: o `term` tem um forward próprio. Unificar exige que o `term` leia o forward/straddle que o pipeline usou — decisão do dono.
+
+## ADR-055 — estrutura a termo gravada pelo pipeline (`metrics_term`); a API não reconstrói forward
+
+- **Data:** 2026-11-28 · **Status:** aplicada (decisão do dono: "gravar o term no pipeline") · **Custo de reverter:** médio (tabela nova + leitura)
+- **Contexto:** depois da ADR-054, o `exp_move_1s` do `term` ainda divergia do `exp_move_1s_30d` gravado em 19/96 papéis (25/11) e 25/109 (27/11). Causa: o `term` reconstruía o forward por paridade a partir dos `mid`s **sem** as guardas do pipeline (≥ 3 pares utilizáveis, carry plausível da ADR-020, par europeu/maior volume por strike) e exibia forward onde o pipeline o rejeitou (ECOR3 27/11: forward 7,87 exibido, rejeitado como `forward_outlier`). Duas implementações da mesma regra (regra 3 do AGENTS).
+- **Decisão:**
+  1. O pipeline grava `data/metrics_term/year=YYYY/part-0.parquet` (spec §5.3b): por vencimento, o forward **aceito** (ou `null` + flag), o método, o strike e o preço do straddle e o `exp_move_1s`.
+  2. O `term` da API (`underlying`/`t/{ticker}`) e o forward das estruturas F4 leem essa tabela. A reconstrução por paridade na leitura sai do `QueryService`; vencimento sem linha gravada sai com forward `null`, método `none`, sem expected move.
+  3. `iv_atm`/`atm_strike_brl`/contagens do `term` continuam como estavam (seleção sobre as séries gravadas).
+- **`model_version`:** **não sobe** — nenhuma fórmula muda; `metrics_series`/`metrics_underlying` saíram com o **mesmo sha256** na regravação de 25/11 (`5eae234f6a77…`/`3618547ed23e…`). A tabela nova é preenchida pelo backfill.
+- **Consequência visível:** onde o pipeline rejeitou o forward, o `term` passa a mostrar `forward_brl = null` (antes mostrava o número sem guarda); estruturas F4 nesses vencimentos ficam sem forward.
+- **Evidência:** ver AGENTS (F10) e `data/out/f10-model4-backfill-20261128/straddle-rule-check-term-table.json`.

@@ -251,6 +251,33 @@ class Lake:
         ).fetchone()
         return set(row[0] or []) if row else set()
 
+    def dividend_dates(self, paper: str) -> set[date]:
+        """Datas ex de provento do papel no lake (B2, `strike_events.kind = dividend`)."""
+        rows = self.con.execute(
+            "SELECT DISTINCT date FROM read_parquet('/data/strike_events/**/*.parquet')"
+            " WHERE underlying = ? AND kind = 'dividend' AND date <= ?",
+            [paper, self.session],
+        ).fetchall()
+        return {r[0] for r in rows}
+
+    def window_start(self, window: int, ex_dates: set[date]) -> date | None:
+        """1ª barra da janela Yang-Zhang de ``window`` barras que termina na sessão,
+        pulando as datas ex (mesma regra do ``bench_recalc.yang_zhang_vol``)."""
+        sessions = [
+            r[0]
+            for r in self.con.execute(
+                f"SELECT DISTINCT refdate FROM read_parquet('{self.raw_all}')"
+                " WHERE refdate <= ? ORDER BY refdate",
+                [self.session],
+            ).fetchall()
+        ]
+        returns, index = 0, len(sessions) - 1
+        while index >= 1 and returns < window - 1:
+            if sessions[index] not in ex_dates:
+                returns += 1
+            index -= 1
+        return sessions[index] if returns == window - 1 else None
+
     def du_by_maturity(self, paper: str) -> dict[str, int]:
         rows = self.con.execute(
             "SELECT maturity, t FROM read_parquet('/data/metrics_term/year=*/part-0.parquet')"
@@ -831,6 +858,15 @@ def evaluate(args: argparse.Namespace) -> dict[str, Any]:
     rec = defaultdict(list)
     for r in compare["recalculated"]:
         rec[r["metric"]].append(r)
+    external_ex: dict[str, set[date]] = defaultdict(set)
+    for item in obm.get("dividends") or []:
+        try:
+            external_ex[str(item.get("ticker") or "").strip().upper()].add(
+                date.fromisoformat(str(item.get("date"))[:10])
+            )
+        except (TypeError, ValueError):
+            continue
+    windows = {"rv20": 20, "rv30": 30, "rv60": 60, "rv_shock_day": 30}
     for rid, metric in (("D1", "rv20"), ("D2", "rv30"), ("D3", "rv60"), ("D4", "rv_shock_day")):
         checks, outside = [], []
         for r in rec[metric]:
@@ -842,17 +878,38 @@ def evaluate(args: argparse.Namespace) -> dict[str, Any]:
             )
             ext_excl = "ex_div_excluded" in ext_flags
             int_excl = "ex_div_excluded" in lake.underlying_flags(r["underlying"])
+            # Pré-registro: exclusão "só de um lado" é por EVENTO, com o evento
+            # nomeado. Duas flags `ex_div_excluded` não bastam: o calendário do OBM
+            # pode ter só o provento mais recente (ITUB4 27/11: OBM só 03/11; o B2
+            # tem 01/09, 01/10 e 03/11 na janela de 60).
+            ext_dates = external_ex.get(r["underlying"], set())
+            int_dates = lake.dividend_dates(r["underlying"])
+            start = lake.window_start(windows[metric], ext_dates | int_dates)
+            window_dates = {
+                x for x in ext_dates | int_dates if start is not None and start < x <= session
+            }
+            only_internal = sorted(
+                x.isoformat() for x in window_dates if x in int_dates and x not in ext_dates
+            )
+            only_external = sorted(
+                x.isoformat() for x in window_dates if x in ext_dates and x not in int_dates
+            )
             entry = {
                 "underlying": r["underlying"],
                 "difference": d,
                 "ex_div_excluded_external": ext_excl,
                 "ex_div_excluded_internal": int_excl,
+                "ex_dates_only_internal": only_internal,
+                "ex_dates_only_external": only_external,
             }
-            # pré-registro: só a exclusão de UM lado (calendário externo sem o
-            # evento) sai do gate; excluído dos dois lados continua no gate.
-            if abs(d) > RV_TOL and metric != "rv_shock_day" and ext_excl != int_excl:
+            one_sided = ext_excl != int_excl or bool(only_internal or only_external)
+            if abs(d) > RV_TOL and metric != "rv_shock_day" and one_sided:
                 outside.append(
-                    dict(entry, reason="metodologia: ex-dividendo excluído só de um lado")
+                    dict(
+                        entry,
+                        reason="metodologia: ex-dividendo excluído só de um lado "
+                        f"(só interno: {only_internal or '—'}; só externo: {only_external or '—'})",
+                    )
                 )
                 continue
             checks.append(dict(entry, **{"pass": abs(d) <= RV_TOL}))

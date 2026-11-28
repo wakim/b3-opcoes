@@ -44,6 +44,7 @@ import logging
 import math
 import statistics
 import time
+from bisect import bisect_right
 from collections import defaultdict, deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -417,6 +418,21 @@ class _DayResult:
     errors: list[str] = field(default_factory=list)
 
 
+@dataclass(frozen=True, slots=True)
+class _SpotSeries:
+    """Barras do papel no recorte do run, montadas **uma vez** por papel.
+
+    `ohlc[i]` já carrega o `adj_factor` de `event_factor_series` — o fator de
+    uma barra depende só da data dela e do mapa de escala do papel (todos os
+    eventos), nunca de quais barras vêm junto; por isso montar a lista inteira
+    uma vez dá o mesmo número que remontar o prefixo `≤ refdate` a cada dia.
+    """
+
+    dates: list[date]
+    ohlc: list[OhlcBar]
+    qty: dict[date, int]
+
+
 class _Context:
     """Cache e estado de uma execução do `b3o metrics` (um `run_metrics`)."""
 
@@ -455,6 +471,9 @@ class _Context:
         self._oi: dict[date, dict[str, int]] = {}
         self._series_5d: dict[str, int] = {}
         self._spot: dict[str, list[SpotBar]] = {}
+        self._spot_series: dict[str, _SpotSeries] = {}
+        self._option_trades: dict[date, dict[str, int]] = {}
+        self._log_df: dict[date, dict[int, float | None]] = {}
         self._window_20: dict[date, tuple[date, ...]] = {}
         self._recent: dict[str, dict[str, date]] = defaultdict(dict)
         self._seed_recent_tickers()
@@ -496,15 +515,46 @@ class _Context:
         return sessions
 
     def trades_5d(self, refdate: date, tickers: Sequence[str]) -> dict[str, int]:
-        """`Σ trades` das últimas 5 sessões do lake para cada ticker (§6.9)."""
+        """`Σ trades` das últimas 5 sessões do lake para cada ticker (§6.9).
+
+        Mesmo número do `QueryService.series_history(tickers, refdate, 5)`: a
+        janela são as 5 últimas sessões **do calendário do lake** até `refdate`
+        e cada sessão entra com a linha de maior `volume` por ticker. A diferença
+        é só de custo: cada sessão é lida uma vez (`option_trades_on`) e fica em
+        memória enquanto está na janela, em vez de reler 5 sessões por dia
+        (~2,6 s por sessão medidos em 28/11/2026).
+        """
         wanted = list(tickers)
         if not wanted:
             return {}
-        history = self.service.series_history(wanted, refdate, LIQUIDITY_SESSIONS)
-        return {
-            ticker: sum(day.trades for day in days)
-            for ticker, days in history.items()
-        }
+        end = bisect_right(self.lake, refdate)
+        window = self.lake[max(0, end - LIQUIDITY_SESSIONS) : end]
+        maps = [self.option_trades(day) for day in window]
+        return {ticker: sum(day.get(ticker, 0) for day in maps) for ticker in wanted}
+
+    def option_trades(self, refdate: date) -> dict[str, int]:
+        """`ticker -> trades` das opções da sessão (cache por data)."""
+        cached = self._option_trades.get(refdate)
+        if cached is None:
+            cached = self.service.option_trades_on(refdate)
+            self._option_trades[refdate] = cached
+        return cached
+
+    def log_df(
+        self, refdate: date, du: int, curve: Sequence[tuple[int, float]]
+    ) -> float | None:
+        """`log_df_interp_or_none(du, curve)` memorizado por sessão.
+
+        `curve` é sempre a `self.curve(refdate)` da sessão; a função é pura, então
+        o cache só evita revalidar a curva (`_curve_arrays`) a cada papel ×
+        vencimento (~0,4 s por sessão, medido em 28/11/2026).
+        """
+        per_day = self._log_df.setdefault(refdate, {})
+        if du in per_day:
+            return per_day[du]
+        value = log_df_interp_or_none(du, curve)
+        per_day[du] = value
+        return value
 
     def open_interest(self, refdate: date) -> dict[str, int]:
         """`ticker -> total_qty` da sessão (cache por data; `{}` = sem OI, P-N)."""
@@ -524,6 +574,49 @@ class _Context:
             self._spot[underlying] = cached
         return cached
 
+    def prefetch_spot(self, underlyings: Sequence[str]) -> None:
+        """Carrega numa consulta só as barras dos papéis ainda fora do cache.
+
+        Mesmo recorte e mesmas barras de `spot_bars` (um papel por vez); falha
+        de leitura aqui não derruba a sessão — o papel fica para o caminho
+        preguiçoso de `spot_bars`, que falha por papel como antes.
+        """
+        missing = [underlying for underlying in underlyings if underlying not in self._spot]
+        if not missing:
+            return
+        try:
+            fetched = self.service.spot_bars_many(missing, self._spot_start, self._spot_end)
+        except SourceFailure as exc:
+            log.warning("metrics: leitura de spot em lote falhou (%s); segue por papel", exc)
+            return
+        for underlying in missing:
+            self._spot[underlying] = fetched.get(underlying, [])
+
+    def spot_series(self, underlying: str) -> _SpotSeries:
+        """Datas, OHLC ajustado por escala e quantidade do papel (cache por papel)."""
+        cached = self._spot_series.get(underlying)
+        if cached is None:
+            bars = self.spot_bars(underlying)
+            dates = [bar.refdate for bar in bars]
+            adj = event_factor_series(dates, self.scale_by_paper.get(underlying, {}))
+            cached = _SpotSeries(
+                dates=dates,
+                ohlc=[
+                    OhlcBar(
+                        refdate=bar.refdate,
+                        open=bar.open,
+                        high=bar.high,
+                        low=bar.low,
+                        close=bar.close,
+                        adj_factor=adj[bar.refdate],
+                    )
+                    for bar in bars
+                ],
+                qty={bar.refdate: bar.qty for bar in bars},
+            )
+            self._spot_series[underlying] = cached
+        return cached
+
     def spot_range_until(self, refdate: date) -> None:
         """Amplia o recorte de spot para a última data pedida (uma leitura por papel)."""
         if refdate > self._spot_end:
@@ -541,12 +634,10 @@ class _Context:
         window = self.window_20(refdate)
         if not window:
             return None
-        bars = {
-            bar.refdate: bar
-            for bar in self.spot_bars(underlying)
-            if bar.refdate <= refdate
-        }
-        total = sum(bars[day].qty if day in bars else 0 for day in window)
+        # A janela só tem sessões `≤ refdate`: o mapa inteiro do papel dá a mesma
+        # soma que o recorte `≤ refdate` que se remontava a cada dia.
+        qty = self.spot_series(underlying).qty
+        total = sum(qty[day] if day in qty else 0 for day in window)
         return total / len(window)
 
     def window_20(self, refdate: date) -> tuple[date, ...]:
@@ -596,6 +687,12 @@ class _Context:
             for ticker, last_seen in list(tickers.items()):
                 if last_seen < cutoff:
                     del tickers[ticker]
+        end = bisect_right(self.lake, refdate)
+        keep = set(self.lake[max(0, end - LIQUIDITY_SESSIONS) : end])
+        for day in [day for day in self._option_trades if day not in keep]:
+            del self._option_trades[day]
+        for day in [day for day in self._log_df if day <= refdate]:
+            del self._log_df[day]
 
     def _seed_underlying(self) -> None:
         """Semeia as janelas do papel com o histórico **anterior** à primeira data."""
@@ -654,6 +751,7 @@ class _Context:
 
         tickers = [option.ticker for option in options]
         self._seed_series([option.leg_id for option in options])
+        self.prefetch_spot(sorted(grouped))
         trades_5d = self.trades_5d(refdate, tickers)
 
         for underlying in sorted(grouped):
@@ -705,7 +803,7 @@ class _Context:
                 log_df_by_maturity[maturity] = None
                 df_by_maturity[maturity] = None
                 continue
-            log_df = log_df_interp_or_none(days, curve)
+            log_df = self.log_df(refdate, days, curve)
             log_df_by_maturity[maturity] = log_df
             df_by_maturity[maturity] = math.exp(log_df) if log_df is not None else None
 
@@ -918,7 +1016,7 @@ class _Context:
             )
         exp_move = expected_move_at_30d(move_points)
         log_df_30 = (
-            log_df_interp_or_none(round(TARGET_T_30D * 252), curve) if curve else None
+            self.log_df(refdate, round(TARGET_T_30D * 252), curve) if curve else None
         )
         implied_div = implied_div_yield_pct(log_df_30, forward_30, spot, TARGET_T_30D)
         no_30d_bracket = forward_30 is None or exp_move is None
@@ -1120,24 +1218,20 @@ class _Context:
         underlying: str,
         dividends: Sequence[date],
     ) -> tuple[dict[int, float | None], dict[int, tuple[str, ...]]]:
-        """Yang-Zhang 20/30/60 com fator de escala e datas ex de provento."""
-        bars = [bar for bar in self.spot_bars(underlying) if bar.refdate <= refdate]
-        if not bars:
+        """Yang-Zhang 20/30/60 com fator de escala e datas ex de provento.
+
+        O Yang-Zhang só toca as últimas `window` barras mais uma por data ex
+        pulada (a janela não encolhe: puxa barra para trás). Passar a cauda de
+        `max(RV_WINDOWS) + len(dividends) + 1` barras `≤ refdate` dá o mesmo
+        resultado que o histórico inteiro — mesmas barras tocadas, mesma ordem,
+        mesmos floats — sem remontar e logaritmar ~700 barras por papel por dia.
+        """
+        series = self.spot_series(underlying)
+        end = bisect_right(series.dates, refdate)
+        if end == 0:
             return {window: None for window in RV_WINDOWS}, {}
-        dates = [bar.refdate for bar in bars]
-        factors = self.scale_by_paper.get(underlying, {})
-        adj = event_factor_series(dates, factors)
-        ohlc = [
-            OhlcBar(
-                refdate=bar.refdate,
-                open=bar.open,
-                high=bar.high,
-                low=bar.low,
-                close=bar.close,
-                adj_factor=adj[bar.refdate],
-            )
-            for bar in bars
-        ]
+        tail = max(RV_WINDOWS) + len(dividends) + 1
+        ohlc = series.ohlc[max(0, end - tail) : end]
         results: dict[int, float | None] = {}
         flag_map: dict[int, tuple[str, ...]] = {}
         for window in RV_WINDOWS:

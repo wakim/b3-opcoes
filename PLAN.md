@@ -822,6 +822,18 @@ sem transformar um site opaco em dono da verdade. O relatório deve separar clar
   unidade ou calendário apenas para igualar o site. Se a fórmula mudar, `model_version` sobe e
   todo o histórico é recalculado; rank/z nunca misturam modelos.
 
+## F11 — convenções e sensibilidade da IV (pedido do dono, 29/11/2026)
+
+**Objetivo:** tornar explícito, na API e na tela, onde a nossa IV/gregas diferem dos sites por
+convenção (não por erro): sensibilidade ao forward, dividendo implícito, IV no padrão dos sites.
+Nenhuma fórmula gravada muda; `model_version` segue 5.
+
+- [ ] **F11.1** Flag "IV sensível ao forward": `s = |Δ|·1%·F/vega` (vega por 1 ponto de IV); flag quando `s > 5`; na `QueryService`; exposta em `chain`, `series` e builder; PWA marca a IV com ajuda curta no Leigo; verbete. Conferir PETRM654 (27/11, K/S 1,51) e uma ATM.
+- [ ] **F11.2** Dividendo implícito por vencimento (`S − F·DF` em R$/ação e yield anual) no `term` e na tabela de estrutura a termo; verbete. Conferir PETR4 2027-02-19 em 27/11 ≈ R$ 0,49, ≈ 5,47% a.a.
+- [ ] **F11.3** "IV no padrão dos sites" (referência): mesmo fechamento com `F = S·e^(rT)`, `r` da curva DI, `T = du/252`; ao lado da nossa na série e na cadeia; verbete. Conferir contra OBM 27/11 perto do dinheiro.
+- [ ] **F11.4** Convenções no glossário (theta dia útil × B3Lab dia corrido; delta descontado × OBM N(d1); skew 25Δ do OBM ≠ RR25; RV só bate com as mesmas datas ex).
+- [x] **F11.5** Pré-aquecer o cache do `/api/health` ao subir a app (ADR-060). Medido na 8083 (lake em cache do SO, 29/11/2026): startup 1,71 s → 1,64 s; 1º `/api/health` imediato 1,64 s → 1,07 s (pega o aquecimento em andamento); após 20 s, 0,25 s (2º = 0,27 s); JSON idêntico antes/depois.
+
 ## Fontes (medidas em 26/11/2026)
 
 | Fonte | Acesso | O que entrega | Restrição |

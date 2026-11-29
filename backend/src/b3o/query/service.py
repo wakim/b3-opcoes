@@ -1441,6 +1441,7 @@ class QueryService:
         self.data_dir = Path(data_dir)
         self.journal = JournalStore(database_url)
         self._health_lock = threading.Lock()
+        self._health_compute_lock = threading.Lock()
         self._health_cache: tuple[tuple[object, ...], Health] | None = None
 
     # ---------------------------- calendário ---------------------------- #
@@ -4473,12 +4474,20 @@ class QueryService:
         key = self._health_key(cached[1].lake_years if cached else None)
         if cached is not None and cached[0] == key:
             return replace(cached[1], expected_last_session=expected_value)
-        value = self._health_uncached()
-        if isinstance(value.lake_years, list):
-            # a chave precisa cobrir os anos que este cálculo enxergou
-            key = self._health_key(value.lake_years)
-        with self._health_lock:
-            self._health_cache = (key, value)
+        # Um cálculo por vez: chamada concorrente (ou o pré-aquecimento do startup)
+        # espera o que já está em andamento e reaproveita o resultado.
+        with self._health_compute_lock:
+            with self._health_lock:
+                cached = self._health_cache
+            key = self._health_key(cached[1].lake_years if cached else None)
+            if cached is not None and cached[0] == key:
+                return replace(cached[1], expected_last_session=expected_value)
+            value = self._health_uncached()
+            if isinstance(value.lake_years, list):
+                # a chave precisa cobrir os anos que este cálculo enxergou
+                key = self._health_key(value.lake_years)
+            with self._health_lock:
+                self._health_cache = (key, value)
         return replace(value, expected_last_session=expected_value)
 
     def _health_key(self, years: object) -> tuple[object, ...]:

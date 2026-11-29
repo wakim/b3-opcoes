@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import threading
 from contextlib import asynccontextmanager
 from datetime import date
 from pathlib import Path
@@ -73,6 +74,14 @@ def _mcp_allowed_hosts() -> list[str]:
     configured = os.environ.get("B3_MCP_ALLOWED_HOSTS", "")
     hosts.extend(host.strip() for host in configured.split(",") if host.strip())
     return list(dict.fromkeys(hosts))
+
+
+def _warm_health(service: Any) -> None:
+    """Calcula o `Health` uma vez para encher o cache; falha só é logada."""
+    try:
+        service.health()
+    except Exception:  # noqa: BLE001 - a 1ª chamada HTTP recalcula normalmente
+        log.exception("pré-aquecimento do /api/health falhou")
 
 
 def _api_error(status_code: int, content: dict[str, Any]) -> JSONResponse:
@@ -208,6 +217,11 @@ def create_app() -> FastAPI:
             # /api/health para o valor visível.
             calendar = service.lake_calendar()
             spa.as_of_session = calendar[-1].isoformat() if calendar else None
+            # Pré-aquece o cache do health em segundo plano: a 1ª chamada de
+            # /api/health não paga o cálculo (~14 s). O startup não espera.
+            threading.Thread(
+                target=_warm_health, args=(service,), name="health-warmup", daemon=True
+            ).start()
             # O lifespan do app MCP não roda sozinho quando montado: sem isto o
             # session manager do Streamable HTTP não inicia (armadilha do AGENTS).
             async with mcp_app.router.lifespan_context(mcp_app):

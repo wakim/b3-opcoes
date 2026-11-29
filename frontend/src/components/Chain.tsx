@@ -7,7 +7,7 @@
 import { useMemo, useState, type ReactNode } from 'react'
 import { Link } from '@tanstack/react-router'
 import { brl, fmt } from '../lib/format'
-import { tickerLink } from '../lib/classes'
+import { focusInset, tickerLink } from '../lib/classes'
 import type { ChainData, ChainRow } from '../lib/api'
 import type { OpenMetric } from './metricKeys'
 import { usePresentation, type CopyParams, type PresentationKey } from '../lib/presentation'
@@ -86,6 +86,20 @@ function DetailRow({
     return tip && term ? <InfoTip term={term} variant={variant} side="top">{button}</InfoTip> : button
   }
   return <div className="flex min-h-[28px] w-full items-center justify-between gap-[8px] border-b border-border py-[3px] text-left text-[calc(11px*var(--font-scale))] text-foreground lg:text-detail">{content}</div>
+}
+
+function SeriesCodeLink({ row, side }: { row: ChainRow; side: 'put' | 'call' }) {
+  const p = usePresentation()
+  return (
+    <Link
+      to="/s/$ticker/$maturity"
+      params={{ ticker: row.ticker, maturity: row.maturity }}
+      className={`absolute bottom-[8px] z-10 inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-end whitespace-nowrap font-mono text-[calc(11.5px*var(--font-scale))] leading-[1.2] text-foreground no-underline hover:underline hover:underline-offset-[3px] lg:text-detail lg:leading-table ${side === 'put' ? 'left-[12px]' : 'right-[12px] text-right'} ${focusInset}`}
+      aria-label={p.copy('liquidity', 'open_series', { ticker: row.ticker, maturity: row.maturity }).label}
+    >
+      {row.ticker}
+    </Link>
+  )
 }
 
 function SideDetail({
@@ -254,31 +268,45 @@ export function Chain({
           </div>
           {groupRow.strikes.map((pair, index) => {
             const id = `${groupRow.maturity}:${pair.strike.toFixed(2)}`
+            const detailsId = `chain-details-${groupRow.maturity}-${pair.strike.toFixed(2).replace('.', '-')}`
             const expanded = open === id
+            const seriesLabel = [pair.put?.ticker, pair.call?.ticker].filter(Boolean).join(' / ')
             return (
               <div key={id}>
-                <button
-                  type="button"
-                  className={`grid min-h-[44px] w-full cursor-pointer grid-cols-[1fr_1fr_1fr] gap-[8px] border border-border bg-card px-[12px] py-[8px] text-left text-[calc(12px*var(--font-scale))] tabular-nums text-foreground transition-[background-color] duration-[120ms] ease-[ease] focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-primary aria-expanded:bg-muted lg:text-chain lg:leading-table${index > 0 ? ' border-t-0' : ''}`}
-                  aria-expanded={expanded}
-                  onClick={() => setOpen(expanded ? null : id)}
-                >
-                  <span className="flex min-w-0 flex-col items-start gap-[2px]">
-                    <span className="font-mono tabular-nums">{fmt(pair.put?.iv_pct, 1)}<IvForwardMark flags={pair.put?.flags} /></span>
-                    <span className="font-mono text-[calc(11.5px*var(--font-scale))] leading-[1.2] text-foreground lg:text-detail lg:leading-table">{pair.put?.ticker ?? '—'}</span>
-                  </span>
-                  <span className="flex items-center justify-center font-mono font-medium tabular-nums">{fmt(pair.strike)}</span>
-                  <span className="flex min-w-0 flex-col items-end gap-[2px]">
-                    <span className="font-mono tabular-nums">{fmt(pair.call?.iv_pct, 1)}<IvForwardMark flags={pair.call?.flags} /></span>
-                    <span className="font-mono text-[calc(11.5px*var(--font-scale))] leading-[1.2] text-foreground lg:text-detail lg:leading-table">{pair.call?.ticker ?? '—'}</span>
-                  </span>
-                </button>
-                {expanded && (
-                  <div className="grid grid-cols-2 gap-[12px] rounded-b-[6px] border border-t-0 border-border bg-card p-[12px]">
-                    <SideDetail title={p.copy('put').label} row={pair.put} onMetric={onMetric} onAddLeg={onAddLeg} />
-                    <SideDetail title={p.copy('call').label} row={pair.call} onMetric={onMetric} onAddLeg={onAddLeg} />
-                  </div>
-                )}
+                <div className="relative">
+                  <button
+                    type="button"
+                    className={`grid min-h-[44px] w-full cursor-pointer grid-cols-[1fr_1fr_1fr] gap-[8px] border border-border bg-card px-[12px] py-[8px] text-left text-[calc(12px*var(--font-scale))] tabular-nums text-foreground transition-[background-color] duration-[120ms] ease-[ease] focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-primary aria-expanded:bg-muted lg:text-chain lg:leading-table${index > 0 ? ' border-t-0' : ''}`}
+                    aria-expanded={expanded}
+                    aria-controls={detailsId}
+                    aria-label={p.copy('screen', expanded ? 'chain_collapse' : 'chain_expand', {
+                      series: seriesLabel,
+                      strike: fmt(pair.strike),
+                      maturity: groupRow.maturity,
+                    }).label}
+                    onClick={() => setOpen(expanded ? null : id)}
+                  >
+                    <span className="flex min-w-0 flex-col items-start gap-[2px]">
+                      <span className="font-mono tabular-nums">{fmt(pair.put?.iv_pct, 1)}<IvForwardMark flags={pair.put?.flags} /></span>
+                      <span className={`font-mono text-[calc(11.5px*var(--font-scale))] leading-[1.2] text-foreground lg:text-detail lg:leading-table${pair.put ? ' invisible' : ''}`}>{pair.put?.ticker ?? '—'}</span>
+                    </span>
+                    <span className="flex items-center justify-center font-mono font-medium tabular-nums">{fmt(pair.strike)}</span>
+                    <span className="flex min-w-0 flex-col items-end gap-[2px]">
+                      <span className="font-mono tabular-nums">{fmt(pair.call?.iv_pct, 1)}<IvForwardMark flags={pair.call?.flags} /></span>
+                      <span className={`font-mono text-[calc(11.5px*var(--font-scale))] leading-[1.2] text-foreground lg:text-detail lg:leading-table${pair.call ? ' invisible' : ''}`}>{pair.call?.ticker ?? '—'}</span>
+                    </span>
+                  </button>
+                  {pair.put && <SeriesCodeLink row={pair.put} side="put" />}
+                  {pair.call && <SeriesCodeLink row={pair.call} side="call" />}
+                </div>
+                <div id={detailsId} hidden={!expanded} className="grid grid-cols-2 gap-[12px] rounded-b-[6px] border border-t-0 border-border bg-card p-[12px]">
+                  {expanded && (
+                    <>
+                      <SideDetail title={p.copy('put').label} row={pair.put} onMetric={onMetric} onAddLeg={onAddLeg} />
+                      <SideDetail title={p.copy('call').label} row={pair.call} onMetric={onMetric} onAddLeg={onAddLeg} />
+                    </>
+                  )}
+                </div>
               </div>
             )
           })}

@@ -1105,9 +1105,17 @@ export const PRESENTATION = {
       term_note: v('{iv} é a do {strike} de |{delta}| mais próximo de 0,5; {liquid} = séries líquidas no vencimento.', '{iv} é a medida da opção de {strike} mais próxima do dinheiro; {liquid} são as opções do vencimento.'),
       term_without_iv: v('Ver os {count} vencimentos sem {iv}', 'Ver os {count} vencimentos sem {iv}'),
       chain_filter: v('Filtro da cadeia', 'Filtro das opções'),
+      chain_expand: v(
+        'Expandir detalhes de {series}, strike {strike}, vencimento {maturity}',
+        'Expandir detalhes das opções {series}, preço de exercício {strike}, vencimento {maturity}',
+      ),
+      chain_collapse: v(
+        'Recolher detalhes de {series}, strike {strike}, vencimento {maturity}',
+        'Recolher detalhes das opções {series}, preço de exercício {strike}, vencimento {maturity}',
+      ),
       chain_code_hint: v(
-        'Código abaixo da IV; na linha expandida, abre a ficha da série.',
-        'O código aparece abaixo da volatilidade; abra a linha e toque no código para ver o histórico.',
+        'Código abaixo da IV; abre a ficha da série. O restante da linha expande os detalhes.',
+        'O código aparece abaixo da volatilidade e abre o histórico. Toque no restante da linha para ver os detalhes.',
       ),
       term_open_chain: v(
         'Ver as opções com vencimento em {maturity}',

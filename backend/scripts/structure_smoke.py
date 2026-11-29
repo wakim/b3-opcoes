@@ -100,7 +100,9 @@ BODIES: dict[str, Body] = {
     },
 }
 
-# conferência à mão (data/out/f4-conferencia.py): spot 42,67, forward 43,168929, df 0,989178031
+# conferência à mão (data/out/f4-conferencia.py): spot 42,67, forward 43,168929
+# (par adjacente com call americana; o gravado é 43,169259), df 0,989178031 (modelo 5;
+# no modelo 7 é 0,989855 — o payoff não depende do df).
 HAND: dict[str, dict[str, Any]] = {
     "coberta": {
         "net": 4109.0,

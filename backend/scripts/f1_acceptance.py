@@ -14,7 +14,6 @@ para o relatório da sessão. Critérios:
 
 import datetime as dt
 import math
-import statistics
 from pathlib import Path
 
 import duckdb
@@ -43,12 +42,13 @@ print(f"6) PETR4 RR25: {rows[1]}/{rows[0]} negativos = {100 * rows[1] / max(rows
 # ------------------------------------------------------- 5. salto do ATM 30d
 series = con.execute(
     """
-    SELECT refdate, iv_atm_30d FROM read_parquet('/data/metrics_underlying/year=2026/part-0.parquet')
+    SELECT refdate, iv_atm_30d
+    FROM read_parquet('/data/metrics_underlying/year=2026/part-0.parquet')
     WHERE underlying='PETR4' AND iv_atm_30d IS NOT NULL ORDER BY refdate
     """
 ).fetchall()
 jumps = []
-for (d0, v0), (d1, v1) in zip(series, series[1:]):
+for (_d0, v0), (d1, v1) in zip(series, series[1:], strict=False):
     jumps.append((abs(v1 - v0), d1))
 jumps.sort(reverse=True)
 over = [j for j in jumps if j[0] > 2.0]
@@ -157,9 +157,10 @@ for o in options:
     if price <= 0:
         continue
     t = du / 252.0
-    base, _ = implied_vol_detail(price, 4316.93, o.strike, t, df_at(du, 0.0), is_call=o.side == "C")
-    plus, _ = implied_vol_detail(price, 4316.93, o.strike, t, df_at(du, 1.0), is_call=o.side == "C")
-    minus, _ = implied_vol_detail(price, 4316.93, o.strike, t, df_at(du, -1.0), is_call=o.side == "C")
+    is_call = o.side == "C"
+    base, _ = implied_vol_detail(price, 4316.93, o.strike, t, df_at(du, 0.0), is_call=is_call)
+    plus, _ = implied_vol_detail(price, 4316.93, o.strike, t, df_at(du, 1.0), is_call=is_call)
+    minus, _ = implied_vol_detail(price, 4316.93, o.strike, t, df_at(du, -1.0), is_call=is_call)
     if None not in (base, plus, minus):
         ivs.append((
             max(abs(plus - base), abs(minus - base)) * 100,
@@ -172,6 +173,9 @@ if ivs:
     # Reportar também o max nela — o domínio em que a IV realmente é usada. Limiar inalterado.
     band = [v for v, m in ivs if m <= 0.10]
     if band:
-        print(f"   na banda validada |ln(K/F)|≤0,10: n={len(band)}, max|ΔIV| = {max(band):.3f} vol points")
+        print(
+            f"   na banda validada |ln(K/F)|≤0,10: n={len(band)}, "
+            f"max|ΔIV| = {max(band):.3f} vol points"
+        )
 else:
     print("4) sem amostra")

@@ -99,10 +99,12 @@ UnderlyingDetail(as_of_session, model_version, ticker, in_universe,
 - `summary` = **a mesma linha** de `screen_bundle(date)` (campos e unidades de `ScreenRow`,
   sem `signal_class`); papel fora do universo → `summary = None` + `in_universe = false` +
   nota.
-- `TermRow(maturity, t, iv_atm, atm_strike_brl, forward_brl, forward_method, exp_move_1s,
-  n_strikes, n_liquid_strikes)`:
+- `TermRow(maturity, t, iv_atm, atm_strike_brl, atm_ticker, atm_side, forward_brl,
+  forward_method, exp_move_1s, n_strikes, n_liquid_strikes)`:
   - `iv_atm` = IV da série com `|Δ|` mais próximo de 0,5 naquele vencimento (seleção sobre o
     que está gravado; não recalcula IV);
+  - `atm_ticker`/`atm_side` = código e lado dessa mesma série; `null` quando não há ATM.
+    Não são inferidos pelo strike nem pela série líquida da `chain`;
   - `forward_brl` = paridade put-call **reconstruída dos mids gravados** com
     `derive.forward.forward_by_parity` (mesma função pura do pipeline; `method` diz
     `crossing`/`ols`/`none`, `null` quando não há par honesto);

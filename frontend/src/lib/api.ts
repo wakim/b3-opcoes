@@ -256,6 +256,9 @@ export interface Term {
   t: number
   iv_atm: number | null
   atm_strike_brl: number | null
+  /** Série exata selecionada para a IV ATM do vencimento. */
+  atm_ticker: string | null
+  atm_side: string | null
   forward_brl: number | null
   forward_method: 'crossing' | 'ols' | 'none'
   exp_move_1s: number | null

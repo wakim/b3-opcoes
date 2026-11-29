@@ -1112,6 +1112,7 @@ export const PRESENTATION = {
         'Ver as opções com vencimento em {maturity}',
         'Ver as opções que vencem em {maturity}',
       ),
+      term_atm_code: v('ATM {ticker}', 'opção {ticker}'),
     },
   ),
 

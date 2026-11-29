@@ -226,7 +226,7 @@ O gráfico "Fechamento do papel" mostra esse número pregão a pregão. Desdobra
 
 **Na estrutura (F4)** — `delta`, `gamma`, `theta_brl` e `vega_brl` agregados. Perna sem grega gravada contribui 0 (o campo da perna mostra `null`); a soma não inventa número.
 
-**No MCP (F3)** — cada vencimento traz `iv_atm`, `forward_brl`/`forward_method`, `exp_move_1s` e as contagens `n_strikes` (strikes distintos com série no dia) e `n_liquid_strikes` (quantos têm ao menos uma série na regra §6.9). A contagem é do dia, não do histórico.
+**No MCP (F3)** — cada vencimento traz `iv_atm`, `atm_ticker`/`atm_side` (código e lado da série usada nessa IV), `forward_brl`/`forward_method`, `exp_move_1s` e as contagens `n_strikes` (strikes distintos com série no dia) e `n_liquid_strikes` (quantos têm ao menos uma série na regra §6.9). A contagem é do dia, não do histórico.
 
 ## Volume e open interest
 

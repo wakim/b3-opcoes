@@ -337,6 +337,7 @@ function TickerPage() {
             {term.map((point) => (
               <option key={point.maturity} value={point.maturity}>
                 {dateBr(point.maturity)}
+                {point.atm_ticker ? ` · ${p.copy('screen', 'term_atm_code', { ticker: point.atm_ticker }).label}` : ''}
                 {point.iv_atm == null ? ` · ${p.copy('chart', 'no_iv').label}` : ` · ${p.copy('iv_pct', 'column').label} ${fmt(point.iv_atm, 1)}`}
               </option>
             ))}

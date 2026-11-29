@@ -958,6 +958,9 @@ class TermRow:
     iv_atm: float | None
     """% a.a.; `None` quando nenhuma série com IV/Δ existe no vencimento."""
     atm_strike_brl: float | None
+    atm_ticker: str | None
+    """Código da série selecionada para `iv_atm` (não é inferido pelo strike)."""
+    atm_side: str | None
     forward_brl: float | None
     forward_method: str
     """`crossing` | `ols` | `none` (o que a paridade conseguiu)."""
@@ -5577,6 +5580,8 @@ def _term_rows(
                 t=t_value,
                 iv_atm=None if atm is None else atm.iv_pct,
                 atm_strike_brl=None if atm is None else atm.strike_brl,
+                atm_ticker=None if atm is None else atm.ticker,
+                atm_side=None if atm is None else atm.side,
                 forward_brl=forward_brl,
                 forward_method=saved.forward_method if saved is not None else "none",
                 exp_move_1s=exp_move,

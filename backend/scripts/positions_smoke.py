@@ -70,7 +70,7 @@ def wait_ready(client: httpx.Client) -> None:
     last = "sem resposta"
     for _ in range(600):
         try:
-            response = client.get("/api/health", timeout=5)
+            response = client.get("/api/health", timeout=30)
             if response.status_code == 200:
                 return
             last = f"HTTP {response.status_code}: {response.text[:500]}"

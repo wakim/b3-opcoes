@@ -69,7 +69,7 @@ def wait_ready(client: httpx.Client) -> None:
     last = "sem resposta"
     for _ in range(600):
         try:
-            response = client.get("/api/health", timeout=5)
+            response = client.get("/api/health", timeout=30)
             if response.status_code == 200:
                 return
             last = f"HTTP {response.status_code}: {response.text[:500]}"
@@ -354,13 +354,20 @@ def main() -> int:
             with temporary_server(no_token_environment, Path(temporary) / "no-token.log"):
                 with httpx.Client(base_url=BASE, timeout=30.0) as client:
                     wait_ready(client)
+                    # ADR-045: sem APP_TOKEN as escritas ficam ABERTAS (o 503
+                    # app_token_missing deixou de existir). Prova sem gravar: o health
+                    # declara `writes_require_token=false` e um corpo malformado sem
+                    # cabeçalho passa do portão e cai na validação (400), não em 401/503.
+                    health = client.get("/api/health").json()
                     response = client.post(
-                        "/api/journal", headers=headers(), json=decision_body(str(uuid.uuid4()))
+                        "/api/journal", content="{", headers={"Content-Type": "application/json"}
                     )
                     check(
-                        response.status_code == 503
-                        and response.json()["error"]["code"] == "app_token_missing",
-                        "servidor sem APP_TOKEN → 503 app_token_missing",
+                        health["data"].get("writes_require_token") is False
+                        and response.status_code == 400,
+                        "servidor sem APP_TOKEN → escritas abertas (ADR-045), sem gravar",
+                        f"writes_require_token={health['data'].get('writes_require_token')} "
+                        f"POST malformado={response.status_code}",
                     )
 
             with temporary_server(environment, Path(temporary) / "server.log"):

@@ -69,7 +69,14 @@ def main() -> int:
             "as_of_session = 2026-11-23",
             str(body.get("as_of_session")),
         )
-        check(body.get("model_version") == 2, "model_version = 2", str(body.get("model_version")))
+        # O modelo vigente é o do health, não um número cravado (o lake sobe de
+        # modelo a cada mudança de fórmula; 2 era o de 24/11).
+        current_model = http.get("/api/health").json().get("model_version")
+        check(
+            body.get("model_version") == current_model,
+            "model_version = o do health",
+            f"{body.get('model_version')} × {current_model}",
+        )
         rows = body.get("data", {}).get("rows", [])
         meta = body.get("meta", {})
         check(bool(rows), "top 20 não vazio", f"n={len(rows)}")
@@ -154,7 +161,11 @@ def main() -> int:
                 "IV/delta/spread/liquidez batem com o chain",
                 matched["ticker"],
             )
-            series = http.get(f"/api/s/{matched['ticker']}/{matched['maturity']}").json()
+            # Mesma sessão da liquidez: sem `date` a série devolve a última sessão
+            # do lake (passava por coincidência quando 23/11 era a última).
+            series = http.get(
+                f"/api/s/{matched['ticker']}/{matched['maturity']}", params={"date": SESSION}
+            ).json()
             PAYLOADS.append(series)
             check(
                 near(matched["strike_brl"], series["data"]["strike_brl"])

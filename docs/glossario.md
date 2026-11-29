@@ -80,6 +80,8 @@ O gráfico "Fechamento do papel" mostra esse número pregão a pregão. Desdobra
 
 **No painel** — `Δ −0,41`: se a ação cair R$ 1,00, o prêmio sobe ~R$ 0,41 (na primeira ordem).
 
+**Convenção** — o delta do painel é o do Black-76 **descontado**: `DF·N(d1)` na call e `−DF·N(−d1)` na put, com `DF` da curva DI. Alguns sites mostram só `N(d1)`, com o forward `spot·e^(rT)` e sem provento; a diferença de `DF` (~1% em 20 pregões) e de forward aparece no segundo ou terceiro decimal. Veja **Convenções e comparação com outros sites**.
+
 ## Prêmio líquido de uma estrutura
 
 **O que é** — a soma do que você paga (pernas compradas) e recebe (pernas vendidas) para montar a estrutura, **por ação × quantidade**. Positivo = **débito** (você pagou); negativo = **crédito** (você recebeu).
@@ -134,6 +136,8 @@ O gráfico "Fechamento do papel" mostra esse número pregão a pregão. Desdobra
 
 **No painel** — `RV20 22,1 · RV60 24,7`: o papel está mais calmo nas últimas 4 semanas do que nos últimos 3 meses.
 
+**Convenção** — o painel **exclui da RV os pregões de data ex de provento** (calendário do B2, por evento). Só bate com outro site se as datas ex excluídas forem as mesmas: o OBM publica só o provento **mais recente**. ITUB4 paga provento mensal: a RV60 de 27/11/2026 é **47,81** com as datas do B2 e **47,97** com a do OBM (0,16 ponto de diferença, só por isso). Veja **Convenções e comparação com outros sites**.
+
 ## Pregão dominante na RV
 
 **O que é** — o pregão que mais pesa na oscilação dos últimos 30 pregões, e quanto da variância (de fechamento a fechamento) ele explica sozinho. Com 30 pregões "normais", o maior dia responde por uns 20%. A partir de metade, o painel avisa: a RV, o VRP e o z-score daquele papel estão contando a história de um dia.
@@ -165,6 +169,8 @@ O gráfico "Fechamento do papel" mostra esse número pregão a pregão. Desdobra
 **Erro comum** — chamar de "skew" o nível de IV. Skew é **inclinação**. RR negativo = puts mais caras (proteção demandada); RR positivo = calls mais caras (corrida por upside).
 
 **No painel** — `RR 25Δ −4,2`: puts 4,2 pontos de vol mais caras que calls. RR negativo é o normal em ação brasileira.
+
+**Convenção** — o `rr25` do painel é `IV(call 25Δ) − IV(put 25Δ)`. O "skew 25Δ" do OBM é outra conta: `IV(put 25Δ) − IV(put 50Δ)` (inclinação só do lado das puts, em ~30 dias corridos) e **não** é o RR25; não compare os dois números. Veja **Convenções e comparação com outros sites**.
 
 ## Butterfly
 
@@ -362,6 +368,8 @@ O gráfico "Fechamento do papel" mostra esse número pregão a pregão. Desdobra
 
 **No painel** — `Θ R$ 0,008 · −0,56%/dia`: em 10 dias úteis, ~5,5% do prêmio evapora se nada mais mudar. E o decaimento **acelera** na última semana.
 
+**Convenção** — o theta do painel é **por dia útil** (Θ anual ÷ 252). Calculadoras que usam **dia corrido** (a B3Lab divide por 365) mostram um número menor para a mesma opção: para comparar, multiplique o nosso por 252/365 (≈ 0,69). Veja **Convenções e comparação com outros sites**.
+
 ## Vega
 
 **O que é** — quanto o prêmio muda para cada 1 ponto de volatilidade implícita.
@@ -388,7 +396,7 @@ O gráfico "Fechamento do papel" mostra esse número pregão a pregão. Desdobra
 
 **Forward 30d do papel** — `forward_30d` é levado a 30 dias úteis interpolando `ln(F/S)` em `t` entre os dois vencimentos em volta de 30 du; sem vencimento dos dois lados é `null` + `no_30d_bracket` (ADR-053). Não é o forward do primeiro vencimento.
 
-**No MCP (F3)** — a estrutura a termo devolve `forward_brl` por vencimento e `forward_method`: `crossing` (strike onde call = put), `ols` (ajuste na banda OTM) ou `none` (nenhum par honesto → `null`). O forward é reconstruído na leitura a partir dos `mid`s gravados, com a mesma função pura do pipeline; nenhuma métrica é reescrita.
+**No MCP (F3)** — a estrutura a termo devolve `forward_brl` por vencimento e `forward_method`: `crossing` (strike onde call = put), `ols` (ajuste na banda OTM) ou `none` (nenhum par honesto → `null`). O forward é o que o pipeline grava em `metrics_term` (com as guardas de pares mínimos e de carry); a API só lê, sem reconstruir nada (ADR-054/055). Vencimento sem forward utilizável vem `null` com a flag do motivo.
 
 ## Sensibilidade da IV ao forward
 
@@ -411,6 +419,26 @@ O gráfico "Fechamento do papel" mostra esse número pregão a pregão. Desdobra
 **Erro comum** — achar que uma das duas IV está errada. Elas respondem a perguntas diferentes: a nossa preserva a paridade do mercado; a dos sites é a convenção "spot + juros". Compare as duas só para saber se a diferença com outro site vem da convenção.
 
 **Quando fica vazia** — `no_spot` (sem fechamento do papel), `no_rates` (sem curva ou prazo além do último nó), `below_intrinsic_site` (sob `F = S/DF` o preço da opção fica **abaixo do valor intrínseco**: é a própria diferença de convenção, esperada em ITM profunda de papel que paga provento) e `iv_site_unavailable` (a inversão não convergiu). Nunca zero.
+
+## Convenções e comparação com outros sites
+
+**O que é** — o painel segue convenções próprias (Black-76, `DF` da curva DI, forward da paridade, dia útil). Outros sites seguem outras. Quando um número do painel não bate com o de OBM, opcoes.net ou B3Lab, na maioria dos casos **não é erro de nenhum dos lados**: é convenção. Esta ficha reúne onde as diferenças moram.
+
+**Theta** — no painel, por **dia útil** (Θ anual ÷ 252); na B3Lab, por **dia corrido** (Θ ÷ 365). Para comparar: nosso × 252/365.
+
+**Delta** — no painel, **descontado**: `DF·N(d1)` (Black-76). No OBM, `N(d1)` com forward `spot·e^(rT)`, sem provento. A diferença de `DF` e de forward é pequena perto do dinheiro.
+
+**Skew 25Δ** — no painel, `rr25 = IV(call 25Δ) − IV(put 25Δ)`. No OBM, `IV(put 25Δ) − IV(put 50Δ)`. Não são a mesma medida.
+
+**Volatilidade realizada** — no painel, Yang-Zhang sem os pregões de data ex do B2. A VH do opcoes.net é fechamento a fechamento; o OBM só conhece o provento mais recente. Só bate com as mesmas datas ex.
+
+**IV da série** — no painel, o forward da paridade (embute o provento esperado). OBM e opcoes.net usam `F = S·e^(rT)`: veja **IV no padrão dos sites**.
+
+**Erro comum** — concluir que o painel "errou" porque outro site mostra um número diferente. Antes, confira o que cada um calcula. Onde a convenção é a causa, o painel traz a ferramenta para ver: **Sensibilidade da IV ao forward** (a série é sensível a essa escolha?), **Dividendo implícito por vencimento** (quanto provento o forward embute) e **IV no padrão dos sites** (o número que o outro site mostraria).
+
+**No painel** — ITUB4, RV60 em 27/11/2026: 47,8102 com as datas ex do B2 e 47,9735 com as do OBM; recalculada com o OHLC do próprio OBM e as datas do B2, dá 47,81023, igual ao painel (diferença 2e-7). A divergência era o calendário de proventos, não a fórmula.
+
+**Fora desta tabela** — preço, strike, vencimento e `du` não têm convenção diferente; o `du` do OBM conta a partir do dia da captura (pode ter 1 a menos) e inclui 24/12 e 31/12 como dia útil, que o painel exclui. Estas fichas valem para os dois perfis (Expert e Leigo): o perfil muda o rótulo do campo na tela, não esta explicação nem os números.
 
 ## Fator de desconto (DF)
 

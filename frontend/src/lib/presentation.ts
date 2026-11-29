@@ -143,6 +143,13 @@ export const PRESENTATION = {
     },
   ),
 
+  iv_atm_30cd: e(
+    'IV ATM 30 dias corridos (sites)', 'Volatilidade em 30 dias corridos, como outros sites',
+    'IV no dinheiro levada a 30 dias corridos, o prazo do OBM. Referência de comparação; não é a IV ATM 30d do produto (30 pregões).',
+    'Só para comparar com outros sites, que contam 30 dias corridos. A do painel conta 30 pregões.',
+    'iv-atm-30-dias-corridos-comparacao',
+  ),
+
   iv_pct: e(
     'Volatilidade implícita', 'Volatilidade implícita (IV)',
     'Volatilidade que o preço da opção pede, ao ano.',

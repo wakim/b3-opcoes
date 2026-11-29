@@ -56,6 +56,7 @@ const KEYS: Record<string, string> = {
   // Nível 2 — contexto
   iv_atm_30d: 'iv-atm-30d',
   iv_atm: 'iv-atm-30d',
+  iv_atm_30cd: 'iv-atm-30-dias-corridos-comparacao',
   iv_rank_252: 'iv-rank-e-percentil',
   iv_pct_252: 'iv-rank-e-percentil',
   rv20: 'volatilidade-realizada-rv',
@@ -174,6 +175,7 @@ const FIELD_PRESENTATION: Record<string, PresentationKey> = {
   vega_brl: 'vega',
   iv_fwd_sensitivity_pts: 'iv_forward_sens',
   iv_site_pct: 'iv_site',
+  iv_atm_30cd: 'iv_atm_30cd',
   gamma: 'gamma',
   forward_brl: 'forward',
   forward_30d: 'forward',

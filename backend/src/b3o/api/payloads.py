@@ -140,6 +140,8 @@ def underlying_payload(
             detail.smile_maturity.isoformat() if detail.smile_maturity else None
         ),
         "history": history,
+        "iv_atm_30cd": detail.iv_atm_30cd,
+        "iv_atm_30cd_flags": list(detail.iv_atm_30cd_flags),
         "notes": list(detail.notes),
         "counts": {
             "term": len(detail.term),

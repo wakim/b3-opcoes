@@ -131,6 +131,12 @@ function TickerPage() {
           emphasis
         />
         <GlossaryMetric
+          field="iv_atm_30cd"
+          term="iv_atm_30cd"
+          value={fmt(data.iv_atm_30cd)}
+          onOpen={openMetric}
+        />
+        <GlossaryMetric
           field="vrp"
           term="vrp"
           value={fmt(summary?.vrp)}

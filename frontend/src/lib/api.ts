@@ -293,6 +293,8 @@ export interface Underlying {
   smile: Smile[]
   smile_maturity: string | null
   history: History[]
+  iv_atm_30cd: number | null
+  iv_atm_30cd_flags: string[]
   notes: string[]
   counts: { term: number; smile: number; history: number }
 }

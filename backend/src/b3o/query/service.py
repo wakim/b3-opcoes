@@ -1015,6 +1015,10 @@ class UnderlyingDetail:
     history: list[HistoryRow]
     notes: list[str]
     """Explicações de seção vazia/flag, nunca número inventado."""
+    iv_atm_30cd: float | None = None
+    """IV ATM a 30 dias **corridos**, % a.a., só para comparar com sites (F12.1)."""
+    iv_atm_30cd_flags: list[str] = field(default_factory=list)
+    """`no_30cd_bracket` quando não há vencimento com IV dos dois lados de 30 corridos."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -2283,7 +2287,9 @@ class QueryService:
                         "linha em metrics_underlying"
                     )
 
-        rows = self._chain_rows(paper, session) if {"term", "smile"} & wanted else []
+        rows = (
+            self._chain_rows(paper, session) if {"summary", "term", "smile"} & wanted else []
+        )
         if {"term", "smile"} & wanted and not rows:
             notes.append(
                 "no_options: nenhuma série de opção do papel com métrica nesta sessão "
@@ -2302,6 +2308,12 @@ class QueryService:
             )
         if "term" in wanted and rows and not term:
             notes.append("term: nenhum vencimento com série utilizável nesta sessão")
+
+        iv_30cd: float | None = None
+        iv_30cd_flags: list[str] = []
+        if "summary" in wanted and rows:
+            points = term or _term_rows(rows, self._stored_term(paper, session))
+            iv_30cd, iv_30cd_flags = _iv_atm_30cd(points, session)
 
         smile: list[SmileRow] = []
         smile_maturity: date | None = None
@@ -2355,6 +2367,8 @@ class QueryService:
             smile_maturity=smile_maturity,
             history=history,
             notes=notes,
+            iv_atm_30cd=iv_30cd,
+            iv_atm_30cd_flags=iv_30cd_flags,
         )
 
     def chain(
@@ -5574,6 +5588,37 @@ def _term_rows(
             )
         )
     return result
+
+
+def _iv_atm_30cd(term: Sequence[TermRow], session: date) -> tuple[float | None, list[str]]:
+    """IV ATM a 30 dias corridos, só para comparar com sites (F12.1, ADR-067).
+
+    Usa o `iv_atm` por vencimento do `term` (nenhum número novo no lake). Tempo
+    em dias corridos/365 (`τ = (vencimento − sessão).dias/365`); variância total
+    `iv²·τ` interpolada linear em `τ` entre o último vencimento com `τ ≤ 30/365`
+    e o primeiro com `τ > 30/365`; `iv = √(var/τ*)`. Vencimento do próprio dia
+    (`τ = 0`) e sem IV ficam de fora; sem os dois lados → `None` + `no_30cd_bracket`.
+    """
+    target = 30.0 / 365.0
+    points = sorted(
+        (
+            ((row.maturity - session).days / 365.0, float(row.iv_atm) / 100.0)
+            for row in term
+            if row.iv_atm is not None and (row.maturity - session).days > 0 and row.iv_atm > 0
+        ),
+        key=lambda point: point[0],
+    )
+    below = [point for point in points if point[0] <= target]
+    above = [point for point in points if point[0] > target]
+    if not below or not above:
+        return None, ["no_30cd_bracket"]
+    tau_lo, iv_lo = below[-1]
+    tau_hi, iv_hi = above[0]
+    var_lo = iv_lo * iv_lo * tau_lo
+    var_hi = iv_hi * iv_hi * tau_hi
+    weight = (target - tau_lo) / (tau_hi - tau_lo)
+    variance = var_lo + weight * (var_hi - var_lo)
+    return 100.0 * math.sqrt(variance / target), []
 
 
 def _smile_rows(rows: Sequence[ChainRow], maturity: date) -> list[SmileRow]:

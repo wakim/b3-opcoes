@@ -112,13 +112,27 @@ O gráfico "Fechamento do papel" mostra esse número pregão a pregão. Desdobra
 
 ## IV ATM 30d
 
-**O que é** — a volatilidade implícita (IV) da opção no dinheiro, padronizada para 30 dias. É o "termômetro" do papel, comparável entre semanas e entre papéis diferentes.
+**O que é** — a volatilidade implícita (IV) da opção no dinheiro, padronizada para **30 pregões** (≈ 6 semanas, ~42 dias corridos), **não** 30 dias corridos. É o "termômetro" do papel, comparável entre semanas e entre papéis diferentes.
 
 **Erro comum** — comparar IV de vencimentos diferentes. A IV do vencimento mais próximo sobe e desce com o calendário, criando serra dente de serra. Por isso o painel **interpola** para 30 dias em vez de pegar o vencimento mais próximo.
+
+**Convenção** — sites como o OBM publicam a IV no dinheiro a **30 dias corridos**. Com a estrutura a termo inclinada, o prazo mais longo do painel (~42 corridos) dá tipicamente ~1 ponto de diferença: não é erro de nenhum dos lados. Para ver o número no prazo dos sites, veja **IV ATM 30 dias corridos (comparação)** e **Convenções e comparação com outros sites**.
 
 **No painel** — `IV ATM 30d 28,4` é comparável com a de ontem, com a de outro papel e com a sua própria média de 12 meses.
 
 **Na estrutura a termo (F3)** — cada vencimento mostra um `iv_atm` **selecionado** na série com `|Δ|` mais próximo de 0,5 do que está gravado (as puts têm Δ negativo; o `side` diz o sinal). É leitura para olhar o formato da curva, não substitui o ATM 30d oficial, que é interpolado em variância total e mora em `metrics_underlying`.
+
+## IV ATM 30 dias corridos (comparação)
+
+**O que é** — a IV no dinheiro levada a **30 dias corridos**, o prazo que o OBM usa ("VI no dinheiro, 30 dias"). É uma **referência de comparação**: a IV do painel segue sendo a **IV ATM 30d** (30 pregões, ~42 corridos); este número nunca é gravado nem entra em rank, VRP ou estrutura.
+
+**Como é calculada** — na leitura, a partir do `iv_atm` de cada vencimento da estrutura a termo (os mesmos pontos da tabela). Tempo em dias corridos ÷ 365: `τ = (vencimento − sessão)/365`. A variância total `IV²·τ` é interpolada em linha reta em `τ` entre o último vencimento com 30 corridos ou menos e o primeiro além deles; a IV é `√(variância / (30/365))`. O vencimento do próprio dia e os sem IV ficam de fora.
+
+**Por que difere da 30d do painel** — a do painel é interpolada em **pregões** (30/252, ~42 corridos). Com a curva inclinada (prazo mais longo com IV maior ou menor), prazos diferentes dão números diferentes; a diferença some quando a curva é plana. Medido em 27/11/2026 contra o OBM (modelo 7), diferença da 30d do painel → da 30 corridos: PETR4 −1,46 → −0,24 ponto, VALE3 −1,31 → −0,40, ITUB4 −0,85 → −0,43, BOVA11 −0,77 → +0,20.
+
+**Erro comum** — achar que as duas IV competem. Uma é a do painel (comparável com a própria história e com a RV, que também é em pregões); a outra só traduz o prazo para comparar com sites.
+
+**Quando fica vazia** — `no_30cd_bracket`: não há vencimento com IV dos dois lados de 30 dias corridos. Nunca zero.
 
 ## IV rank e percentil
 
@@ -433,6 +447,8 @@ O gráfico "Fechamento do papel" mostra esse número pregão a pregão. Desdobra
 **Volatilidade realizada** — no painel, Yang-Zhang sem os pregões de data ex do B2. A VH do opcoes.net é fechamento a fechamento; o OBM só conhece o provento mais recente. Só bate com as mesmas datas ex.
 
 **IV da série** — no painel, o forward da paridade (embute o provento esperado). OBM e opcoes.net usam `F = S·e^(rT)`: veja **IV no padrão dos sites**.
+
+**IV ATM 30d** — no painel, **30 pregões** (~42 dias corridos); o OBM usa **30 dias corridos**. Com a estrutura a termo inclinada, a diferença típica é de ~1 ponto. O painel mostra a conta no prazo dos sites em **IV ATM 30 dias corridos (comparação)**.
 
 **Erro comum** — concluir que o painel "errou" porque outro site mostra um número diferente. Antes, confira o que cada um calcula. Onde a convenção é a causa, o painel traz a ferramenta para ver: **Sensibilidade da IV ao forward** (a série é sensível a essa escolha?), **Dividendo implícito por vencimento** (quanto provento o forward embute) e **IV no padrão dos sites** (o número que o outro site mostraria).
 

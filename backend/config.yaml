@@ -21,7 +21,11 @@ log_level: INFO
 # v5 (28/11/2026): estilo A/E pelo sufixo depois da raiz — raiz terminada em `E`
 # (VALE, WEGE, BBSE…) com token = raiz pura é americana, e era gravada `E`. Muda o
 # parse (raw_cotahist), os legs e a escolha do par europeu no forward. Ver ADR-057.
-model_version: 6
+# v6 (29/11/2026): DF com taxa efetiva, ln DF = −ln(1+r)·du/252 (era exp(−r·T) com a
+# taxa efetiva). Ver ADR-065.
+# v7 (29/11/2026): teto de carry do forward acima da curva +5% → +6% a.a. (medido:
+# o excesso positivo é ruído transitório, sem quebra em 5). Ver ADR-066.
+model_version: 7
 
 # Fonte do COTAHIST (medido em 22/11/2026 — ver AGENTS.md):
 # o padrão antigo arquivos.b3.com.br/dados/pregao/cotahist/ está morto (404);

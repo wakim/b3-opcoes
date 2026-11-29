@@ -30,8 +30,8 @@ data anterior (é o teste que o G2 vai caçar).
   strikes com IV válida (o ATM precisa dos dois vizinhos de F); a flag serve
   para excluir a série do skew/butterfly (RR25/BFLY25);
 - **forward só com ≥ 3 pares utilizáveis** e com carry plausível
-  (`|ln(F/S)/T − r| ≤ 5% a.a.`): senão o vencimento fica sem `F`, a série ganha
-  `forward_outlier`/`no_forward` e o ATM não o usa — nunca se "conserta" o F.
+  (`ln(F/S)/T − r ≤ +6% a.a.`, dividendo até 25% a.a.): senão o vencimento fica
+  sem `F`, a série ganha `forward_outlier`/`no_forward` e o ATM não o usa — nunca se "conserta" o F.
 
 **Falha de um papel não derruba a data:** sem taxa, sem forward, sem spot ou
 vencimento vencido viram `None` + flag; só falha estrutural (lake ausente,
@@ -146,14 +146,15 @@ inteira inflava `inconsistent` sem informar nada: 2.425 de 14.000 séries com a
 banda de ±60%, contra <10% com esta.
 """
 
-FORWARD_CARRY_TOL = 0.05
+FORWARD_CARRY_TOL = 0.06
 FORWARD_DIVIDEND_MAX = 0.25
 """Carry do forward contra a curva: `ln(F/S)/T = r − q` (ADR-020, assimétrico).
 
 `F` pode **cair** por provento legítimo (até `q = 25% a.a.`); só não pode subir
-acima da curva (rejeitado acima de `+5% a.a.` — nesse lado só existe print velho
-ou bracket de 2 pontos). Fora da faixa, o vencimento fica sem `F`, a série ganha
-`forward_outlier` e o ATM não o usa — nunca se "conserta" o forward na mão.
+acima da curva (rejeitado acima de `+6% a.a.`, ADR-066 — nesse lado só existe ruído
+de horário, print velho ou bracket de 2 pontos). Fora da faixa, o vencimento fica
+sem `F`, a série ganha `forward_outlier` e o ATM não o usa — nunca se "conserta"
+o forward na mão.
 """
 
 FLAG_FORWARD_FEW_PAIRS = "forward_few_pairs"
@@ -1304,7 +1305,7 @@ def _carry_plausible(
     reais e medidas:
 
     - **lado positivo** (F acima do que a curva permite) só existe com print
-      errado/par de 2 pontos — rejeita acima de 5% a.a.;
+      errado/par de 2 pontos — rejeita acima de 6% a.a. (ADR-066; era 5% até o modelo 6);
     - **lado negativo** é dividendo esperado, legítimo: BBAS3 em 18/12/2026 tem
       `q ≈ 7,3% a.a.` e caía na regra simétrica (perdia o ATM). Passa a valer até
       **25% a.a.** de dividendo implícito; acima disso o número não é mercado.

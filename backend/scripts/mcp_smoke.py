@@ -6,10 +6,11 @@ contra o servidor `app` no ar. O que ele prova, com saída colada:
 1. `tools/list` traz `health`, `screen`, `underlying`, `chain`, `series`, `events`,
    `positions` e `structure_eval`, cada uma com "Use quando" e "Não use para" e sem
    vocabulário preditivo;
-2. `screen` de 19/11 devolve 289/163/126, IV mediana 31,112 e VRP −30,555
-   (n=34, modelo 6; 31,146/−32,477 n=36 no modelo 5 e 31,43/−30,66 n=35 no modelo 2 —
-   conferidas no Parquet em 29/11/2026), com no máximo 60 linhas e `truncated` coerente;
-3. `underlying PETR4` traz spot 42,67, IV 31,40 (modelo 6; 31,43 até o 5),
+2. `screen` de 19/11 devolve 289/163/126, IV mediana 31,112 e VRP −32,511
+   (n=36, modelo 7; n=34 no 6, 31,146/−32,477 n=36 no modelo 5 e 31,43/−30,66
+   n=35 no modelo 2 — conferidas no Parquet em 29/11/2026), com no máximo 60
+   linhas e `truncated` coerente;
+3. `underlying PETR4` traz spot 42,67, IV 31,40 (modelo 6 em diante; 31,43 até o 5),
    88/782 séries, 25 vencimentos;
 4. `chain` respeita `delta_range`/`liquidity` e `max_rows`; `events` traz o
    próximo resultado com `actual`/`estimated` e sua grade é coerente com a
@@ -153,13 +154,13 @@ def verify_screen(body: dict[str, Any]) -> None:
         json.dumps(summary["by_reason"]),
     )
     check(
-        abs(summary["iv_median"] - 31.111954) < 0.01 and summary["iv_count"] == 34,
-        "screen IV mediana 31,112 (n=34, modelo 6)",
+        abs(summary["iv_median"] - 31.111954) < 0.01 and summary["iv_count"] == 36,
+        "screen IV mediana 31,112 (n=36, modelo 7)",
         f"{summary['iv_median']} n={summary['iv_count']}",
     )
     check(
-        abs(summary["vrp_median"] + 30.554710) < 0.01 and summary["vrp_count"] == 34,
-        "screen VRP mediana −30,555 (n=34, modelo 6)",
+        abs(summary["vrp_median"] + 32.510636) < 0.01 and summary["vrp_count"] == 36,
+        "screen VRP mediana −32,511 (n=36, modelo 7)",
         f"{summary['vrp_median']} n={summary['vrp_count']}",
     )
     check(
@@ -185,7 +186,7 @@ def verify_underlying(body: dict[str, Any]) -> None:
     )
     check(
         abs(summary["iv_atm_30d"] - 31.4002) < 0.01,
-        "underlying PETR4 iv_atm_30d = 31,40 (modelo 6)",
+        "underlying PETR4 iv_atm_30d = 31,40 (modelo 6+)",
         str(summary["iv_atm_30d"]),
     )
     check(

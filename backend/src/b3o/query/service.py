@@ -2387,14 +2387,19 @@ class QueryService:
         delta_range: tuple[float, float] | None = (0.25, 0.75),
         liquidity: str = "strict",
         max_rows: int = 60,
+        offset: int = 0,
+        include_without_delta: bool = False,
+        sort: str = "strike",
     ) -> ChainResult:
         """Cadeia do papel na sessão, uma linha por série (contrato §4.2).
 
         `liquidity="strict"` usa o `is_liquid` **gravado** (§6.9); `"all"` não
         filtra. `delta_range` aplica a `|Δ|` (puts têm Δ negativo) e `None` não
-        filtra; `expiry` desconhecido → `expiry_not_found`. O corte de
-        `max_rows` é **depois** do filtro e pega as primeiras linhas da ordem
-        `(maturity, strike, side)` — nunca "as melhores".
+        filtra; `include_without_delta=True` conserva linhas sem Δ. `expiry`
+        desconhecido → `expiry_not_found`. `sort="strike"` preserva a ordem
+        `(maturity, strike, side)`; `"liquidity"` ordena por maturity, quantidade
+        de pernas líquidas no strike (DECRESCENTE), strike e side. A paginação
+        acontece **depois** do filtro e da ordenação.
         """
         paper = _clean_ticker(ticker)
         session = self._session(date)
@@ -2405,6 +2410,18 @@ class QueryService:
                     code="bad_request",
                     message=f"liquidity inválido ({liquidity!r})",
                     hint="use liquidity=strict (regra §6.9 gravada) ou liquidity=all",
+                )
+            )
+        ordering = str(sort).strip().lower()
+        if ordering not in ("strike", "liquidity"):
+            raise SourceFailure(
+                SourceError(
+                    code="bad_request",
+                    message=f"sort inválido ({sort!r})",
+                    hint=(
+                        "use sort=strike (vencimento, strike, lado) ou sort=liquidity "
+                        "(vencimento, pernas líquidas, strike, lado)"
+                    ),
                 )
             )
         rows = self._chain_rows(paper, session)
@@ -2431,16 +2448,33 @@ class QueryService:
         if delta_range is not None:
             low, high = delta_range
             filtered = [
-                row for row in filtered if row.delta is not None and low <= abs(row.delta) <= high
+                row
+                for row in filtered
+                if (row.delta is None and include_without_delta)
+                or (row.delta is not None and low <= abs(row.delta) <= high)
             ]
+        if ordering == "liquidity":
+            liquid_sides = Counter(
+                (row.maturity, row.strike_brl) for row in filtered if row.is_liquid
+            )
+            filtered = sorted(
+                filtered,
+                key=lambda row: (
+                    row.maturity,
+                    -liquid_sides[(row.maturity, row.strike_brl)],
+                    row.strike_brl,
+                    row.side,
+                ),
+            )
         if rows and not filtered:
             notes.append(
                 "filtros (liquidez/delta) não deixaram nenhuma série; use "
                 "liquidity=all ou amplie delta_range para ver a grade"
             )
         total = len(filtered)
+        start = max(0, int(offset))
         limit = max(0, int(max_rows))
-        shown = filtered[:limit]
+        shown = filtered[start : start + limit]
         if shown:
             spot_brl = self._spot_brl(paper, session)
             curve = _dedup_curve(self.rates_curve(session))

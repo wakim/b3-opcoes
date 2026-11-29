@@ -819,6 +819,16 @@ Nenhuma fórmula gravada muda; `model_version` segue 5.
 - [x] **F12.3** Ruff limpo em `backend/scripts/f1_acceptance.py`. **Feito:** 6 erros corrigidos sem mudar comportamento (`zip(..., strict=False)`: pares consecutivos de tamanhos diferentes por construção); `ruff check src scripts` limpo; o script roda e dá os mesmos resultados (RR25 75/145, saltos 29/7, r±100 bp max 7,196 / banda 0,199).
 - [x] **F12.4** Ajuda (InfoTip) do theta e do delta abre a ficha "Convenções e comparação com outros sites". **Feito:** o `MetricModal` (padrão existente, sem componente novo) mostra o bloco "Convenção" do verbete e, quando ele existe (theta, delta, RR25, RV, IV ATM 30d), o atalho "Comparar com outros sites" (`inlineLink`, 44 px) troca o conteúdo do mesmo modal para a ficha `convencoes-e-comparacao-com-outros-sites`, com "Voltar ao verbete"; texto nos dois perfis, números iguais. Validado no navegador em 412/1280/1440 × Expert/Leigo (delta na cadeia de PETR4, theta na série PETRM654).
 
+## F13 — cadeia única de opções (pedido do dono, 29/11/2026)
+
+**Objetivo:** remover o filtro “Com negócio suficiente / Todas”, mostrar a grade do vencimento com paginação progressiva e tornar a liquidez visível por perna, sem transformar volume em recomendação. Nenhuma fórmula gravada muda; `model_version` continua 7.
+
+- [x] **F13.1** `chain` ganha `offset`, `include_without_delta` e `sort="liquidity"` na `QueryService`, HTTP e MCP; defaults antigos preservados; `meta.next_offset` navega as páginas de até 60. **Feito:** VALE3 15/01/2027 (27/11) = 117 no total, páginas 60 + 57, 3 líquidas na primeira e 21 sem delta preservadas; `max_rows=0`, offset negativo e sort inválido → 400. Evidência: `data/out/f13-chain-20261129/api-report.json` e `mcp-report.json`.
+- [x] **F13.2** PWA remove os dois botões, carrega a grade progressivamente e inclui séries sem IV/delta; VALE3 15/01/2027 (27/11) fecha **117 séries / 71 strikes**. **Feito:** primeira página mostra 60 opções / 34 strikes; “Mostrar mais” fecha 117 / 71, sem filtro no caminho.
+- [x] **F13.3** Put e call mostram `negócio suficiente` ou o motivo principal; strikes com 2 pernas líquidas vêm antes dos com 1 e dos com 0, empate por strike. **Feito:** os três strikes líquidos (56,89 / 58,89 / 62,39) abrem a lista; cada lado tem marcador próprio e o detalhe expandido explica o motivo.
+- [x] **F13.4** Dropdown de vencimento: Leigo mostra data + IV no dinheiro, sem ticker; Expert preserva o ticker ATM como referência técnica. **Feito:** Leigo `15/01/2027 · IV no dinheiro 30,9%`; Expert `15/01/2027 · ATM VALEA601 · IV 30,9%`.
+- [x] **F13.5** `npm run lint` + `tsc --noEmit`, build no container, API/MCP e smokes existentes verdes; navegador em 412/1280/1440 × Expert/Leigo, zero erro de console e overflow do documento. **Feito:** build + cobertura do glossário (51 verbetes); smokes MCP 62/62, liquidez 24/24, estruturas 93/93, carteira 49/49, diário 43/43; seis combinações de viewport/perfil com zero erro e `scrollWidth == width`. Evidência: `data/out/f13-chain-20261129/ui-report.json` e capturas PNG.
+
 ## Fontes (medidas em 26/11/2026)
 
 | Fonte | Acesso | O que entrega | Restrição |

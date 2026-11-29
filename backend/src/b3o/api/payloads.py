@@ -173,9 +173,13 @@ def chain_payload(
     delta_range: tuple[float, float] | None = (0.25, 0.75),
     liquidity: str = "strict",
     max_rows: int | None = DEFAULT_MAX_ROWS,
+    offset: int = 0,
+    include_without_delta: bool = False,
+    sort: str = "strike",
 ) -> dict[str, Any]:
-    """Cadeia do papel na sessão (uma linha por série), respeitando `max_rows`."""
-    limit = clamp_max_rows(max_rows)
+    """Cadeia paginada do papel; `meta.next_offset` é `null` na última página."""
+    limit = clamp_page_size(max_rows)
+    start = parse_offset(offset)
     detail = service.chain(
         ticker,
         expiry=_as_date(expiry, "expiry"),
@@ -183,19 +187,28 @@ def chain_payload(
         delta_range=delta_range,
         liquidity=liquidity,
         max_rows=limit,
+        offset=start,
+        include_without_delta=include_without_delta,
+        sort=sort,
     )
     data = {
         "ticker": detail.ticker,
         "rows": [jsonable(row) for row in detail.rows],
         "notes": list(detail.notes),
     }
-    return envelope(
+    payload = envelope(
         data,
         as_of_session=detail.as_of_session,
         model_version=detail.model_version,
         list_key="rows",
         total=detail.total,
     )
+    meta = payload.get("meta")
+    if meta is not None:
+        meta["offset"] = start
+        next_offset = start + int(meta.get("returned", 0))
+        meta["next_offset"] = next_offset if next_offset < detail.total else None
+    return payload
 
 
 def liquid_payload(

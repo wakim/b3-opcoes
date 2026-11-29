@@ -349,8 +349,11 @@ def create_app() -> FastAPI:
         delta_max: float | None = None,
         liquidity: str = "strict",
         max_rows: int = DEFAULT_MAX_ROWS,
+        offset: int = 0,
+        include_without_delta: bool = False,
+        sort: str = "strike",
     ) -> dict[str, Any]:
-        """Cadeia do papel na sessão, uma linha por série."""
+        """Cadeia paginada do papel, com filtro e ordenação opcionais."""
         return payloads.chain_payload(
             _service(),
             ticker,
@@ -359,6 +362,9 @@ def create_app() -> FastAPI:
             delta_range=parse_delta_range(delta_min, delta_max),
             liquidity=parse_liquidity(liquidity),
             max_rows=max_rows,
+            offset=offset,
+            include_without_delta=include_without_delta,
+            sort=sort,
         )
 
     @app.get("/api/t/{ticker}/events")

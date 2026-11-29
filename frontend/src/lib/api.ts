@@ -94,8 +94,13 @@ async function request<T>(path: string, init: RequestInit): Promise<Envelope<T>>
       hint: 'confira a rota e os parâmetros em /api/openapi.json',
     })
   }
-  if (obj.meta && (obj.meta as Meta).truncated) {
-    console.warn(`[b3o] resposta truncada em ${path}:`, (obj.meta as Meta).total)
+  const meta = obj.meta as Meta | undefined
+  // `offset`/`next_offset` identificam uma lista paginada: `truncated` indica
+  // que ainda há linhas no universo, não que esta resposta foi cortada por
+  // acidente. Só avisa quando o endpoint não oferece paginação.
+  const paginated = meta?.offset !== undefined || meta?.next_offset !== undefined
+  if (meta?.truncated && !paginated) {
+    console.warn(`[b3o] resposta truncada em ${path}:`, meta.total)
   }
   return body as Envelope<T>
 }
@@ -332,6 +337,28 @@ export interface ChainData {
   ticker: string
   rows: ChainRow[]
   notes: string[]
+}
+
+/** Página da cadeia unificada: grade inteira, incluindo séries sem delta. */
+export const CHAIN_PAGE_SIZE = 60
+
+/** Contrato de paginação progressiva da cadeia; nenhum filtro preditivo. */
+export function chainPath(
+  ticker: string,
+  maturity: string | null | undefined,
+  offset: number,
+): string {
+  const params = new URLSearchParams({
+    liquidity: 'all',
+    delta_min: '0',
+    delta_max: '1',
+    include_without_delta: 'true',
+    sort: 'liquidity',
+    max_rows: String(CHAIN_PAGE_SIZE),
+    offset: String(offset),
+  })
+  if (maturity) params.set('expiry', maturity)
+  return `/api/t/${encodeURIComponent(ticker)}/chain?${params.toString()}`
 }
 
 export interface LiquidRow {

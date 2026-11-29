@@ -1,7 +1,7 @@
 import { useRef, useState } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { useInfiniteQuery, useQuery } from '@tanstack/react-query'
 import { Link, createFileRoute } from '@tanstack/react-router'
-import { apiGet, type ChainData, type ChainRow, type Term, type Underlying } from '../lib/api'
+import { apiGet, chainPath, type ChainData, type ChainRow, type Term, type Underlying } from '../lib/api'
 import { brl, dateBr, fmt, sharePct } from '../lib/format'
 import { back, tickerLink } from '../lib/classes'
 import { ErrorState, Loading } from '../components/State'
@@ -16,8 +16,8 @@ import { StructureBuilder, type BuilderLeg } from '../components/StructureBuilde
 import { ScreenTable } from '../components/ScreenTable'
 import type { ModalTarget, OpenMetric } from '../components/metricKeys'
 import { usePresentation } from '../lib/presentation'
+import { useLanguage } from '../lib/language'
 import { Button } from '../components/ui/button'
-import { ToggleGroup, ToggleGroupItem } from '../components/ui/toggle-group'
 import { NativeSelect } from '../components/ui/native-select'
 import {
   TableBody,
@@ -33,9 +33,9 @@ export const Route = createFileRoute('/t/$ticker')({
 
 function TickerPage() {
   const p = usePresentation()
+  const { mode } = useLanguage()
   const { ticker } = Route.useParams()
   const [pickedMaturity, setPickedMaturity] = useState<string | null>(null)
-  const [filter, setFilter] = useState<'strict' | 'all'>('strict')
   const [modal, setModal] = useState<ModalTarget | null>(null)
   const [legs, setLegs] = useState<BuilderLeg[]>([])
   const chainHeadingRef = useRef<HTMLHeadingElement>(null)
@@ -82,19 +82,13 @@ function TickerPage() {
     chainHeadingRef.current?.scrollIntoView({ block: 'start' })
   }
 
-  const chain = useQuery({
-    queryKey: ['chain', ticker, activeMaturity, filter],
-    queryFn: ({ signal }) => {
-      const params = new URLSearchParams({
-        liquidity: filter,
-        delta_min: filter === 'all' ? '0' : '0.25',
-        delta_max: filter === 'all' ? '1' : '0.75',
-        max_rows: '60',
-      })
-      if (activeMaturity) params.set('expiry', activeMaturity)
-      return apiGet<ChainData>(`/api/t/${ticker}/chain?${params.toString()}`, signal)
-    },
-    enabled: Boolean(ticker),
+  const chain = useInfiniteQuery({
+    queryKey: ['chain', ticker, activeMaturity],
+    queryFn: ({ pageParam, signal }) =>
+      apiGet<ChainData>(chainPath(ticker, activeMaturity, pageParam), signal),
+    initialPageParam: 0,
+    getNextPageParam: (lastPage) => lastPage.meta?.next_offset ?? undefined,
+    enabled: Boolean(activeMaturity),
   })
 
   if (overview.isError) return <ErrorState error={overview.error} />
@@ -103,6 +97,12 @@ function TickerPage() {
   const data = overview.data.data
   const summary = data.summary
   const history = data.history
+  const chainRows = chain.data?.pages.flatMap((page) => page.data.rows) ?? []
+  const chainPayload: ChainData | null = chain.data
+    ? { ...chain.data.pages[0].data, rows: chainRows }
+    : null
+  const chainTotal = chain.data?.pages[0]?.meta?.total ?? chainRows.length
+  const nextOffset = chain.data?.pages[chain.data.pages.length - 1]?.meta?.next_offset
   const firstWithIv = term.findIndex((point) => point.iv_atm != null)
   const lastWithIv = term.reduce((acc, point, index) => (point.iv_atm != null ? index : acc), -1)
   const termWindow = firstWithIv >= 0 ? term.slice(firstWithIv, lastWithIv + 1) : []
@@ -337,8 +337,12 @@ function TickerPage() {
             {term.map((point) => (
               <option key={point.maturity} value={point.maturity}>
                 {dateBr(point.maturity)}
-                {point.atm_ticker ? ` · ${p.copy('screen', 'term_atm_code', { ticker: point.atm_ticker }).label}` : ''}
-                {point.iv_atm == null ? ` · ${p.copy('chart', 'no_iv').label}` : ` · ${p.copy('iv_pct', 'column').label} ${fmt(point.iv_atm, 1)}`}
+                {mode === 'expert' && point.atm_ticker
+                  ? ` · ${p.copy('screen', 'term_atm_code', { ticker: point.atm_ticker }).label}`
+                  : ''}
+                {point.iv_atm == null
+                  ? ` · ${p.copy('chart', 'no_iv').label}`
+                  : ` · ${p.copy('screen', 'term_atm_iv', { value: `${fmt(point.iv_atm, 1)}%` }).label}`}
               </option>
             ))}
           </NativeSelect>
@@ -356,36 +360,14 @@ function TickerPage() {
         </div>
       )}
 
-      <div className="mt-[24px] flex flex-wrap items-center justify-between gap-[8px]">
-        <h2
-          ref={chainHeadingRef}
-          id="chain-options"
-          tabIndex={-1}
-          className="mt-0 mb-[8px] scroll-mt-[96px] text-[calc(13px*var(--font-scale))] font-medium focus:outline-none lg:text-block-title lg:leading-title"
-        >
-          {p.copy('screen', 'chain_title').label}
-        </h2>
-        <ToggleGroup
-          type="multiple"
-          value={[filter]}
-          onValueChange={(values) => { if (values.length) setFilter(values[values.length - 1] as 'strict' | 'all') }}
-          className="flex flex-wrap gap-[4px]"
-          aria-label={p.copy('screen', 'chain_filter').label}
-        >
-          <ToggleGroupItem
-            value="strict"
-            className="h-[44px] rounded-[4px] border border-border bg-card px-[12px] py-[8px] font-mono text-[calc(11.5px*var(--font-scale))] font-normal whitespace-normal tabular-nums text-[color:var(--text-2)] lg:text-control data-[state=on]:border-input data-[state=on]:bg-muted data-[state=on]:text-foreground focus-visible:ring-0 focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-[-2px] focus-visible:outline-primary"
-          >
-            {p.copy('action', 'liquid').label}
-          </ToggleGroupItem>
-          <ToggleGroupItem
-            value="all"
-            className="h-[44px] rounded-[4px] border border-border bg-card px-[12px] py-[8px] font-mono text-[calc(11.5px*var(--font-scale))] font-normal whitespace-normal tabular-nums text-[color:var(--text-2)] lg:text-control data-[state=on]:border-input data-[state=on]:bg-muted data-[state=on]:text-foreground focus-visible:ring-0 focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-[-2px] focus-visible:outline-primary"
-          >
-            {p.copy('action', 'all').label}
-          </ToggleGroupItem>
-        </ToggleGroup>
-      </div>
+      <h2
+        ref={chainHeadingRef}
+        id="chain-options"
+        tabIndex={-1}
+        className="mt-[24px] mb-[8px] scroll-mt-[96px] text-[calc(13px*var(--font-scale))] font-medium focus:outline-none lg:text-block-title lg:leading-title"
+      >
+        {p.copy('screen', 'chain_title').label}
+      </h2>
       <p className="mb-[8px] text-[calc(11px*var(--font-scale))] leading-[1.45] text-muted-foreground lg:text-label lg:leading-body">
         {p.copy('put').label} = opção de venda · {p.copy('call').label} = opção de compra ·{' '}
         {p.copy('strike').label} = {p.copy('strike', 'expanded').label} · números em{' '}
@@ -394,16 +376,38 @@ function TickerPage() {
       <p className="mb-[8px] text-[calc(11px*var(--font-scale))] leading-[1.45] text-muted-foreground lg:text-label lg:leading-body">
         {p.copy('screen', 'chain_code_hint').label}
       </p>
+      <p className="mb-[8px] text-[calc(11px*var(--font-scale))] leading-[1.45] text-muted-foreground lg:text-label lg:leading-body">
+        {p.copy('screen', 'chain_order_note').label}
+      </p>
+      <p className="mb-[8px] text-[calc(11px*var(--font-scale))] leading-[1.45] text-muted-foreground lg:text-label lg:leading-body">
+        {p.copy('screen', 'chain_liquidity_rule').label}
+      </p>
       {chain.isLoading && <Loading label={p.copy('loading', 'chain').label} />}
       {chain.isError && <ErrorState error={chain.error} />}
-      {chain.data && (
+      {chainPayload && (
         <>
-          {chain.data.meta?.truncated && (
-            <p className="mb-[16px] border-l-2 border-input pl-[10px] text-[calc(11.5px*var(--font-scale))] text-[color:var(--text-2)] lg:text-label" role="status">
-              {p.copy('notice', 'truncated_chain', { returned: chain.data.meta.returned, total: chain.data.meta.total }).label}
-            </p>
+          <p
+            className="mb-[8px] text-[calc(11px*var(--font-scale))] leading-[1.45] text-muted-foreground lg:text-label lg:leading-body"
+            role="status"
+            aria-live="polite"
+          >
+            {p.copy('screen', 'chain_progress', { shown: chainRows.length, total: chainTotal }).label}
+          </p>
+          <Chain data={chainPayload} maturity={activeMaturity} onMetric={openMetric} onAddLeg={addLeg} />
+          {nextOffset != null && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              builder="button"
+              className="mt-[12px] min-h-[44px] w-full min-w-[44px] cursor-pointer lg:w-auto"
+              disabled={chain.isFetchingNextPage}
+              aria-busy={chain.isFetchingNextPage}
+              onClick={() => { void chain.fetchNextPage() }}
+            >
+              {p.copy('action', chain.isFetchingNextPage ? 'loading_more_options' : 'show_more_options').label}
+            </Button>
           )}
-          <Chain data={chain.data.data} maturity={activeMaturity} onMetric={openMetric} onAddLeg={addLeg} />
         </>
       )}
 

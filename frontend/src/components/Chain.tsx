@@ -17,8 +17,32 @@ import { InfoTip } from './InfoTip'
 import { IvForwardMark } from './IvForwardMark'
 
 type Side = { put?: ChainRow; call?: ChainRow }
-type StrikePair = Side & { strike: number }
+type StrikePair = Side & { strike: number; liquidSides: number }
 type MaturityGroup = { maturity: string; strikes: StrikePair[] }
+
+const LIQUIDITY_FLAGS = ['no_trade_5d', 'one_sided', 'wide_spread'] as const
+
+function liquidityReasonCodes(row: ChainRow): string[] {
+  return LIQUIDITY_FLAGS.filter((code) => row.flags.includes(code))
+}
+
+function LiquidityMarker({ row, align }: { row: ChainRow; align: 'start' | 'end' }) {
+  const p = usePresentation()
+  const reasons = liquidityReasonCodes(row)
+  const variant = row.is_liquid
+    ? 'marker_liquid'
+    : reasons.length > 0
+      ? `marker_${reasons[0]}`
+      : 'marker_fallback'
+  return (
+    <span
+      className={`flex min-w-0 gap-[2px] text-[calc(10px*var(--font-scale))] leading-[1.25] text-[color:var(--text-2)] lg:text-label ${align === 'end' ? 'justify-end text-right' : 'justify-start text-left'}`}
+    >
+      <span aria-hidden="true">{row.is_liquid ? '●' : '○'}</span>
+      <span>{p.copy('liquidity', variant).label}</span>
+    </span>
+  )
+}
 
 function group(rows: ChainRow[]): MaturityGroup[] {
   const byMaturity = new Map<string, Map<string, Side>>()
@@ -40,8 +64,12 @@ function group(rows: ChainRow[]): MaturityGroup[] {
   return [...byMaturity].map(([maturity, byStrike]) => ({
     maturity,
     strikes: [...byStrike]
-      .map(([key, pair]) => ({ strike: Number(key), ...pair }))
-      .sort((a, b) => a.strike - b.strike),
+      .map(([key, pair]) => ({
+        strike: Number(key),
+        liquidSides: Number(pair.put?.is_liquid ?? false) + Number(pair.call?.is_liquid ?? false),
+        ...pair,
+      }))
+      .sort((a, b) => b.liquidSides - a.liquidSides || a.strike - b.strike),
   }))
 }
 
@@ -126,6 +154,19 @@ function SideDetail({
   const book = row.bid_brl != null && row.ask_brl != null
     ? `${brl(row.bid_brl)} / ${brl(row.ask_brl)}`
     : p.copy('bid_ask', 'none').label
+  const liquidityReasons = liquidityReasonCodes(row).map((code) =>
+    code === 'no_trade_5d'
+      ? p.copy('liquidity', 'reason_no_trade_5d').label
+      : p.flag(code).label,
+  )
+  const liquidityDetail = row.is_liquid
+    ? p.copy('liquidity', 'sufficient_yes').label
+    : [
+        p.copy('liquidity', 'sufficient_no').label,
+        ...(liquidityReasons.length > 0
+          ? liquidityReasons
+          : [p.copy('liquidity', 'marker_fallback').label]),
+      ].join(' · ')
   const parsed = Number.parseInt(quantity, 10)
   const canAdd = Number.isInteger(parsed) && parsed > 0
   return (
@@ -141,6 +182,10 @@ function SideDetail({
           {row.ticker}
         </Link>
       </div>
+      <DetailRow
+        label={p.copy('liquidity', 'sufficient_detail').label}
+        value={<span className="text-right font-sans text-[color:var(--text-2)]">{liquidityDetail}</span>}
+      />
       <DetailRow
         label={p.copy('iv_pct').label}
         value={<>{fmt(row.iv_pct)}<IvForwardMark flags={row.flags} /></>}
@@ -287,13 +332,27 @@ export function Chain({
                     onClick={() => setOpen(expanded ? null : id)}
                   >
                     <span className="flex min-w-0 flex-col items-start gap-[2px]">
-                      <span className="font-mono tabular-nums">{fmt(pair.put?.iv_pct, 1)}<IvForwardMark flags={pair.put?.flags} /></span>
-                      <span className={`font-mono text-[calc(11.5px*var(--font-scale))] leading-[1.2] text-foreground lg:text-detail lg:leading-table${pair.put ? ' invisible' : ''}`}>{pair.put?.ticker ?? '—'}</span>
+                      {pair.put ? (
+                        <>
+                          <span className="font-mono tabular-nums">{fmt(pair.put.iv_pct, 1)}<IvForwardMark flags={pair.put.flags} /></span>
+                          <LiquidityMarker row={pair.put} align="start" />
+                          <span className="invisible font-mono text-[calc(11.5px*var(--font-scale))] leading-[1.2] text-foreground lg:text-detail lg:leading-table">{pair.put.ticker}</span>
+                        </>
+                      ) : (
+                        <span className="font-mono tabular-nums">—</span>
+                      )}
                     </span>
                     <span className="flex items-center justify-center font-mono font-medium tabular-nums">{fmt(pair.strike)}</span>
                     <span className="flex min-w-0 flex-col items-end gap-[2px]">
-                      <span className="font-mono tabular-nums">{fmt(pair.call?.iv_pct, 1)}<IvForwardMark flags={pair.call?.flags} /></span>
-                      <span className={`font-mono text-[calc(11.5px*var(--font-scale))] leading-[1.2] text-foreground lg:text-detail lg:leading-table${pair.call ? ' invisible' : ''}`}>{pair.call?.ticker ?? '—'}</span>
+                      {pair.call ? (
+                        <>
+                          <span className="font-mono tabular-nums">{fmt(pair.call.iv_pct, 1)}<IvForwardMark flags={pair.call.flags} /></span>
+                          <LiquidityMarker row={pair.call} align="end" />
+                          <span className="invisible font-mono text-[calc(11.5px*var(--font-scale))] leading-[1.2] text-foreground lg:text-detail lg:leading-table">{pair.call.ticker}</span>
+                        </>
+                      ) : (
+                        <span className="font-mono tabular-nums">—</span>
+                      )}
                     </span>
                   </button>
                   {pair.put && <SeriesCodeLink row={pair.put} side="put" />}

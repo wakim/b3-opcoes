@@ -236,6 +236,14 @@ O gráfico "Fechamento do papel" mostra esse número pregão a pregão. Desdobra
 
 **No painel** — `OI 12.400 · vol 830`: série com posição acumulada relevante e giro diário saudável.
 
+## Negócio suficiente (série líquida)
+
+**O que é** — a classificação `is_liquid` de uma opção: ela teve atividade recorrente e um book dos dois lados suficientemente estreito para ser observada. A regra é fixa: **pelo menos 5 negócios somados nas últimas 5 sessões**, `bid > 0` e `ask > 0`, spread até **10%** do meio do book, pelo menos **1 negócio hoje** e strike maior que zero.
+
+**Erro comum** — achar que volume alto basta. Um negócio grande pode movimentar muito dinheiro num book de um lado só ou com spread largo; por isso volume e `is_liquid` não são a mesma coisa.
+
+**No painel** — a cadeia marca **put e call separadamente** com `● negócio suficiente` ou `○` e o motivo principal (`poucos negócios`, `oferta de um lado`, `spread largo`). Os strikes com mais pernas classificadas aparecem primeiro; dentro do grupo, a ordem é de strike. Isso é organização descritiva, não recomendação.
+
 ## Dias para liquidar
 
 **O que é** — `OI / quantidade média negociada (ações) em 20 dias`. Quantos pregões seriam necessários para desmontar a posição média ao ritmo atual. O OI da B3 vem em ações do ativo-objeto (`Total de posições`), então o denominador tem que ser a mesma unidade — usar volume financeiro daria um número sem sentido (ADR-020).

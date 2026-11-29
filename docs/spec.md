@@ -336,7 +336,8 @@ underlying(ticker, date=None,
            expiry=None, days=60)                        -> UnderlyingDetail
 chain(ticker, expiry=None, date=None,
       delta_range=(0.25, 0.75), liquidity="strict",
-      max_rows=60)                                      -> list[ChainRow]
+      max_rows=60, offset=0, include_without_delta=False,
+      sort="strike")                                      -> list[ChainRow]
 series(ticker, maturity, days=60, date=None)             -> SeriesDetail   # resumo + histórico; date=None usa a última sessão, data explícita corta refdate <= date
 prices(ticker, days=250)                                -> PricesDetail   # só HTTP; fechamento do papel + marcas (ADR-050)
 structure_eval(legs, date=None, capital=None,
@@ -381,7 +382,7 @@ Regras:
 | `GET /api/screen?date=` | aba Hoje | 60 s |
 | `GET /api/tickers?q=` | busca de papel | 1 h |
 | `GET /api/t/{t}?sections=&exp=` | `underlying` (cabeçalho, métricas, gráficos) | 60 s |
-| `GET /api/t/{t}/chain?exp=&delta=` | cadeia; cada linha traz `iv_fwd_sensitivity_pts` e as flags `iv_forward_sensitive`/`sensitivity_spot_fallback`/`sensitivity_unavailable` (ADR-061); também `iv_site_pct` (IV no padrão dos sites, ADR-063) | 60 s |
+| `GET /api/t/{t}/chain?exp=&delta=&liquidity=&max_rows=&offset=&include_without_delta=&sort=` | cadeia paginada; `sort="liquidity"` coloca strikes com mais pernas `is_liquid` primeiro; `include_without_delta=true` preserva séries sem Δ; cada linha traz `iv_fwd_sensitivity_pts` e as flags `iv_forward_sensitive`/`sensitivity_spot_fallback`/`sensitivity_unavailable` (ADR-061); também `iv_site_pct` (IV no padrão dos sites, ADR-063) | 60 s |
 | `GET /api/t/{t}/events` | `events` | 1 h |
 | `GET /api/t/{t}/prices?days=&offset=` | fechamento do papel por sessão do lake (escala do B2 aplicada, provento não descontado) + marcas; 60 pontos por página (ADR-050) | 60 s |
 | `GET /api/s/{t}/{maturity}?date=` | `series` (resumo + histórico, com `underlying` resolvido pelo ISIN); sem `date`, última sessão; com `date`, corte histórico `refdate <= date` e `as_of_session=date` | 60 s |

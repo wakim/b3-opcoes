@@ -64,8 +64,10 @@ TOOL_UNDERLYING = (
 TOOL_CHAIN = (
     "Cadeia de opções de um papel numa sessão: uma linha por série, com lado, estilo, "
     "strike, vencimento, preço, IV, gregas, spread e a marca de liquidez da regra §6.9. "
-    "Use quando precisar ver strikes e vencimentos disponíveis. Não use para histórico "
-    "(use series) nem para o resumo do papel (use underlying)."
+    "Use quando precisar ver strikes e vencimentos disponíveis. `offset` pagina depois "
+    "dos filtros; `include_without_delta` conserva séries sem delta; `sort=liquidity` "
+    "ordena por vencimento, pernas líquidas no strike, strike e lado, só para apresentação. "
+    "Não use para histórico (use series) nem para o resumo do papel (use underlying)."
 )
 TOOL_SERIES = (
     "Identidade, última linha e histórico de uma série (ticker + vencimento): preço, IV, "
@@ -161,8 +163,11 @@ def chain(
     delta_max: float | None = None,
     liquidity: str = "strict",
     max_rows: int = DEFAULT_MAX_ROWS,
+    offset: int = 0,
+    include_without_delta: bool = False,
+    sort: str = "strike",
 ) -> dict[str, Any]:
-    """Cadeia do papel na sessão (uma linha por série)."""
+    """Cadeia paginada do papel; `meta.next_offset` é `null` na última página."""
     return _safe(
         lambda: payloads.chain_payload(
             get_service(),
@@ -172,6 +177,9 @@ def chain(
             delta_range=parse_delta_range(delta_min, delta_max),
             liquidity=parse_liquidity(liquidity),
             max_rows=max_rows,
+            offset=offset,
+            include_without_delta=include_without_delta,
+            sort=sort,
         )
     )
 

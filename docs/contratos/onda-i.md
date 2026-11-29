@@ -118,7 +118,7 @@ UnderlyingDetail(as_of_session, model_version, ticker, in_universe,
   `date <= as_of_session`, últimas `days` sessões.
 - Seção pedida sem dado → lista vazia + `notes` explicando (nunca inventa).
 
-### 4.2 `chain(ticker, expiry=None, date=None, delta_range=(0.25, 0.75), liquidity="strict", max_rows=60)`
+### 4.2 `chain(ticker, expiry=None, date=None, delta_range=(0.25, 0.75), liquidity="strict", max_rows=60, offset=0, include_without_delta=False, sort="strike")`
 
 ```python
 ChainRow(ticker, side, style, maturity, strike_brl, t, bid_brl, ask_brl, mid_brl,
@@ -133,11 +133,17 @@ ChainRow(ticker, side, style, maturity, strike_brl, t, bid_brl, ask_brl, mid_brl
   `close_brl` repete o mesmo número; o mid do book não é exposto.
 - `liquidity="strict"` → só `is_liquid` gravado (§6.9); `"all"` → tudo.
 - `delta_range` aplica a **|Δ|** (puts têm Δ negativo; o `side` diz o sinal); o default
-  do transporte é **0,25–0,75**; `0`–`1` pede a grade inteira (linha sem Δ continua fora);
-  `None` não filtra e só existe para a `QueryService` chamada direto.
+  do transporte é **0,25–0,75**; `0`–`1` pede a grade inteira. `include_without_delta=true`
+  também preserva as séries sem Δ (a faixa continua valendo para as que têm Δ); `None`
+  não filtra e só existe para a `QueryService` chamada direto.
 - `expiry` filtra o vencimento (data ISO); desconhecido → `expiry_not_found` com dica.
-- Ordem: `maturity, strike, side`; `max_rows` aplica **depois** do filtro (as N primeiras,
-  nunca "as melhores"). Papel sem opção no dia → lista vazia + `notes`.
+- `offset` é 0-based e aplicado **depois** do filtro e da ordenação; o envelope devolve
+  `meta.offset`/`meta.next_offset` (`null` na última página), como `screen`; `max_rows` aceita 1…60
+  (`0` → `400 bad_request`, para não produzir cursor parado).
+- `sort="strike"` (default) preserva `maturity, strike, side`. `sort="liquidity"` ordena por
+  `maturity`, número de pernas `is_liquid` no strike (decrescente), `strike`, `side`; é ordem
+  de apresentação, não score nem recomendação. `max_rows` continua limitado a 60 no transporte.
+  Papel sem opção no dia → lista vazia + `notes`.
 
 ### 4.3 `series(ticker, maturity, days=60)`
 
@@ -177,7 +183,7 @@ Events(ticker, as_of_session, model_version, maturities: list[date],
 | `GET /api/health` | `health` |
 | `GET /api/screen?date=&max_rows=&offset=` | `screen` |
 | `GET /api/t/{ticker}?date=&sections=&expiry=&days=` | `underlying` |
-| `GET /api/t/{ticker}/chain?date=&expiry=&delta_min=&delta_max=&liquidity=&max_rows=` | `chain` |
+| `GET /api/t/{ticker}/chain?date=&expiry=&delta_min=&delta_max=&liquidity=&max_rows=&offset=&include_without_delta=&sort=` | `chain` |
 | `GET /api/s/{ticker}/{maturity}?days=` | `series` |
 | `GET /api/t/{ticker}/events` | `events` |
 
@@ -187,8 +193,8 @@ Nada de `signal_backtest` (ADR-027).
 ## 6. MCP
 
 Streamable HTTP em **`/mcp`**, mesma instância de `QueryService`. Tools: `health`, `screen`,
-`underlying`, `chain`, `series`, `events`. `screen` aceita `offset` com o mesmo contrato do
-HTTP (`meta.offset`/`meta.next_offset`). Cada descrição declara **"use quando"** e
+`underlying`, `chain`, `series`, `events`. `screen` e `chain` aceitam `offset` com o mesmo
+contrato do HTTP (`meta.offset`/`meta.next_offset`). Cada descrição declara **"use quando"** e
 **"não use para"**, sem vocabulário preditivo (sem `signal_class`, `premium`, `ranking`,
 `acerto`, `caro/barato`, `recomend`).
 

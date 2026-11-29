@@ -324,7 +324,7 @@ def implied_div_yield_pct(
 ) -> float | None:
     """Dividendo implícito em % a.a. a partir do `ln(DF)` da curva e do forward.
 
-    `r_pct = −ln(DF)·252/du·100` (taxa efetiva anual implícita no DF da curva);
+    `r_pct = −ln(DF)·252/du·100` (taxa **contínua** anual implícita no DF da curva);
     `implied_div_yield` do `dist.py` recebe `r_pct`, `F`, `S` e `T` já em anos.
     """
     if log_df is None or forward is None or forward <= 0.0 or spot <= 0.0 or t <= 0.0:

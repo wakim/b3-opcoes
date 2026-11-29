@@ -553,7 +553,8 @@ def _curve_arrays(curve: Sequence[tuple[int, float]]) -> tuple[list[int], list[f
             raise ValueError(f"dois nós para du={du} com taxas diferentes")
         by_du[du] = rate
     nodes = sorted(by_du)
-    log_dfs = [-(by_du[node] / 100.0) * (node / SESSIONS_PER_YEAR) for node in nodes]
+    # Taxa efetiva base 252: ln DF = −ln(1 + r)·du/252 (ADR-065, igual ao pipeline).
+    log_dfs = [-math.log1p(by_du[node] / 100.0) * (node / SESSIONS_PER_YEAR) for node in nodes]
     return nodes, log_dfs
 
 
@@ -601,14 +602,14 @@ def discount_factor_from_curve(
 
 
 def discount_factor(rate_pct: float, t: float) -> MetricResult[float]:
-    """``DF = exp(−r·t)`` com ``r`` em **% a.a.** e ``t = du/252`` em anos.
+    """``DF = (1 + r)^(−t)`` com ``r`` em **% a.a. efetiva** e ``t = du/252`` (ADR-065).
 
     Verbete: ``docs/glossario.md`` → "Fator de desconto (DF)". Saída: DF 0–1.
     ``None`` + ``invalid_input`` se a taxa não é finita ou ``t < 0``/não finito.
     """
     if not math.isfinite(rate_pct) or not math.isfinite(t) or t < 0.0:
         return _none(FLAG_INVALID_INPUT)
-    return _ok(math.exp(-(rate_pct / 100.0) * t))
+    return _ok(math.exp(-math.log1p(rate_pct / 100.0) * t))
 
 
 # ---------------------------------------------------------------------------

@@ -1,8 +1,10 @@
 """Convenções de tempo, desconto e curva DI (F1.1, spec §6.0) — PURO.
 
 Unidades (herdadas do contrato Onda D §0):
-- `rate_annual_pct` em **% a.a. efetiva, base 252** — quem usa em `DF = exp(−r·T)`
-  divide por 100 (é o que `discount_factor` faz);
+- `rate_annual_pct` em **% a.a. efetiva, base 252** (DI x pré da B3, Selic anualizada):
+  `DF = (1 + r/100)^(−T)`, isto é, `ln DF = −ln(1 + r/100)·T` (ADR-065, modelo 6 —
+  até o modelo 5 a taxa efetiva entrava como contínua em `exp(−r·T)`, juro ~0,85 p.p.
+  acima);
 - `t` em anos = dias úteis ÷ 252 (`year_fraction`);
 - `du` = dias úteis desde a data de referência (a grade da curva DI);
 - `log_df` = ln(DF), negativo para taxa positiva.
@@ -132,12 +134,13 @@ def year_fraction(business_days: int) -> float:
 
 
 def discount_factor(rate_annual_pct: float, t: float) -> float:
-    """`DF = exp(−r/100 · t)` — `rate_annual_pct` em % a.a., `t` em anos (spec §6.0)."""
-    if not math.isfinite(rate_annual_pct):
-        raise ValueError(f"taxa não finita: {rate_annual_pct}")
+    """`DF = (1 + r/100)^(−t)` — `rate_annual_pct` em % a.a. efetiva base 252, `t` em anos
+    (spec §6.0, ADR-065)."""
+    if not math.isfinite(rate_annual_pct) or rate_annual_pct <= -100.0:
+        raise ValueError(f"taxa inválida: {rate_annual_pct}")
     if t < 0.0 or not math.isfinite(t):
         raise ValueError(f"t inválido para desconto: {t}")
-    return math.exp(-(rate_annual_pct / 100.0) * t)
+    return math.exp(-math.log1p(rate_annual_pct / 100.0) * t)
 
 
 def log_df_interp(du: int, curve: Sequence[tuple[int, float]]) -> float:
@@ -188,12 +191,13 @@ def _curve_arrays(curve: Sequence[tuple[int, float]]) -> tuple[list[int], list[f
     for du, rate in curve:
         if du <= 0:
             raise ValueError(f"nó de curva com du <= 0: {du}")
-        if not math.isfinite(rate):
-            raise ValueError(f"taxa não finita no nó du={du}: {rate}")
+        if not math.isfinite(rate) or rate <= -100.0:
+            raise ValueError(f"taxa inválida no nó du={du}: {rate}")
         previous = by_du.get(du)
         if previous is not None and previous != rate:
             raise ValueError(f"dois nós para du={du} com taxas diferentes: {previous} e {rate}")
         by_du[du] = rate
     nodes = sorted(by_du)
-    log_dfs = [-(by_du[node] / 100.0) * (node / SESSIONS_PER_YEAR) for node in nodes]
+    # Taxa efetiva base 252 → ln DF = −ln(1 + r)·du/252 (ADR-065).
+    log_dfs = [-math.log1p(by_du[node] / 100.0) * (node / SESSIONS_PER_YEAR) for node in nodes]
     return nodes, log_dfs

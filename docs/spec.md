@@ -194,7 +194,7 @@ Uma linha por `(refdate, underlying, maturity)`: `t` (du/252), `forward` (centav
 | `T` em Black-76 | dias **úteis** entre data e vencimento ÷ **252** |
 | Vencimento | último dia de negociação; expira no fechamento desse dia |
 | `r` | DI, taxa efetiva anual, base 252; interpolar em **log-DF** por dias úteis |
-| `DF` | `exp(−r·T)` |
+| `DF` | `(1 + r)^(−T)`, isto é `ln DF = −ln(1 + r)·T` — `r` é **efetiva**; não usar `exp(−r·T)` com taxa efetiva (até o modelo 5 isso superestimava o juro em ~0,85 p.p.; ADR-065) |
 | IV | anualizada em base 252 |
 | Γ | variação do delta por **R$1 de `F`/spot**, por ação; `F` é o proxy do spot no Black-76 |
 | Θ | por **dia útil**, em R$ e em % do prêmio |

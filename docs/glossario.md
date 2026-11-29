@@ -442,9 +442,11 @@ O gráfico "Fechamento do papel" mostra esse número pregão a pregão. Desdobra
 
 ## Fator de desconto (DF)
 
-**O que é** — `DF = exp(−r·T)`: quanto vale hoje R$ 1,00 a receber no vencimento, na taxa da curva DI. É o que traz o payoff a valor presente no modelo.
+**O que é** — `DF = (1 + r)^(−T)`: quanto vale hoje R$ 1,00 a receber no vencimento, na taxa da curva DI. A taxa da B3 (DI x pré) é **efetiva** ao ano, base 252 dias úteis; por isso o desconto usa `1 + r`, não `exp(−r·T)` — trocar as duas formas superestima o juro em ~0,85 ponto com o DI a 13,65% (correção do modelo 6, ADR-065). É o que traz o payoff a valor presente no modelo.
 
 **Erro comum** — usar `T` em dias corridos ou a Selic de 1 dia para qualquer prazo. O prazo é em **dias úteis/252** e a taxa é interpolada na curva, no nó de DU do vencimento — a curva não é plana entre 1 dia e 20 dias.
+
+**Dias úteis da curva** — a curva da B3 conta 24/12 e 31/12 como dias úteis (o CDI rende nesses dias); o painel conta só pregões. O `DF` é lido na curva no `du` de pregão: depois de 31/12 a diferença é de 2 dias por virada de ano (~0,1% no `DF`). Medido e deixado como está (ADR-065).
 
 **Na estrutura (F4)** — `df` e `t` aparecem no resultado para auditoria. O DF do vencimento sai da curva da sessão em `du = round(t × 252)`; sem curva, `null` + `no_rates` e os cenários ficam indisponíveis.
 

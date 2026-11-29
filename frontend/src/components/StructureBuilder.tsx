@@ -11,6 +11,7 @@ import { apiPost, type Structure, type StructureLegInput, type LegSide } from '.
 import { usePresentation } from '../lib/presentation'
 import { brl, fmt } from '../lib/format'
 import { ErrorState } from './State'
+import { IvForwardMark } from './IvForwardMark'
 import { Metric, MetricGrid } from './Metric'
 import { PayoffChart } from './PayoffChart'
 import { ScreenTable } from './ScreenTable'
@@ -87,6 +88,7 @@ export function StructureBuilder({
   }
 
   const result = calc.data?.data
+  const optionLegs = result?.legs.filter((leg) => leg.kind === 'option') ?? []
   const unboundedLoss = result?.flags.includes('unbounded_loss') ?? false
   const unboundedGain = result?.flags.includes('unbounded_gain') ?? false
   const scenariosUnavailable = result
@@ -279,6 +281,30 @@ export function StructureBuilder({
             <p className="my-[8px] text-[calc(11px*var(--font-scale))] text-muted-foreground lg:text-label">
               {p.copy('flag', 'list', { items: result.flags.map((code) => p.flag(code).label).join(' · ') }).label}
             </p>
+          )}
+
+          {optionLegs.length > 0 && (
+            <div className="mb-[16px]">
+              <h3 className="mt-0 mb-[4px] text-[calc(11px*var(--font-scale))] font-normal text-muted-foreground lg:text-label">
+                {p.copy('iv_forward_sens', 'legs').label}
+              </h3>
+              <ul className="rounded-[6px] border border-border">
+                {optionLegs.map((leg, index) => (
+                  <li
+                    className={`flex flex-wrap items-center justify-between gap-x-[12px] gap-y-[2px] bg-card px-[10px] py-[8px] text-[calc(11.5px*var(--font-scale))] lg:text-detail${index > 0 ? ' border-t border-border' : ''}`}
+                    key={leg.ticker}
+                  >
+                    <span className="font-mono tabular-nums text-primary">{leg.ticker}</span>
+                    <span className="font-mono tabular-nums">
+                      {p.copy('iv_pct', 'column').label} {fmt(leg.iv_pct)}
+                      <IvForwardMark flags={leg.flags} />
+                      {' · '}
+                      {fmt(leg.iv_fwd_sensitivity_pts, 1)} {p.copy('iv_forward_sens', 'unit').label}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </div>
           )}
 
           <PayoffChart

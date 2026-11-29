@@ -33,7 +33,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 
 from b3o.derive.conventions import SESSIONS_PER_YEAR, log_df_interp_or_none
@@ -106,6 +106,12 @@ class StructureLeg:
     maturity: date | None
     """Vencimento da série (`None` na perna de ação)."""
 
+    iv_fwd_sensitivity_pts: float | None = None
+    """Pontos de IV por 1% de forward (F11.1); calculado na `QueryService`."""
+
+    flags: list[str] = field(default_factory=list)
+    """Só as flags de sensibilidade da IV (F11.1) da série da perna."""
+
 
 @dataclass(frozen=True, slots=True)
 class LegRow:
@@ -131,6 +137,8 @@ class LegRow:
     theta_brl: float | None
     vega_brl: float | None
     maturity: date | None
+    iv_fwd_sensitivity_pts: float | None = None
+    flags: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True, slots=True)
@@ -383,6 +391,8 @@ def _leg_row(leg: StructureLeg) -> LegRow:
         theta_brl=leg.theta_brl,
         vega_brl=leg.vega_brl,
         maturity=leg.maturity,
+        iv_fwd_sensitivity_pts=leg.iv_fwd_sensitivity_pts,
+        flags=list(leg.flags),
     )
 
 

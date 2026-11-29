@@ -390,6 +390,16 @@ O gráfico "Fechamento do papel" mostra esse número pregão a pregão. Desdobra
 
 **No MCP (F3)** — a estrutura a termo devolve `forward_brl` por vencimento e `forward_method`: `crossing` (strike onde call = put), `ols` (ajuste na banda OTM) ou `none` (nenhum par honesto → `null`). O forward é reconstruído na leitura a partir dos `mid`s gravados, com a mesma função pura do pipeline; nenhuma métrica é reescrita.
 
+## Sensibilidade da IV ao forward
+
+**O que é** — `s = |Δ| · 1% · F / vega`, em **pontos de IV por 1% de forward**: quanto a volatilidade implícita da série se moveria se o preço a termo `F` do vencimento estivesse 1% diferente. O numerador é a variação do preço da opção em R$ (delta × 1% de `F`); o vega é o gravado, em R$ por ponto de vol. Acima de **5** pontos a série leva a flag `iv_forward_sensitive` e a IV aparece com `*`.
+
+**Erro comum** — achar que a IV da tela é "o mercado dizendo a volatilidade". A IV sai do **fechamento** da opção e de um forward; quando o valor da opção é quase todo intrínseco (série muito dentro do dinheiro, como uma put de strike 1,5× o spot), o vega é pequeno diante do delta e uma pequena diferença de forward — ou de convenção de juros e dividendos entre sites — vira dezenas de pontos de IV. Não é erro de conta: é a IV daquela série que mal está no preço. O mesmo acontece perto do vencimento: no dinheiro, `s ≈ 1,25/√T`, então com 14–20 pregões até o vencimento até uma opção ATM passa de 5.
+
+**No painel** — medido em 27/11/2026 contra OBM e opcoes.net: com `s > 5` houve 9,1% de IV divergente além de 5 pontos no OBM (18 de 198) contra 0,4% nas demais (2 de 521); no opcoes.net, 33,1% (59/178) contra 2,1% (11/520). PETRM654 (put, venc. 15/01/2027, K/S 1,51): `s = 8,21` com IV 108,5%; PETR4 18/12 no dinheiro: `s ≈ 5` (T ≈ 20/252).
+
+**Como é calculada** — na leitura, nunca gravada: `|Δ|` e `vega_brl` de `metrics_series` (o Δ é o descontado, `DF·N(d1)`) e `F` do `metrics_term` do vencimento. Sem forward gravado, usa o **fechamento do papel** com a flag `sensitivity_spot_fallback`; sem Δ ou vega positivo, fica `null` com `sensitivity_unavailable`. É uma medida descritiva de confiança na IV: não diz se a opção está cara ou barata.
+
 ## Fator de desconto (DF)
 
 **O que é** — `DF = exp(−r·T)`: quanto vale hoje R$ 1,00 a receber no vencimento, na taxa da curva DI. É o que traz o payoff a valor presente no modelo.

@@ -8,6 +8,7 @@ import { GlossaryMetric, Metric, MetricGrid } from '../components/Metric'
 import { Ruler } from '../components/Ruler'
 import { LineChart } from '../components/LineChart'
 import { MetricModal } from '../components/MetricModal'
+import { isIvForwardSensitive } from '../components/IvForwardMark'
 import { ScreenTable } from '../components/ScreenTable'
 import type { ModalTarget, OpenMetric } from '../components/metricKeys'
 import { usePresentation } from '../lib/presentation'
@@ -97,7 +98,13 @@ function SeriesPage() {
         <GlossaryMetric
           field="iv_pct"
           term="iv_pct"
-          value={fmt(data.last.iv_pct)}
+          value={isIvForwardSensitive(data.flags) ? `${fmt(data.last.iv_pct)}*` : fmt(data.last.iv_pct)}
+          onOpen={openMetric}
+        />
+        <GlossaryMetric
+          field="iv_fwd_sensitivity_pts"
+          term="iv_forward_sens"
+          value={fmt(data.iv_fwd_sensitivity_pts, 1)}
           onOpen={openMetric}
         />
         <GlossaryMetric

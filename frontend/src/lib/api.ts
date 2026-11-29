@@ -312,6 +312,8 @@ export interface ChainRow {
   spread_pct: number | null
   is_liquid: boolean
   flags: string[]
+  /** Pontos de IV movidos por 1% de forward (F11.1, ADR-061); `null` + flag se indisponível. */
+  iv_fwd_sensitivity_pts: number | null
 }
 
 export interface ChainData {
@@ -369,6 +371,8 @@ export interface SeriesDetail {
   gamma: number | null
   theta_brl: number | null
   vega_brl: number | null
+  /** Sensibilidade da IV ao forward na última linha da série (F11.1). */
+  iv_fwd_sensitivity_pts: number | null
   last: SeriesPoint
   history: SeriesPoint[]
   counts: { history: number }
@@ -453,6 +457,17 @@ export async function fetchPricesAll(
   }
 }
 
+/** Perna resolvida do `POST /api/structure`; só o que a tela lê está tipado. */
+export interface StructureLegResult {
+  kind: string
+  ticker: string
+  iv_pct: number | null
+  /** F11.1: pontos de IV por 1% de forward; `flags` só traz as flags dessa medida. */
+  iv_fwd_sensitivity_pts: number | null
+  flags: string[]
+  [key: string]: unknown
+}
+
 export interface Structure {
   underlying: string
   structure_version: number
@@ -461,7 +476,7 @@ export interface Structure {
   df: number | null
   t: number | null
   maturity: string | null
-  legs: Array<Record<string, unknown>>
+  legs: StructureLegResult[]
   net_premium_brl: number
   net_premium_low_brl: number | null
   net_premium_high_brl: number | null

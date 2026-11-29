@@ -92,6 +92,7 @@ const KEYS: Record<string, string> = {
   // Nível 3 — gregas e modelo
   theta_brl: 'theta',
   vega_brl: 'vega',
+  iv_fwd_sensitivity_pts: 'sensibilidade-da-iv-ao-forward',
   gamma: 'gamma',
   forward_brl: 'forward-implicito',
   forward_30d: 'forward-implicito',
@@ -168,6 +169,7 @@ const FIELD_PRESENTATION: Record<string, PresentationKey> = {
   personal_hit_rate: 'personal_hit_rate',
   theta_brl: 'theta',
   vega_brl: 'vega',
+  iv_fwd_sensitivity_pts: 'iv_forward_sens',
   gamma: 'gamma',
   forward_brl: 'forward',
   forward_30d: 'forward',

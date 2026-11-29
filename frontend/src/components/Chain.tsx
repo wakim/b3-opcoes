@@ -4,13 +4,15 @@
  * lados. `bid_brl`/`ask_brl` nulos significam "sem oferta" — nunca `0,00`.
  * Open interest não está no payload da chain: não é exibido.
  */
-import { useMemo, useState } from 'react'
+import { useMemo, useState, type ReactNode } from 'react'
 import { brl, fmt } from '../lib/format'
 import type { ChainData, ChainRow } from '../lib/api'
 import type { OpenMetric } from './metricKeys'
 import { usePresentation, type CopyParams, type PresentationKey } from '../lib/presentation'
 import { Button } from './ui/button'
 import { Input } from './ui/input'
+import { InfoTip } from './InfoTip'
+import { IvForwardMark } from './IvForwardMark'
 
 type Side = { put?: ChainRow; call?: ChainRow }
 type StrikePair = Side & { strike: number }
@@ -49,9 +51,14 @@ function DetailRow({
   term,
   variant,
   params,
+  tip,
+  valueText,
 }: {
   label: string
-  value: string
+  value: ReactNode
+  /** Texto puro do valor para a ficha quando `value` traz marcador. */
+  valueText?: string
+  tip?: boolean
   field?: string
   onMetric?: OpenMetric
   term?: PresentationKey
@@ -65,15 +72,16 @@ function DetailRow({
     </>
   )
   if (field && onMetric) {
-    return (
+    const button = (
       <button
         type="button"
         className="flex min-h-[44px] w-full cursor-pointer items-center justify-between gap-[8px] border-b border-border bg-transparent py-[3px] text-left text-[calc(11px*var(--font-scale))] text-foreground focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-primary lg:text-detail"
-        onClick={() => onMetric(field, label, value, term, variant, params)}
+        onClick={() => onMetric(field, label, valueText ?? (typeof value === 'string' ? value : ''), term, variant, params)}
       >
         {content}
       </button>
     )
+    return tip && term ? <InfoTip term={term} variant={variant} side="top">{button}</InfoTip> : button
   }
   return <div className="flex min-h-[28px] w-full items-center justify-between gap-[8px] border-b border-border py-[3px] text-left text-[calc(11px*var(--font-scale))] text-foreground lg:text-detail">{content}</div>
 }
@@ -109,7 +117,22 @@ function SideDetail({
       <div className="mb-[4px] text-[calc(11px*var(--font-scale))] text-[color:var(--text-2)] lg:text-label">
         {title} <span className="font-mono text-muted-foreground">{row.ticker}</span>
       </div>
-      <DetailRow label={p.copy('iv_pct').label} value={fmt(row.iv_pct)} field="iv_pct" onMetric={onMetric} term="iv_pct" />
+      <DetailRow
+        label={p.copy('iv_pct').label}
+        value={<>{fmt(row.iv_pct)}<IvForwardMark flags={row.flags} /></>}
+        valueText={fmt(row.iv_pct)}
+        field="iv_pct"
+        onMetric={onMetric}
+        term="iv_pct"
+      />
+      <DetailRow
+        label={p.copy('iv_forward_sens').label}
+        value={fmt(row.iv_fwd_sensitivity_pts, 1)}
+        field="iv_fwd_sensitivity_pts"
+        onMetric={onMetric}
+        term="iv_forward_sens"
+        tip
+      />
       <DetailRow
         label={p.copy('spread', 'bid_ask').label}
         value={`${brl(row.spread_brl)} · ${fmt(row.spread_pct, 1)}%`}
@@ -222,9 +245,9 @@ export function Chain({
                   aria-expanded={expanded}
                   onClick={() => setOpen(expanded ? null : id)}
                 >
-                  <span className="font-mono tabular-nums">{fmt(pair.put?.iv_pct, 1)}</span>
+                  <span className="font-mono tabular-nums">{fmt(pair.put?.iv_pct, 1)}<IvForwardMark flags={pair.put?.flags} /></span>
                   <span className="font-mono font-medium tabular-nums">{fmt(pair.strike)}</span>
-                  <span className="font-mono tabular-nums">{fmt(pair.call?.iv_pct, 1)}</span>
+                  <span className="font-mono tabular-nums">{fmt(pair.call?.iv_pct, 1)}<IvForwardMark flags={pair.call?.flags} /></span>
                 </button>
                 {expanded && (
                   <div className="grid grid-cols-2 gap-[12px] rounded-b-[6px] border border-t-0 border-border bg-card p-[12px]">

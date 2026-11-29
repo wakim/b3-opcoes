@@ -66,6 +66,7 @@ from b3o.derive.realized import (
     dominant_day,
     flag_unexplained,
 )
+from b3o.derive.sensitivity import SENSITIVITY_THRESHOLD_PTS, iv_forward_sensitivity_pts
 from b3o.derive.structure import PayoffPoint, StructureLeg, StructureResult, evaluate
 from b3o.fsutil import replace_file
 from b3o.ingest.errors import SourceError, SourceFailure
@@ -1038,6 +1039,9 @@ class ChainRow:
     spread_pct: float | None
     is_liquid: bool
     flags: list[str]
+    iv_fwd_sensitivity_pts: float | None = None
+    """Pontos de IV movidos por 1% de forward (F11.1, ADR-061); calculado na
+    leitura, nunca gravado. `None` + flag quando falta delta/vega/forward."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -1284,6 +1288,8 @@ class SeriesDetail:
     history: list[SeriesPoint]
     as_of_session: date
     model_version: int
+    iv_fwd_sensitivity_pts: float | None = None
+    """Sensibilidade da IV ao forward na última linha da série (F11.1)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -2579,6 +2585,21 @@ class QueryService:
             )
 
         points = [point(row) for row in window]
+        # Sensibilidade da IV ao forward da ÚLTIMA linha (a data dela, não a da
+        # sessão: a série pode não ter negociado hoje). Papel/forward/spot saem
+        # do próprio dia, pelo ISIN.
+        series_day = last[0]
+        paper = self._option_papers([code], series_day)[1].get(code)
+        saved = self._stored_term(paper, series_day).get(maturity) if paper else None
+        sens, sens_flags = _iv_sensitivity(
+            None if last[3] is None else float(last[3]),
+            None if last[6] is None else float(last[6]),
+            None
+            if saved is None or saved.forward_cents is None
+            else saved.forward_cents / 100.0,
+            self._spot_brl(paper, series_day) if paper else None,
+            has_iv=last[2] is not None,
+        )
         return SeriesDetail(
             ticker=code,
             maturity=maturity,
@@ -2588,7 +2609,7 @@ class QueryService:
             leg_id=str(last[12]),
             t=float(last[13]),
             is_liquid=bool(last[7]),
-            flags=[str(flag) for flag in (last[8] or ())],
+            flags=[str(flag) for flag in (last[8] or ())] + sens_flags,
             gamma=None if last[4] is None else float(last[4]),
             theta_brl=None if last[5] is None else float(last[5]),
             vega_brl=None if last[6] is None else float(last[6]),
@@ -2596,6 +2617,7 @@ class QueryService:
             history=points,
             as_of_session=session,
             model_version=int(last[14]),
+            iv_fwd_sensitivity_pts=sens,
         )
 
     def events(self, ticker: str) -> EventsDetail:
@@ -2987,6 +3009,8 @@ class QueryService:
                     theta_brl=row.theta_brl,
                     vega_brl=row.vega_brl,
                     maturity=row.maturity,
+                    iv_fwd_sensitivity_pts=row.iv_fwd_sensitivity_pts,
+                    flags=[flag for flag in row.flags if flag in _SENSITIVITY_FLAGS],
                 )
             )
 
@@ -4054,8 +4078,20 @@ class QueryService:
             },
         )
         result: list[ChainRow] = []
+        stored = self._stored_term(ticker, session) if rows else {}
+        spot_brl = self._spot_brl(ticker, session) if rows else None
         for row in rows:
             factor = int(row[18]) if row[18] else 1
+            saved = stored.get(row[1])
+            sens, sens_flags = _iv_sensitivity(
+                None if row[8] is None else float(row[8]),
+                None if row[11] is None else float(row[11]),
+                None
+                if saved is None or saved.forward_cents is None
+                else saved.forward_cents / 100.0,
+                spot_brl,
+                has_iv=row[7] is not None,
+            )
             # `best_bid/ask == 0` no lake significa "sem oferta" (é o que a regra
             # §6.9 usa). Expor 0,0 sugere "oferta a zero": ausência vira `None`.
             bid = None if row[15] is None or int(row[15]) <= 0 else float(row[15]) / factor / 100.0
@@ -4088,7 +4124,8 @@ class QueryService:
                     spread_brl=spread_brl,
                     spread_pct=spread_pct,
                     is_liquid=bool(row[12]),
-                    flags=[str(flag) for flag in (row[13] or ())],
+                    flags=[str(flag) for flag in (row[13] or ())] + sens_flags,
+                    iv_fwd_sensitivity_pts=sens,
                 )
             )
         return result
@@ -5309,6 +5346,39 @@ def _atm_row(rows: Sequence[ChainRow], reference: float | None) -> ChainRow | No
         return (distance, tie)
 
     return min(candidates, key=key)
+
+
+_SENSITIVITY_FLAGS = frozenset(
+    {"iv_forward_sensitive", "sensitivity_spot_fallback", "sensitivity_unavailable"}
+)
+
+
+def _iv_sensitivity(
+    delta: float | None,
+    vega_brl: float | None,
+    forward_brl: float | None,
+    spot_brl: float | None,
+    *,
+    has_iv: bool,
+) -> tuple[float | None, list[str]]:
+    """`(s, flags)` da sensibilidade da IV ao forward (F11.1, ADR-061).
+
+    Forward de `metrics_term`; sem ele, o spot do papel na sessão, com a flag
+    `sensitivity_spot_fallback` (o forward real difere do spot só pelo carry).
+    Sem delta/vega válidos ou sem nenhum dos dois preços → `None` +
+    `sensitivity_unavailable`. Série sem IV não leva flag: ela já é `null` na IV.
+    """
+    flags: list[str] = []
+    anchor = forward_brl if forward_brl is not None and forward_brl > 0 else None
+    if anchor is None and spot_brl is not None and spot_brl > 0:
+        anchor = spot_brl
+        flags.append("sensitivity_spot_fallback")
+    pts = iv_forward_sensitivity_pts(delta, vega_brl, anchor)
+    if pts is None:
+        return None, (["sensitivity_unavailable"] if has_iv else [])
+    if pts > SENSITIVITY_THRESHOLD_PTS:
+        flags.append("iv_forward_sensitive")
+    return pts, flags
 
 
 @dataclass(frozen=True, slots=True)

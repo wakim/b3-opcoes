@@ -218,6 +218,22 @@ export const PRESENTATION = {
     'Preço futuro que o mercado embute nas opções.',
     'forward-implicito',
   ),
+  iv_forward_sens: e(
+    'Sensibilidade da IV ao forward', 'Sensibilidade da volatilidade ao preço a termo',
+    'Pontos de IV movidos por 1% de forward: s = |Δ|·1%·F/vega. Acima de 5, a IV é sensível ao forward.',
+    'Opção muito dentro do dinheiro: a volatilidade quase não está no preço.',
+    'sensibilidade-da-iv-ao-forward',
+    {
+      unit: v('pts de IV por 1% de forward', 'pontos de volatilidade se o preço a termo mudar 1%'),
+      mark: v(
+        'IV sensível ao forward (s > 5)',
+        'Volatilidade sensível ao preço a termo',
+        'Pontos de IV movidos por 1% de forward: s = |Δ|·1%·F/vega, com s > 5.',
+        'Opção muito dentro do dinheiro: a volatilidade quase não está no preço. Perto do vencimento acontece também no dinheiro.',
+      ),
+      legs: v('IV por perna', 'Volatilidade por perna'),
+    },
+  ),
   df: e(
     'Fator de desconto (DF)', 'Fator de desconto (DF)',
     'Fator usado para trazer um valor futuro a hoje.',
@@ -726,6 +742,9 @@ export const PRESENTATION = {
       oi_unavailable: v('oi_unavailable', 'posições em aberto indisponíveis'),
       volume_unavailable: v('volume_unavailable', 'volume indisponível'),
       iv_inconsistent_input: v('iv_inconsistent_input', 'preço da opção inconsistente'),
+      iv_forward_sensitive: v('IV sensível ao forward', 'volatilidade sensível ao preço a termo'),
+      sensitivity_spot_fallback: v('sensibilidade com o spot no lugar do forward', 'sensibilidade calculada com o preço da ação, sem preço a termo'),
+      sensitivity_unavailable: v('sensibilidade indisponível', 'sensibilidade da volatilidade indisponível'),
     },
   ),
 

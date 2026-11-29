@@ -454,6 +454,7 @@ def series_payload(
         "theta_brl": detail.theta_brl,
         "vega_brl": detail.vega_brl,
         "iv_fwd_sensitivity_pts": detail.iv_fwd_sensitivity_pts,
+        "iv_site_pct": detail.iv_site_pct,
         "last": jsonable(detail.last),
         "history": history,
         "counts": {"history": len(detail.history)},

@@ -319,6 +319,8 @@ export interface ChainRow {
   flags: string[]
   /** Pontos de IV movidos por 1% de forward (F11.1, ADR-061); `null` + flag se indisponível. */
   iv_fwd_sensitivity_pts: number | null
+  /** IV no padrão dos sites (F11.3, ADR-063), % a.a.; `null` + flag; só referência. */
+  iv_site_pct: number | null
 }
 
 export interface ChainData {
@@ -378,6 +380,8 @@ export interface SeriesDetail {
   vega_brl: number | null
   /** Sensibilidade da IV ao forward na última linha da série (F11.1). */
   iv_fwd_sensitivity_pts: number | null
+  /** IV no padrão dos sites na última linha da série (F11.3). */
+  iv_site_pct: number | null
   last: SeriesPoint
   history: SeriesPoint[]
   counts: { history: number }

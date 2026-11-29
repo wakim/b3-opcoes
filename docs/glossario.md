@@ -400,6 +400,18 @@ O gráfico "Fechamento do papel" mostra esse número pregão a pregão. Desdobra
 
 **Como é calculada** — na leitura, nunca gravada: `|Δ|` e `vega_brl` de `metrics_series` (o Δ é o descontado, `DF·N(d1)`) e `F` do `metrics_term` do vencimento. Sem forward gravado, usa o **fechamento do papel** com a flag `sensitivity_spot_fallback`; sem Δ ou vega positivo, fica `null` com `sensitivity_unavailable`. É uma medida descritiva de confiança na IV: não diz se a opção está cara ou barata.
 
+## IV no padrão dos sites
+
+**O que é** — a volatilidade implícita que **OBM e opcoes.net** calculariam para o mesmo fechamento: Black-76 com `F = S · e^(rT) = S / DF`, isto é, o preço do papel capitalizado pela curva DI e **sem o dividendo que o mercado espera**. É uma **referência de comparação**, não uma métrica do produto: a IV do painel segue sendo a de "IV ATM"/"IV da série", e a desta ficha nunca é gravada nem entra em rank, VRP ou estrutura.
+
+**Como é calculada** — na leitura. Preço = o **fechamento** da opção (o mesmo da nossa IV; ADR-017), `S` = fechamento à vista da sessão, `DF` = fator de desconto da curva DI no `du = round(T × 252)` (a convenção do pipeline), `T = du/252`. A inversão é a mesma do pipeline (Brent, tolerância de 1e-6 no preço). Call americana segue a convenção atual do produto (tratada como europeia); só o forward muda.
+
+**Por que difere da nossa** — o forward do produto sai da **paridade** call × put e, por isso, já embute o provento que o mercado espera até o vencimento; o dos sites é `S·e^(rT)`, com dividendo zero. Sem provento esperado, as duas IV coincidem. Com provento (PETR4 em 19/02/2027: R$ 0,49 ≈ 5,5% a.a.), o forward dos sites fica **acima** do nosso: a call parece mais barata e a put mais cara, e a IV de cada lado se afasta. A diferença cresce onde a IV é sensível ao forward (veja **Sensibilidade da IV ao forward**): série muito dentro do dinheiro, ou perto do vencimento.
+
+**Erro comum** — achar que uma das duas IV está errada. Elas respondem a perguntas diferentes: a nossa preserva a paridade do mercado; a dos sites é a convenção "spot + juros". Compare as duas só para saber se a diferença com outro site vem da convenção.
+
+**Quando fica vazia** — `no_spot` (sem fechamento do papel), `no_rates` (sem curva ou prazo além do último nó), `below_intrinsic_site` (sob `F = S/DF` o preço da opção fica **abaixo do valor intrínseco**: é a própria diferença de convenção, esperada em ITM profunda de papel que paga provento) e `iv_site_unavailable` (a inversão não convergiu). Nunca zero.
+
 ## Fator de desconto (DF)
 
 **O que é** — `DF = exp(−r·T)`: quanto vale hoje R$ 1,00 a receber no vencimento, na taxa da curva DI. É o que traz o payoff a valor presente no modelo.

@@ -134,6 +134,14 @@ function SideDetail({
         tip
       />
       <DetailRow
+        label={p.copy('iv_site').label}
+        value={fmt(row.iv_site_pct)}
+        field="iv_site_pct"
+        onMetric={onMetric}
+        term="iv_site"
+        tip
+      />
+      <DetailRow
         label={p.copy('spread', 'bid_ask').label}
         value={`${brl(row.spread_brl)} · ${fmt(row.spread_pct, 1)}%`}
         field="spread_brl"

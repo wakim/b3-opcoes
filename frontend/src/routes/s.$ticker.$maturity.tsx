@@ -108,6 +108,12 @@ function SeriesPage() {
           onOpen={openMetric}
         />
         <GlossaryMetric
+          field="iv_site_pct"
+          term="iv_site"
+          value={fmt(data.iv_site_pct)}
+          onOpen={openMetric}
+        />
+        <GlossaryMetric
           field="delta"
           term="delta"
           value={fmt(data.last.delta, 3)}

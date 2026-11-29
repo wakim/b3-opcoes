@@ -52,6 +52,7 @@ from b3o.derive.calendar import business_days, trading_sessions
 from b3o.derive.conventions import SESSIONS_PER_YEAR, log_df_interp_or_none
 from b3o.derive.corporate_events import dividend_dates, event_factor_series, scale_factors
 from b3o.derive.dist import implied_div_pv
+from b3o.derive.iv_site import iv_site
 from b3o.derive.liquidity import DAYS_WINDOW, VOLUME_MIN_CENTS
 from b3o.derive.position import (
     aggregate_greeks,
@@ -1049,6 +1050,8 @@ class ChainRow:
     iv_fwd_sensitivity_pts: float | None = None
     """Pontos de IV movidos por 1% de forward (F11.1, ADR-061); calculado na
     leitura, nunca gravado. `None` + flag quando falta delta/vega/forward."""
+    iv_site_pct: float | None = None
+    """IV no padrão dos sites, `F = S·e^(rT)` sem dividendo (F11.3, ADR-063); só referência."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -1297,6 +1300,8 @@ class SeriesDetail:
     model_version: int
     iv_fwd_sensitivity_pts: float | None = None
     """Sensibilidade da IV ao forward na última linha da série (F11.1)."""
+    iv_site_pct: float | None = None
+    """IV no padrão dos sites na última linha da série (F11.3, ADR-063)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -2413,11 +2418,16 @@ class QueryService:
             )
         total = len(filtered)
         limit = max(0, int(max_rows))
+        shown = filtered[:limit]
+        if shown:
+            spot_brl = self._spot_brl(paper, session)
+            curve = _dedup_curve(self.rates_curve(session))
+            shown = [_with_iv_site(row, spot_brl, curve) for row in shown]
         return ChainResult(
             ticker=paper,
             as_of_session=session,
             model_version=self.derived_model_version() or MODEL_VERSION,
-            rows=filtered[:limit],
+            rows=shown,
             total=total,
             notes=notes,
         )
@@ -2615,6 +2625,14 @@ class QueryService:
             self._spot_brl(paper, series_day) if paper else None,
             has_iv=last[2] is not None,
         )
+        site_pct, site_flags = _iv_site_fields(
+            price_brl=float(last[1]) / 100.0,
+            strike_brl=float(last[11]) / 100.0,
+            t_value=float(last[13]),
+            side=str(last[9]),
+            spot_brl=self._spot_brl(paper, series_day) if paper else None,
+            curve=_dedup_curve(self.rates_curve(series_day)),
+        )
         return SeriesDetail(
             ticker=code,
             maturity=maturity,
@@ -2624,7 +2642,7 @@ class QueryService:
             leg_id=str(last[12]),
             t=float(last[13]),
             is_liquid=bool(last[7]),
-            flags=[str(flag) for flag in (last[8] or ())] + sens_flags,
+            flags=[str(flag) for flag in (last[8] or ())] + sens_flags + site_flags,
             gamma=None if last[4] is None else float(last[4]),
             theta_brl=None if last[5] is None else float(last[5]),
             vega_brl=None if last[6] is None else float(last[6]),
@@ -2633,6 +2651,7 @@ class QueryService:
             as_of_session=session,
             model_version=int(last[14]),
             iv_fwd_sensitivity_pts=sens,
+            iv_site_pct=site_pct,
         )
 
     def events(self, ticker: str) -> EventsDetail:
@@ -5362,6 +5381,50 @@ def _atm_row(rows: Sequence[ChainRow], reference: float | None) -> ChainRow | No
         return (distance, tie)
 
     return min(candidates, key=key)
+
+
+def _iv_site_fields(
+    *,
+    price_brl: float,
+    strike_brl: float,
+    t_value: float,
+    side: str,
+    spot_brl: float | None,
+    curve: Sequence[tuple[int, float]],
+) -> tuple[float | None, list[str]]:
+    """`(iv_site_pct, flags)` (F11.3, ADR-063): mesmo fechamento, `F = S/DF` sem dividendo.
+
+    `du = round(t × 252)` e `ln DF` na convenção do pipeline. Vencida (`t <= 0`) →
+    `None` sem flag nova (a linha já tem `iv_expired`). Sem spot → `no_spot`; sem
+    curva ou `du` além do último nó → `no_rates`; nunca zero.
+    """
+    du = round(t_value * SESSIONS_PER_YEAR)
+    if t_value <= 0.0 or du <= 0:
+        return None, []
+    if spot_brl is None or spot_brl <= 0.0:
+        return None, ["no_spot"]
+    log_df = log_df_interp_or_none(du, curve) if curve else None
+    if log_df is None:
+        return None, ["no_rates"]
+    sigma, flag = iv_site(price_brl, spot_brl, strike_brl, t_value, log_df, is_call=side == "C")
+    if sigma is None:
+        return None, [flag] if flag else []
+    return sigma * 100.0, []
+
+
+def _with_iv_site(
+    row: ChainRow, spot_brl: float | None, curve: Sequence[tuple[int, float]]
+) -> ChainRow:
+    """Cópia da linha com `iv_site_pct` e as flags da IV de referência (F11.3)."""
+    pct, flags = _iv_site_fields(
+        price_brl=row.mid_brl,
+        strike_brl=row.strike_brl,
+        t_value=row.t,
+        side=row.side,
+        spot_brl=spot_brl,
+        curve=curve,
+    )
+    return replace(row, iv_site_pct=pct, flags=[*row.flags, *flags])
 
 
 _SENSITIVITY_FLAGS = frozenset(

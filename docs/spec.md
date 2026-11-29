@@ -380,7 +380,7 @@ Regras:
 | `GET /api/screen?date=` | aba Hoje | 60 s |
 | `GET /api/tickers?q=` | busca de papel | 1 h |
 | `GET /api/t/{t}?sections=&exp=` | `underlying` (cabeçalho, métricas, gráficos) | 60 s |
-| `GET /api/t/{t}/chain?exp=&delta=` | cadeia; cada linha traz `iv_fwd_sensitivity_pts` e as flags `iv_forward_sensitive`/`sensitivity_spot_fallback`/`sensitivity_unavailable` (ADR-061) | 60 s |
+| `GET /api/t/{t}/chain?exp=&delta=` | cadeia; cada linha traz `iv_fwd_sensitivity_pts` e as flags `iv_forward_sensitive`/`sensitivity_spot_fallback`/`sensitivity_unavailable` (ADR-061); também `iv_site_pct` (IV no padrão dos sites, ADR-063) | 60 s |
 | `GET /api/t/{t}/events` | `events` | 1 h |
 | `GET /api/t/{t}/prices?days=&offset=` | fechamento do papel por sessão do lake (escala do B2 aplicada, provento não descontado) + marcas; 60 pontos por página (ADR-050) | 60 s |
 | `GET /api/s/{t}/{maturity}?date=` | `series` (resumo + histórico); sem `date`, última sessão; com `date`, corte histórico `refdate <= date` e `as_of_session=date` | 60 s |
@@ -420,6 +420,8 @@ Ticker e Série **não são destinos** — são navegação. Ficam fora da barra
 | **Série** | contrato, gregas, histórico com marcas de ajuste, últimos pregões |
 
 **Sensibilidade da IV ao forward (F11.1, ADR-061):** `s = |Δ|·1%·F/vega` (pontos de IV por 1% de forward), calculada na `QueryService` a partir do `delta`/`vega_brl` gravados e do forward de `metrics_term` (spot como fallback, com flag); `s > 5` liga `iv_forward_sensitive`. Na API: `iv_fwd_sensitivity_pts` em cada linha da `chain`, na `series` (última linha, também o campo `iv_fwd_sensitivity_pts` no topo do payload; `flags` ganha as de sensibilidade) e por perna do `structure_eval`. No PWA: asterisco sem cor depois da IV (cadeia, série, lista "IV por perna" do builder) e linha "Sensibilidade da IV ao forward" que abre o verbete; ajuda curta no Leigo, texto técnico no Expert; os números são os mesmos nos dois perfis.
+
+**IV no padrão dos sites (F11.3, ADR-063):** referência de comparação, nunca gravada. Mesmo fechamento da nossa IV invertido com Black-76 e `F = S/DF` (spot da sessão, `DF` da curva DI em `du = round(t×252)`, sem dividendo), campo `iv_site_pct` (% a.a.) em cada linha da `chain` e no topo da `series` (última linha). `null` + flag: `no_spot`, `no_rates`, `below_intrinsic_site` (preço abaixo do intrínseco sob esse forward), `iv_site_unavailable`. No PWA: linha na cadeia expandida e métrica na tela da série, rotuladas como convenção externa (Expert "IV (convenção sites: spot+juros)"; Leigo "Volatilidade no padrão de outros sites"); mesmos números nos dois perfis; builder não a mostra.
 
 **Dividendo implícito por vencimento (F11.2, ADR-062):** cada linha de `term` (seção do `underlying`) ganha `implied_div_pv_brl` (`S − F·DF`, R$/ação em valor presente), `implied_div_yield_pct` (`−100·ln(DF·F/S)/T`, % a.a. contínuo) e `flags` (as de `metrics_term` + `expired`/`no_forward`/`no_spot`/`no_rates`), derivados na `QueryService` do forward de `metrics_term` e da curva DI em `du = round(t×252)`; sem insumo, `null` + flag. No PWA, duas colunas na tabela de vencimentos da tela do papel e o verbete "Dividendo implícito por vencimento"; números iguais nos perfis.
 

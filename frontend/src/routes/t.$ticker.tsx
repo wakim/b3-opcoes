@@ -271,6 +271,12 @@ function TickerPage() {
               liquid: p.copy('liquid_series').label,
             }).label}
           </p>
+          <p className="my-[8px] text-[calc(11px*var(--font-scale))] text-muted-foreground lg:text-label">
+            {p.copy('implied_div', 'note', {
+              brl: p.copy('implied_div', 'brl_column').label,
+              pct: p.copy('implied_div', 'pct_column').label,
+            }).label}
+          </p>
         </div>
       )}
       {withoutIv.length > 0 && (
@@ -390,14 +396,24 @@ function TickerPage() {
   )
 }
 
-/** Tabela curta dos vencimentos (IV do ATM e séries líquidas) — sem forward. */
+/** Tabela dos vencimentos: IV do ATM, séries líquidas e dividendo implícito (F11.2). */
 function TermTable({ rows, className }: { rows: Term[]; className?: string }) {
   const p = usePresentation()
+  // `null` mostra o porquê (flag herdada de `metrics_term` + as do cálculo), nunca zero.
+  const divCell = (value: number | null, flags: string[]) =>
+    value != null
+      ? fmt(value)
+      : (
+          <span title={flags.map((code) => p.flag(code).label).join(' · ')}>
+            —
+            <span className="sr-only">{flags.map((code) => p.flag(code).label).join(' · ')}</span>
+          </span>
+        )
   return (
     <ScreenTable
       wrapperClassName={`overflow-x-auto rounded-[6px] border border-border${className ? ` ${className}` : ''}`}
       stickyFirst={false}
-      className="max-w-[420px]"
+      className="max-w-[720px]"
     >
       <TableHeader>
           <TableRow>
@@ -408,6 +424,12 @@ function TermTable({ rows, className }: { rows: Term[]; className?: string }) {
             <InfoTip term="liquid_series">
               <TableHead className="px-[8px] py-[10px] text-right font-normal text-[color:var(--text-2)] lg:text-table-head" aria-label={`${p.copy('liquid_series').label}. ${p.copy('liquid_series').help ?? ''}`}>{p.copy('liquid_series').label}</TableHead>
             </InfoTip>
+            <InfoTip term="implied_div" variant="brl_column">
+              <TableHead className="px-[8px] py-[10px] text-right font-normal text-[color:var(--text-2)] lg:text-table-head" aria-label={`${p.copy('implied_div', 'brl_column').label}. ${p.copy('implied_div', 'brl_column').help ?? ''}`}>{p.copy('implied_div', 'brl_column').label}</TableHead>
+            </InfoTip>
+            <InfoTip term="implied_div" variant="pct_column">
+              <TableHead className="px-[8px] py-[10px] text-right font-normal text-[color:var(--text-2)] lg:text-table-head" aria-label={`${p.copy('implied_div', 'pct_column').label}. ${p.copy('implied_div', 'pct_column').help ?? ''}`}>{p.copy('implied_div', 'pct_column').label}</TableHead>
+            </InfoTip>
           </TableRow>
         </TableHeader>
         <TableBody>
@@ -416,6 +438,8 @@ function TermTable({ rows, className }: { rows: Term[]; className?: string }) {
               <TableCell className="px-[8px] py-[10px] font-mono tabular-nums">{dateBr(point.maturity)}</TableCell>
               <TableCell className="px-[8px] py-[10px]">{fmt(point.iv_atm)}</TableCell>
               <TableCell className="px-[8px] py-[10px]">{point.n_liquid_strikes}</TableCell>
+              <TableCell className="px-[8px] py-[10px]">{divCell(point.implied_div_pv_brl, point.flags)}</TableCell>
+              <TableCell className="px-[8px] py-[10px]">{divCell(point.implied_div_yield_pct, point.flags)}</TableCell>
             </TableRow>
           ))}
         </TableBody>

@@ -98,6 +98,8 @@ const KEYS: Record<string, string> = {
   forward_30d: 'forward-implicito',
   df: 'fator-de-desconto-df',
   implied_div_yield_30d: 'dividendo-implicito',
+  implied_div_pv_brl: 'dividendo-implicito-por-vencimento',
+  implied_div_yield_pct: 'dividendo-implicito-por-vencimento',
   style: 'estilo-americana-europeia',
 }
 
@@ -175,6 +177,8 @@ const FIELD_PRESENTATION: Record<string, PresentationKey> = {
   forward_30d: 'forward',
   df: 'df',
   implied_div_yield_30d: 'forward',
+  implied_div_pv_brl: 'implied_div',
+  implied_div_yield_pct: 'implied_div',
   style: 'option_style',
 }
 

@@ -261,6 +261,11 @@ export interface Term {
   exp_move_1s: number | null
   n_strikes: number
   n_liquid_strikes: number
+  /** F11.2: R$/ação em valor presente (`S − F·DF`); `null` + flag sem forward/curva/prazo. */
+  implied_div_pv_brl: number | null
+  /** F11.2: dividendo implícito contínuo, % a.a. (`−100·ln(DF·F/S)/T`). */
+  implied_div_yield_pct: number | null
+  flags: string[]
 }
 
 export interface Smile {

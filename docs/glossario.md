@@ -418,6 +418,16 @@ O gráfico "Fechamento do papel" mostra esse número pregão a pregão. Desdobra
 
 **Prazo** — `implied_div_yield_30d` usa o forward a 30 dias úteis (verbete "Forward implícito") e a taxa da curva no nó de 30 du, com `T = 30/252` (ADR-053). Pode sair negativo: forward acima do carry da curva (custo de aluguel, fechamentos em horários diferentes) — é o número medido, não erro.
 
+## Dividendo implícito por vencimento
+
+**O que é** — quanto o mercado espera de proventos até cada vencimento, já embutido no preço das opções. Sai do forward do vencimento: `R$/ação = S − F·DF` (o provento esperado trazido a valor presente) e `% a.a. = −100·ln(DF·F/S)/T` (o mesmo valor como taxa contínua anual, a mesma conta do dividendo implícito de 30d).
+
+**Erro comum** — ler a coluna como "o dividendo que a empresa vai pagar". É o que o preço das opções **acredita**, e inclui proventos ainda não anunciados. Também carrega ruído: o forward sai de fechamentos de opção com spread largo, e 1 ¢ de diferença entre call e put move o resultado; vencimentos curtos amplificam a taxa anual (R$ 0,14 em 10 pregões vira 8,6% a.a.). Pode sair **negativo**: forward acima do carry da curva (custo de aluguel, fechamento em horários diferentes) — é o número medido, não erro.
+
+**No painel** — duas colunas na estrutura a termo do papel (R$/ação e % a.a.). PETR4 em 27/11/2026, spot R$ 42,14: vencimento 19/02/2027 (54 pregões) **R$ 0,49** e **5,47% a.a.**; 15/01/2027 (31 pregões) −R$ 0,04 e −0,86% a.a., coerente com o `implied_div_yield_30d` do papel (−0,87%, interpolado a 30 pregões).
+
+**Como é calculada** — na leitura, nunca gravada: `F` do `metrics_term` do vencimento, `S` o fechamento do papel na sessão e `DF` da curva DI no nó `du = round(t × 252)` (interpolação linear do ln(DF), a convenção do pipeline). Sem forward utilizável (`no_forward` mais as flags do pipeline, como `forward_few_pairs` e `forward_outlier`), sem curva (`no_rates`), sem fechamento (`no_spot`) ou no vencimento do próprio dia (`expired`), os dois campos ficam `null` — nunca zero.
+
 ## Estilo: americana × europeia
 
 **O que é** — a opção **americana** pode ser exercida a qualquer momento até o vencimento; a **europeia**, só no vencimento. Na B3 o estilo é definido por série: no nome do papel, `PETRE` indica europeia e `PETR`, americana.

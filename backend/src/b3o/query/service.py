@@ -51,6 +51,7 @@ import duckdb
 from b3o.derive.calendar import business_days, trading_sessions
 from b3o.derive.conventions import SESSIONS_PER_YEAR, log_df_interp_or_none
 from b3o.derive.corporate_events import dividend_dates, event_factor_series, scale_factors
+from b3o.derive.dist import implied_div_pv
 from b3o.derive.liquidity import DAYS_WINDOW, VOLUME_MIN_CENTS
 from b3o.derive.position import (
     aggregate_greeks,
@@ -965,6 +966,12 @@ class TermRow:
     """Strikes distintos (> 0) com série do papel no dia."""
     n_liquid_strikes: int
     """Strikes distintos com ao menos uma série `is_liquid`."""
+    implied_div_pv_brl: float | None = None
+    """Dividendo esperado até o vencimento, R$/ação em valor presente: `S − F·DF` (F11.2)."""
+    implied_div_yield_pct: float | None = None
+    """Dividendo implícito contínuo em % a.a.: `−100·ln(DF·F/S)/T` (F11.2)."""
+    flags: list[str] = field(default_factory=list)
+    """Flags herdadas de `metrics_term` + as do cálculo (`no_forward`, `no_rates`, …)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -2235,9 +2242,10 @@ class QueryService:
         - `summary` é **a mesma linha** de `screen_bundle` (o número do `screen`
           não pode divergir do da tool); papel fora do universo sai sem resumo,
           com nota — não desaparece;
-        - `term` seleciona a IV ATM por `|Δ| ≈ 0,5` do que está gravado e
-          reconstrói o forward por paridade com `derive.forward`; `exp_move` usa
-          a constante da §6.10 (`derive.dist`). Nenhuma métrica é recalculada;
+        - `term` seleciona a IV ATM por `|Δ| ≈ 0,5` do que está gravado e lê
+          forward/expected move de `metrics_term` (ADR-055); o dividendo
+          implícito por vencimento é derivado na leitura (F11.2, ADR-062):
+          `S − F·DF` e `−100·ln(DF·F/S)/T`. Nenhuma métrica é gravada;
         - `smile` é uma linha por série com IV, ordenado por `(strike, side)`;
           `expiry=None` escolhe o vencimento de `t` mais próximo de 30/252;
         - `history` vem de `metrics_underlying`, só `date <= as_of_session`.
@@ -2277,9 +2285,16 @@ class QueryService:
                 "(confira o `chain` e o motivo no `screen`)"
             )
 
-        term = (
-            _term_rows(rows, self._stored_term(paper, session)) if "term" in wanted else []
-        )
+        term: list[TermRow] = []
+        if "term" in wanted:
+            curve_nodes = _dedup_curve(self.rates_curve(session)) if rows else []
+            term = _term_rows(
+                rows,
+                self._stored_term(paper, session),
+                spot_brl=self._spot_brl(paper, session) if rows else None,
+                curve=curve_nodes,
+                with_implied_div=True,
+            )
         if "term" in wanted and rows and not term:
             notes.append("term: nenhum vencimento com série utilizável nesta sessão")
 
@@ -4409,7 +4424,7 @@ class QueryService:
         if not paths:
             return {}
         rows = self._fetch(
-            "SELECT maturity, forward, forward_method, exp_move_1s FROM read_parquet(?)"
+            "SELECT maturity, forward, forward_method, exp_move_1s, flags FROM read_parquet(?)"
             " WHERE refdate = ? AND underlying = ?",
             paths,
             session,
@@ -4420,6 +4435,7 @@ class QueryService:
                 forward_cents=_float_or_none(row[1]),
                 forward_method=str(row[2]),
                 exp_move_1s=_float_or_none(row[3]),
+                flags=tuple(str(flag) for flag in (row[4] or ())),
             )
             for row in rows
         }
@@ -5388,11 +5404,61 @@ class _StoredTerm:
     forward_cents: float | None
     forward_method: str
     exp_move_1s: float | None
+    flags: tuple[str, ...] = ()
+
+
+_RATE_SOURCE_PRIORITY: dict[str, int] = {"b3_reference": 0, "selic_flat": 1}
+"""Mesma precedência da curva do pipeline (ADR-014): PRE da B3 antes da Selic plana."""
+
+
+def _dedup_curve(nodes: Sequence[RateNode]) -> list[tuple[int, float]]:
+    """Nós `(du, % a.a.)` um por `du`, na precedência de fonte do pipeline."""
+    chosen: dict[int, tuple[int, str, float]] = {}
+    for node in nodes:
+        key = (_RATE_SOURCE_PRIORITY.get(node.source, len(_RATE_SOURCE_PRIORITY)), node.source)
+        current = chosen.get(node.du)
+        if current is None or key < (current[0], current[1]):
+            chosen[node.du] = (key[0], key[1], node.rate_annual)
+    return [(du, value[2]) for du, value in sorted(chosen.items())]
+
+
+def _implied_div(
+    t_value: float,
+    forward_brl: float | None,
+    spot_brl: float | None,
+    curve: Sequence[tuple[int, float]] | None,
+) -> tuple[float | None, float | None, list[str]]:
+    """`(R$/ação em VP, % a.a., flags próprias)` do dividendo implícito (F11.2, ADR-062).
+
+    `DF` pela convenção do pipeline (`du = round(t × 252)`, `log_df_interp_or_none`),
+    `pv = S − F·DF` e `yield = −100·ln(DF·F/S)/T`, igual a
+    `implied_div_yield_pct` do `implied_div_yield_30d`. Qualquer insumo ausente →
+    `None` + flag (`expired`, `no_forward`, `no_spot`, `no_rates`); nunca zero.
+    """
+    du = round(t_value * SESSIONS_PER_YEAR)
+    if t_value <= 0.0 or du <= 0:
+        return None, None, ["expired"]
+    if forward_brl is None or forward_brl <= 0.0:
+        return None, None, ["no_forward"]
+    if spot_brl is None or spot_brl <= 0.0:
+        return None, None, ["no_spot"]
+    log_df = log_df_interp_or_none(du, curve) if curve else None
+    if log_df is None:
+        return None, None, ["no_rates"]
+    pv = implied_div_pv(spot_brl, forward_brl, math.exp(log_df))
+    if pv is None:
+        return None, None, ["no_forward"]
+    yield_pct = -100.0 * (log_df + math.log(forward_brl / spot_brl)) / t_value
+    return pv, yield_pct, []
 
 
 def _term_rows(
     rows: Sequence[ChainRow],
     stored: Mapping[date, _StoredTerm],
+    *,
+    spot_brl: float | None = None,
+    curve: Sequence[tuple[int, float]] | None = None,
+    with_implied_div: bool = False,
 ) -> list[TermRow]:
     """Estrutura a termo: um `TermRow` por vencimento (contrato onda-i §4.1).
 
@@ -5422,6 +5488,12 @@ def _term_rows(
         liquid_strikes = {
             cents for cents in strikes if any(row.is_liquid for row in by_strike[cents].values())
         }
+        div_pv: float | None = None
+        div_yield: float | None = None
+        flags: list[str] = list(saved.flags) if saved is not None else []
+        if with_implied_div:
+            div_pv, div_yield, own_flags = _implied_div(t_value, forward_brl, spot_brl, curve)
+            flags.extend(flag for flag in own_flags if flag not in flags)
         result.append(
             TermRow(
                 maturity=maturity,
@@ -5433,6 +5505,9 @@ def _term_rows(
                 exp_move_1s=exp_move,
                 n_strikes=len(strikes),
                 n_liquid_strikes=len(liquid_strikes),
+                implied_div_pv_brl=div_pv,
+                implied_div_yield_pct=div_yield,
+                flags=flags,
             )
         )
     return result

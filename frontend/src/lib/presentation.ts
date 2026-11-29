@@ -218,6 +218,20 @@ export const PRESENTATION = {
     'Preço futuro que o mercado embute nas opções.',
     'forward-implicito',
   ),
+  implied_div: e(
+    'Dividendo implícito', 'Dividendo esperado pelo mercado',
+    'Dividendo esperado até o vencimento embutido no forward: S − F·DF (R$/ação, valor presente) e −ln(DF·F/S)/T (% a.a.).',
+    'Quanto o mercado espera de proventos até o vencimento, já embutido no preço das opções.',
+    'dividendo-implicito-por-vencimento',
+    {
+      brl_column: v('Div. impl. (R$/ação)', 'Dividendo esperado (R$/ação)'),
+      pct_column: v('Div. impl. (% a.a.)', 'Dividendo esperado (% a.a.)'),
+      note: v(
+        '{brl} = S − F·DF, em valor presente por ação; {pct} = −ln(DF·F/S)/T. Vem do forward de cada vencimento: sem forward, fica —.',
+        '{brl} é quanto o mercado espera pagar de proventos até a data, trazido a valor de hoje; {pct} é o mesmo valor por ano. Sem preço a termo, fica —.',
+      ),
+    },
+  ),
   iv_forward_sens: e(
     'Sensibilidade da IV ao forward', 'Sensibilidade da volatilidade ao preço a termo',
     'Pontos de IV movidos por 1% de forward: s = |Δ|·1%·F/vega. Acima de 5, a IV é sensível ao forward.',
@@ -694,6 +708,8 @@ export const PRESENTATION = {
       payoff_truncated: v('payoff truncado', 'resultado no vencimento cortado'),
       close_snapshot_missing: v('snapshot do fechamento ausente', 'falta o retrato do fechamento'),
       rv_shock_day: v('pregao dominante na RV', 'um pregão domina a volatilidade realizada'),
+      expired: v('expired', 'vencimento no próprio dia: sem prazo para anualizar'),
+      no_spot: v('no_spot', 'sem fechamento do papel na sessão'),
       iv_expired: v('iv_expired', 'vencimento no próprio dia: só valor intrínseco'),
       no_rates: v('no_rates', 'sem curva de taxa na sessão'),
       no_forward: v('no_forward', 'sem preço a termo utilizável'),

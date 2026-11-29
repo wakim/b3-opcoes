@@ -50,3 +50,19 @@ def implied_div_yield(r_pct: float, forward: float, spot: float, t: float) -> fl
     if t <= 0.0 or forward <= 0.0 or spot <= 0.0:
         return None
     return r_pct - 100.0 * math.log(forward / spot) / t
+
+
+def implied_div_pv(spot: float, forward: float, df: float) -> float | None:
+    """Dividendo esperado até o vencimento, em **valor presente** (mesma unidade de `spot`).
+
+    `S − F·DF` (F11.2, ADR-062): o forward da paridade é o spot capitalizado pelo
+    juro menos os proventos capitalizados, então o que falta entre o spot e o
+    forward descontado é o valor presente do provento. Com
+    `r = −ln(DF)/T`, vale `yield_cont = −ln(DF·F/S)/T`, a mesma conta de
+    `implied_div_yield`; os dois coincidem no mesmo vencimento.
+
+    `None` com preço ou DF não positivos (não há razão).
+    """
+    if spot <= 0.0 or forward <= 0.0 or df <= 0.0:
+        return None
+    return spot - forward * df

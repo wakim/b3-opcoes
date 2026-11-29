@@ -421,6 +421,8 @@ Ticker e Série **não são destinos** — são navegação. Ficam fora da barra
 
 **Sensibilidade da IV ao forward (F11.1, ADR-061):** `s = |Δ|·1%·F/vega` (pontos de IV por 1% de forward), calculada na `QueryService` a partir do `delta`/`vega_brl` gravados e do forward de `metrics_term` (spot como fallback, com flag); `s > 5` liga `iv_forward_sensitive`. Na API: `iv_fwd_sensitivity_pts` em cada linha da `chain`, na `series` (última linha, também o campo `iv_fwd_sensitivity_pts` no topo do payload; `flags` ganha as de sensibilidade) e por perna do `structure_eval`. No PWA: asterisco sem cor depois da IV (cadeia, série, lista "IV por perna" do builder) e linha "Sensibilidade da IV ao forward" que abre o verbete; ajuda curta no Leigo, texto técnico no Expert; os números são os mesmos nos dois perfis.
 
+**Dividendo implícito por vencimento (F11.2, ADR-062):** cada linha de `term` (seção do `underlying`) ganha `implied_div_pv_brl` (`S − F·DF`, R$/ação em valor presente), `implied_div_yield_pct` (`−100·ln(DF·F/S)/T`, % a.a. contínuo) e `flags` (as de `metrics_term` + `expired`/`no_forward`/`no_spot`/`no_rates`), derivados na `QueryService` do forward de `metrics_term` e da curva DI em `du = round(t×252)`; sem insumo, `null` + flag. No PWA, duas colunas na tabela de vencimentos da tela do papel e o verbete "Dividendo implícito por vencimento"; números iguais nos perfis.
+
 ### 10.1 Stack do frontend
 
 | Peça | Escolha | Por quê |

@@ -3,7 +3,7 @@ import { useQuery } from '@tanstack/react-query'
 import { Link, createFileRoute } from '@tanstack/react-router'
 import { apiGet, type ChainData, type ChainRow, type Term, type Underlying } from '../lib/api'
 import { brl, dateBr, fmt, sharePct } from '../lib/format'
-import { back } from '../lib/classes'
+import { back, tickerLink } from '../lib/classes'
 import { ErrorState, Loading } from '../components/State'
 import { GlossaryMetric, MetricGrid } from '../components/Metric'
 import { Ruler } from '../components/Ruler'
@@ -38,6 +38,7 @@ function TickerPage() {
   const [filter, setFilter] = useState<'strict' | 'all'>('strict')
   const [modal, setModal] = useState<ModalTarget | null>(null)
   const [legs, setLegs] = useState<BuilderLeg[]>([])
+  const chainHeadingRef = useRef<HTMLHeadingElement>(null)
   const legId = useRef(0)
   const nextId = () => {
     legId.current += 1
@@ -73,6 +74,12 @@ function TickerPage() {
   function stepMaturity(delta: number) {
     const next = term[maturityIndex + delta]
     if (next) setPickedMaturity(next.maturity)
+  }
+
+  function openMaturity(maturity: string) {
+    setPickedMaturity(maturity)
+    chainHeadingRef.current?.focus({ preventScroll: true })
+    chainHeadingRef.current?.scrollIntoView({ block: 'start' })
   }
 
   const chain = useQuery({
@@ -268,7 +275,7 @@ function TickerPage() {
           <p className="mt-[12px] mb-[4px] text-[calc(11px*var(--font-scale))] text-[color:var(--text-2)] lg:text-label">
             {p.copy('screen', 'term_with_iv', { iv: p.copy('iv_pct', 'column').label }).label} <span className="ml-[8px] font-mono text-[calc(11px*var(--font-scale))] font-normal text-muted-foreground lg:text-label">{withIv.length}</span>
           </p>
-          <TermTable rows={withIv} />
+          <TermTable rows={withIv} onSelectMaturity={openMaturity} />
           <p className="my-[8px] text-[calc(11px*var(--font-scale))] text-muted-foreground lg:text-label">
             {p.copy('screen', 'term_note', {
               iv: p.copy('iv_pct', 'column').label,
@@ -288,7 +295,7 @@ function TickerPage() {
       {withoutIv.length > 0 && (
         <details className="mt-[6px]">
           <summary className="flex min-h-[44px] cursor-pointer items-center text-[calc(11.5px*var(--font-scale))] text-[color:var(--text-2)] marker:text-muted-foreground lg:text-label">{p.copy('screen', 'term_without_iv', { count: withoutIv.length, iv: p.copy('iv_pct', 'column').label }).label}</summary>
-          <TermTable rows={withoutIv} className="mt-[4px] mb-[8px]" />
+          <TermTable rows={withoutIv} onSelectMaturity={openMaturity} className="mt-[4px] mb-[8px]" />
         </details>
       )}
 
@@ -349,7 +356,14 @@ function TickerPage() {
       )}
 
       <div className="mt-[24px] flex flex-wrap items-center justify-between gap-[8px]">
-        <h2 className="mt-0 mb-[8px] text-[calc(13px*var(--font-scale))] font-medium lg:text-block-title lg:leading-title">{p.copy('screen', 'chain_title').label}</h2>
+        <h2
+          ref={chainHeadingRef}
+          id="chain-options"
+          tabIndex={-1}
+          className="mt-0 mb-[8px] scroll-mt-[96px] text-[calc(13px*var(--font-scale))] font-medium focus:outline-none lg:text-block-title lg:leading-title"
+        >
+          {p.copy('screen', 'chain_title').label}
+        </h2>
         <ToggleGroup
           type="multiple"
           value={[filter]}
@@ -375,6 +389,9 @@ function TickerPage() {
         {p.copy('put').label} = opção de venda · {p.copy('call').label} = opção de compra ·{' '}
         {p.copy('strike').label} = {p.copy('strike', 'expanded').label} · números em{' '}
         {p.copy('iv_pct').label} ao ano.
+      </p>
+      <p className="mb-[8px] text-[calc(11px*var(--font-scale))] leading-[1.45] text-muted-foreground lg:text-label lg:leading-body">
+        {p.copy('screen', 'chain_code_hint').label}
       </p>
       {chain.isLoading && <Loading label={p.copy('loading', 'chain').label} />}
       {chain.isError && <ErrorState error={chain.error} />}
@@ -403,7 +420,15 @@ function TickerPage() {
 }
 
 /** Tabela dos vencimentos: IV do ATM, séries líquidas e dividendo implícito (F11.2). */
-function TermTable({ rows, className }: { rows: Term[]; className?: string }) {
+function TermTable({
+  rows,
+  className,
+  onSelectMaturity,
+}: {
+  rows: Term[]
+  className?: string
+  onSelectMaturity: (maturity: string) => void
+}) {
   const p = usePresentation()
   // `null` mostra o porquê (flag herdada de `metrics_term` + as do cálculo), nunca zero.
   const divCell = (value: number | null, flags: string[]) =>
@@ -441,7 +466,16 @@ function TermTable({ rows, className }: { rows: Term[]; className?: string }) {
         <TableBody>
           {rows.map((point) => (
             <TableRow key={point.maturity}>
-              <TableCell className="px-[8px] py-[10px] font-mono tabular-nums">{dateBr(point.maturity)}</TableCell>
+              <TableCell className="px-[8px] py-[10px] font-mono tabular-nums">
+                <button
+                  type="button"
+                  className={`${tickerLink} underline-offset-[4px] hover:underline`}
+                  onClick={() => onSelectMaturity(point.maturity)}
+                  aria-label={p.copy('screen', 'term_open_chain', { maturity: dateBr(point.maturity) }).label}
+                >
+                  {dateBr(point.maturity)}
+                </button>
+              </TableCell>
               <TableCell className="px-[8px] py-[10px]">{fmt(point.iv_atm)}</TableCell>
               <TableCell className="px-[8px] py-[10px]">{point.n_liquid_strikes}</TableCell>
               <TableCell className="px-[8px] py-[10px]">{divCell(point.implied_div_pv_brl, point.flags)}</TableCell>

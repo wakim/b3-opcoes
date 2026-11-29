@@ -5,7 +5,9 @@
  * Open interest não está no payload da chain: não é exibido.
  */
 import { useMemo, useState, type ReactNode } from 'react'
+import { Link } from '@tanstack/react-router'
 import { brl, fmt } from '../lib/format'
+import { tickerLink } from '../lib/classes'
 import type { ChainData, ChainRow } from '../lib/api'
 import type { OpenMetric } from './metricKeys'
 import { usePresentation, type CopyParams, type PresentationKey } from '../lib/presentation'
@@ -114,8 +116,16 @@ function SideDetail({
   const canAdd = Number.isInteger(parsed) && parsed > 0
   return (
     <div>
-      <div className="mb-[4px] text-[calc(11px*var(--font-scale))] text-[color:var(--text-2)] lg:text-label">
-        {title} <span className="font-mono text-muted-foreground">{row.ticker}</span>
+      <div className="mb-[4px] flex flex-wrap items-baseline gap-x-[8px] text-[calc(11px*var(--font-scale))] text-[color:var(--text-2)] lg:text-label">
+        <span>{title}</span>
+        <Link
+          className={`${tickerLink} font-mono text-[calc(11.5px*var(--font-scale))] lg:text-detail`}
+          to="/s/$ticker/$maturity"
+          params={{ ticker: row.ticker, maturity: row.maturity }}
+          aria-label={p.copy('liquidity', 'open_series', { ticker: row.ticker, maturity: row.maturity }).label}
+        >
+          {row.ticker}
+        </Link>
       </div>
       <DetailRow
         label={p.copy('iv_pct').label}
@@ -249,13 +259,19 @@ export function Chain({
               <div key={id}>
                 <button
                   type="button"
-                  className={`grid min-h-[44px] w-full cursor-pointer grid-cols-[1fr_1fr_1fr] gap-[8px] border border-border bg-card px-[12px] py-[8px] text-left text-[calc(12px*var(--font-scale))] tabular-nums text-foreground transition-[background-color] duration-[120ms] ease-[ease] focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-primary aria-expanded:bg-muted [&>span:last-child]:text-right [&>span:nth-child(2)]:text-center lg:text-chain lg:leading-table${index > 0 ? ' border-t-0' : ''}`}
+                  className={`grid min-h-[44px] w-full cursor-pointer grid-cols-[1fr_1fr_1fr] gap-[8px] border border-border bg-card px-[12px] py-[8px] text-left text-[calc(12px*var(--font-scale))] tabular-nums text-foreground transition-[background-color] duration-[120ms] ease-[ease] focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-primary aria-expanded:bg-muted lg:text-chain lg:leading-table${index > 0 ? ' border-t-0' : ''}`}
                   aria-expanded={expanded}
                   onClick={() => setOpen(expanded ? null : id)}
                 >
-                  <span className="font-mono tabular-nums">{fmt(pair.put?.iv_pct, 1)}<IvForwardMark flags={pair.put?.flags} /></span>
-                  <span className="font-mono font-medium tabular-nums">{fmt(pair.strike)}</span>
-                  <span className="font-mono tabular-nums">{fmt(pair.call?.iv_pct, 1)}<IvForwardMark flags={pair.call?.flags} /></span>
+                  <span className="flex min-w-0 flex-col items-start gap-[2px]">
+                    <span className="font-mono tabular-nums">{fmt(pair.put?.iv_pct, 1)}<IvForwardMark flags={pair.put?.flags} /></span>
+                    <span className="font-mono text-[calc(11.5px*var(--font-scale))] leading-[1.2] text-foreground lg:text-detail lg:leading-table">{pair.put?.ticker ?? '—'}</span>
+                  </span>
+                  <span className="flex items-center justify-center font-mono font-medium tabular-nums">{fmt(pair.strike)}</span>
+                  <span className="flex min-w-0 flex-col items-end gap-[2px]">
+                    <span className="font-mono tabular-nums">{fmt(pair.call?.iv_pct, 1)}<IvForwardMark flags={pair.call?.flags} /></span>
+                    <span className="font-mono text-[calc(11.5px*var(--font-scale))] leading-[1.2] text-foreground lg:text-detail lg:leading-table">{pair.call?.ticker ?? '—'}</span>
+                  </span>
                 </button>
                 {expanded && (
                   <div className="grid grid-cols-2 gap-[12px] rounded-b-[6px] border border-t-0 border-border bg-card p-[12px]">

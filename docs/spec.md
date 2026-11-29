@@ -1,6 +1,6 @@
 # Spec — Opções B3 (dados + MCP + API + PWA)
 
-**Status:** rascunho para revisão · **Versão:** 0.6 · **Fonte de dados:** B3 (COTAHIST + regulatórios), EOD, gratuita
+**Status:** rascunho para revisão · **Versão:** 0.7 · **Fonte de dados:** B3 (COTAHIST + regulatórios), EOD, gratuita
 **Consumo primário:** celular (PWA instalável) · **Secundário:** desktop responsivo e agente via MCP
 
 ## Changelog
@@ -13,6 +13,7 @@
 | 0.4 | Review de 22/11 (2): ajuste de strike classificado pela assinatura entre strikes — Δ constante = provento, razão constante = escala (desdobramento ≠ dividendo); estilo da opção (americana/europeia) lido do nome resumido do COTAHIST, medido em 2026; sinal do RR25 corrigido na aceitação; `risk_budget` sem margem (só perda máxima); MCP montado no FastAPI (uma porta); catálogo cai para 10 funções; saem RND/PoP, BAW, `quote_spot`, `counter_evidence`, `historical_analog` (vira `signal_backtest` com classes fixas); backtest do sinal (§6.13) antes da UI; ano corrente reconstruído inteiro a cada `prepare`; calendário de resultados derivado da CVM (histórico real + estimativa marcada); validação de IV sem OpLab (paridade entre europeias + referência externa só para PETR4); frontend em Vite + TanStack Router/Query (sem TanStack Start); testes automatizados entram na v1; critérios de aceitação só no `PLAN.md`. |
 | 0.6 | **Alinhamento com as decisões de 22–23/11 (ADR-017…035)** — o produto é **descritivo** (ADR-023/024): classes de sinal continuam gravadas mas **fora do produto**; `signal_backtest`, `/api/backtest` e `/api/briefing` não são expostos (ADR-027); Hoje sem filtro por classe; `inconsistent` é informativa e sai só do skew/butterfly (ADR-020); preço de inversão é o fechamento (ADR-017); estilo medido corrigido (calls ~57/42); ticker com espaço à **direita**; `strike_adj_ind` sempre `0` em 2026; sem suíte de testes (ADR-019); descasamento de prazo do portão registrado (§6.13); aviso `rv_shock_day` (ADR-035). |
 | 0.5 | **Stack inteira em container** (§4.1): `compose.yaml` + imagem multi-stage (Python runtime / dev, Node para o build), `podman compose` como runner oficial no host (compose padrão, compatível com `docker compose`), `./data:/data` como único bind mount, `.venv`/`node_modules` em volumes nomeados, `prepare-watch` como serviço. Nenhum comando oficial usa Python ou Node do host. |
+| 0.7 | **F11/F12 (29/11/2026, ADR-060…067)** — §6.0: `DF = (1+r)^(−T)` com a taxa DI **efetiva** (era `exp(−r·T)`; modelo 6) e teto de carry do forward +6% a.a. (modelo 7); campos de leitura novos na API e no PWA (§9/§10): `iv_fwd_sensitivity_pts` + `iv_forward_sensitive`, `implied_div_pv_brl`/`implied_div_yield_pct` por vencimento, `iv_site_pct` (convenção spot+juros dos sites) e `iv_atm_30cd` (30 dias corridos, comparação); ficha de métrica com bloco "Convenção" e atalho para a comparação com outros sites. |
 
 ---
 

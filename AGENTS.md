@@ -407,6 +407,7 @@ Medido nesta máquina em 22/11/2026 — não redescubra:
 
 ---
 
+- **A taxa DI do lake é EFETIVA base 252 — o desconto é `(1+r)^(−T)`, não `exp(−r·T)`** (ADR-065, modelo 6, 29/11/2026). Até o modelo 5 o pipeline usava `exp(−r·T)` com a taxa efetiva: juro contínuo 13,65% em vez de 12,80%, todo `implied_div_yield` ~0,86 p.p. alto. Prova: com a conversão, a `iv_site_pct` reproduz o OBM perto do dinheiro (mediana 0,377 → 0,120; VALE3 0,044, BOVA11 0,070). Os números de referência do F4 acima (DF **0,989178** no du 20) são do modelo antigo. Consequência: a trava de carry do forward (ADR-020, +5% a.a.) ficou mais apertada e o `iv_atm_30d` some em ~7% das papel-sessões. **A curva da B3 conta 24/12 e 31/12 como dia útil** (+1 depois de 24/12, +2 depois de 31/12, +2 por virada de ano — conferido nos 281 nós de 27/11 pela coluna `Dias Corridos`); o lake guarda só `du`, então isso não se vê no parquet. O DF continua lido no `du` de pregão (ADR-065). **O OBM usa outro preço do papel para a IV**: o forward que ele usou fica acima de `S/DF` por valor constante em todos os vencimentos (PETR4 +R$ 0,073, B3SA3 +R$ 0,092 em 27/11) — é por isso que PETR4/B3SA3 não casam com o OBM mesmo com a taxa certa.
 ## Armazenamento
 
 - Parquet + DuckDB, particionado por `year`, escrita atômica (`tmp/` → `os.replace`).

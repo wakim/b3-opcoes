@@ -4,6 +4,7 @@
  * foco no fechar, Escape, clique no backdrop e trap de Tab. Não importa
  * `lib/ui.tsx` (dono paralelo).
  */
+import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { apiGet, type GlossaryDetail } from '../lib/api'
 import {
@@ -11,6 +12,7 @@ import {
   glossaryModalDetail,
   glossaryModalLabel,
   glossaryModalMetric,
+  inlineLink,
   num,
 } from '../lib/classes'
 import { useCopy } from '../lib/presentation'
@@ -26,6 +28,14 @@ function section(md: string, name: string): string {
   return match?.[1].trim() ?? ''
 }
 
+/** Todos os parágrafos `**Rótulo** — texto` do verbete, na ordem (ficha de convenções). */
+function allSections(md: string): { title: string; text: string }[] {
+  return [...md.matchAll(/^\*\*([^*]+)\*\*\s*—\s*([\s\S]*?)(?=\n\s*\n\*\*|\s*$)/gm)].map((m) => ({
+    title: m[1].trim(),
+    text: m[2].trim(),
+  }))
+}
+
 function Block({ title, text }: { title: string; text: string }) {
   if (!text) return null
   return (
@@ -38,6 +48,9 @@ function Block({ title, text }: { title: string; text: string }) {
   )
 }
 
+/** Ficha de convenções: destino do atalho "Comparar com outros sites". */
+const CONVENTIONS_KEY = 'convencoes-e-comparacao-com-outros-sites'
+
 export function MetricModal({
   target,
   onClose,
@@ -45,7 +58,11 @@ export function MetricModal({
   target: ModalTarget | null
   onClose: () => void
 }) {
-  const key = target ? glossaryKey(target.field) : null
+  // Atalho para a ficha de convenções no mesmo modal; volta ao trocar de métrica.
+  const [conventionsFor, setConventionsFor] = useState<ModalTarget | null>(null)
+  const showConventions = target !== null && conventionsFor === target
+  const ownKey = target ? glossaryKey(target.field) : null
+  const key = showConventions ? CONVENTIONS_KEY : ownKey
   // O slug é sempre de `metricKeys.ts`; a chave semântica só decide texto.
   const semantic = target ? (target.term ?? presentationKeyForField(target.field)) : null
   const copy = useCopy(semantic ?? 'metric.generic', target?.variant ?? undefined, target?.params)
@@ -59,6 +76,9 @@ export function MetricModal({
   const panelLabel = useCopy('glossary', 'panel_label').label
   const whatLabel = useCopy('glossary', 'what').label
   const mistakeLabel = useCopy('glossary', 'mistake').label
+  const conventionLabel = useCopy('glossary', 'convention').label
+  const compareLabel = useCopy('glossary', 'compare').label
+  const backLabel = useCopy('glossary', 'back').label
   const entry = useQuery({
     queryKey: ['glossary', key],
     queryFn: ({ signal }) => apiGet<GlossaryDetail>(`/api/glossary/${key}`, signal),
@@ -69,6 +89,8 @@ export function MetricModal({
   const body = entry.data?.data.body_md ?? ''
   const definition = section(body, 'O que é')
   const mistake = section(body, 'Erro comum')
+  const convention = showConventions ? '' : section(body, 'Convenção')
+  const hasConventionLink = Boolean(convention) && ownKey !== CONVENTIONS_KEY
   const source = entry.data?.data.title
   const sourceCopy = useCopy('glossary', 'source', { title: source ?? '' })
 
@@ -77,7 +99,7 @@ export function MetricModal({
       open={Boolean(target)}
       title={title}
       eyebrow={eyebrow}
-      description={source && source !== title ? sourceCopy.label : undefined}
+      description={source && (source !== title || showConventions) ? sourceCopy.label : undefined}
       onClose={onClose}
       initialFocus="close"
       size="wide"
@@ -92,8 +114,25 @@ export function MetricModal({
           </div>
           {entry.isError && <ErrorState error={entry.error} title={errorLabel} />}
           {entry.isLoading && <p className={`${glossaryModalLabel} text-muted-foreground`}>{loadingLabel}</p>}
-          <Block title={whatLabel} text={definition} />
-          <Block title={mistakeLabel} text={mistake} />
+          {showConventions ? (
+            allSections(body).map((item) => <Block key={item.title} title={item.title} text={item.text} />)
+          ) : (
+            <>
+              <Block title={whatLabel} text={definition} />
+              <Block title={mistakeLabel} text={mistake} />
+            </>
+          )}
+          <Block title={conventionLabel} text={convention} />
+          {hasConventionLink && (
+            <button type="button" className={inlineLink} onClick={() => setConventionsFor(target)}>
+              {compareLabel}
+            </button>
+          )}
+          {showConventions && (
+            <button type="button" className={inlineLink} onClick={() => setConventionsFor(null)}>
+              {backLabel}
+            </button>
+          )}
           {!key && (
             <p className={`${glossaryModalLabel} text-muted-foreground`}>
               {missingLabel}

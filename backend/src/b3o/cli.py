@@ -84,6 +84,7 @@ from b3o.ingest.rates import fetch_rates_di
 from b3o.ingest.selic import backfill_selic_flat
 from b3o.ingest.validate import ValidationReport, validate_cotahist
 from b3o.journal_eval import evaluate_predictions
+from b3o.metrics import f1c as f1c_study
 from b3o.metrics.backtest import run_backtest
 from b3o.metrics.pipeline import run_metrics
 from b3o.query.service import PrepareState, QueryService, load_prepare_state, save_prepare_state
@@ -1588,6 +1589,102 @@ def backtest(
     target = settings.data_dir / "out" / "backtest.md"
     _write_text_atomic(target, run.markdown)
     typer.echo(f"relatório  {target}")
+
+
+f1c_app = typer.Typer(
+    help="F1c — teste fora da amostra pré-registrado (ADR-059): status e julgamento.",
+    no_args_is_help=True,
+)
+app.add_typer(f1c_app, name="f1c")
+
+
+def _f1c_settings(config: Path) -> Config:
+    try:
+        settings = load_config(config)
+    except SourceFailure as exc:
+        typer.secho(f"config     {exc.code}: {exc.message}", fg=typer.colors.RED, err=True)
+        typer.secho(f"           dica: {exc.hint}", err=True)
+        raise typer.Exit(code=1) from exc
+    configure_logging(settings.log_level)
+    return settings
+
+
+def _f1c_fail(exc: SourceFailure) -> typer.Exit:
+    typer.secho(f"f1c        {exc.code}: {exc.message}", fg=typer.colors.RED, err=True)
+    typer.secho(f"           dica: {exc.hint}", err=True)
+    return typer.Exit(code=2 if exc.code == "f1c_not_ready" else 1)
+
+
+@f1c_app.command("status")
+def f1c_status(
+    config: Annotated[
+        Path, typer.Option("--config", help="caminho do config.yaml (chaves planas, P-B)")
+    ] = DEFAULT_CONFIG_PATH,
+    from_: Annotated[
+        date | None,
+        typer.Option(
+            "--from",
+            help="SÓ PARA TESTE DE CÓDIGO: início fictício da amostra (contagens apenas)",
+        ),
+    ] = None,
+) -> None:
+    """Contagens da amostra F1c (maduras, excluídas por motivo, data estimada).
+
+    Nunca mostra acerto, mediana nem `edge` (ADR-059: proibido espiar).
+    """
+    settings = _f1c_settings(config)
+    try:
+        lines = f1c_study.status_lines(
+            settings, start=from_ or f1c_study.f1c.REGISTRATION_START
+        )
+    except SourceFailure as exc:
+        raise _f1c_fail(exc) from exc
+    for line in lines:
+        typer.echo(line)
+
+
+@f1c_app.command("judge")
+def f1c_judge(
+    config: Annotated[
+        Path, typer.Option("--config", help="caminho do config.yaml (chaves planas, P-B)")
+    ] = DEFAULT_CONFIG_PATH,
+) -> None:
+    """Julga a hipótese pelo pré-registro; recusa (exit 2) antes da regra de parada.
+
+    Grava `data/out/f1c-julgamento.md` e `.json` (fora do git).
+    """
+    settings = _f1c_settings(config)
+    try:
+        result = f1c_study.judge(settings)
+    except SourceFailure as exc:
+        raise _f1c_fail(exc) from exc
+    for line in result.summary:
+        typer.echo(line)
+    out_dir = settings.data_dir / "out"
+    _write_text_atomic(out_dir / "f1c-julgamento.md", result.markdown)
+    _write_text_atomic(
+        out_dir / "f1c-julgamento.json",
+        json.dumps(result.payload, ensure_ascii=False, indent=2, default=str),
+    )
+    typer.echo(f"relatório  {out_dir / 'f1c-julgamento.md'}")
+
+
+@f1c_app.command("inspect")
+def f1c_inspect(
+    ticker: Annotated[str, typer.Argument(help="papel (mercado à vista)")],
+    refdate: Annotated[date, typer.Argument(help="sessão ANTERIOR a 2026-11-30")],
+    config: Annotated[
+        Path, typer.Option("--config", help="caminho do config.yaml (chaves planas, P-B)")
+    ] = DEFAULT_CONFIG_PATH,
+) -> None:
+    """Uma observação (classe, eventos na janela, edge) — teste de código, não evidência."""
+    settings = _f1c_settings(config)
+    try:
+        result = f1c_study.inspect(settings, ticker, refdate)
+    except SourceFailure as exc:
+        raise _f1c_fail(exc) from exc
+    for line in result.lines:
+        typer.echo(line)
 
 
 @app.command()

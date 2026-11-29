@@ -168,7 +168,8 @@ def main() -> int:
             ).json()
             PAYLOADS.append(series)
             check(
-                near(matched["strike_brl"], series["data"]["strike_brl"])
+                matched["underlying"] == series["data"]["underlying"]
+                and near(matched["strike_brl"], series["data"]["strike_brl"])
                 and matched["side"] == series["data"]["side"]
                 and matched["style"] == series["data"]["style"]
                 and near(matched["iv_pct"], series["data"]["last"]["iv_pct"])

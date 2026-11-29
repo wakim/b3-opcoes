@@ -142,13 +142,15 @@ ChainRow(ticker, side, style, maturity, strike_brl, t, bid_brl, ask_brl, mid_brl
 ### 4.3 `series(ticker, maturity, days=60)`
 
 ```python
-SeriesDetail(ticker, maturity, side, style, strike_brl, leg_id, t, is_liquid, flags,
+SeriesDetail(underlying, ticker, maturity, side, style, strike_brl, leg_id, t, is_liquid, flags,
              last: SeriesPoint, history: list[SeriesPoint], as_of_session, model_version)
 SeriesPoint(date, close_brl, mid_brl, iv_pct, delta)
 ```
 
 - Identidade e última linha vêm de `metrics_series` (última sessão ≤ data); `last` traz
   também `gamma`, `theta_brl`, `vega_brl`.
+- `underlying` é o ticker do ativo-objeto resolvido pelo ISIN no dia da última linha;
+  sem vínculo, sai `null` + flag `underlying_unresolved`. Nunca inferir por prefixo.
 - `history` = últimas `days` linhas com `date <= as_of_session`.
 - Ticker inexistente no lake → `ticker_not_found`; vencimento inexistente para a série →
   `maturity_not_found` (dica com vencimentos disponíveis); série existe mas sem métrica →

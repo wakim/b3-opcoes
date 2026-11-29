@@ -371,6 +371,8 @@ export interface SeriesPoint {
 }
 
 export interface SeriesDetail {
+  /** Ativo-objeto resolvido pelo ISIN; null quando o vínculo não está disponível. */
+  underlying: string | null
   ticker: string
   maturity: string
   side: string

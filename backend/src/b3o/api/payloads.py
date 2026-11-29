@@ -443,6 +443,7 @@ def series_payload(
     detail = service.series(ticker, parsed, days=days, date=cutoff)
     history = [jsonable(point) for point in detail.history[:MAX_ROWS]]
     data = {
+        "underlying": detail.underlying,
         "ticker": detail.ticker,
         "maturity": detail.maturity.isoformat(),
         "side": detail.side,

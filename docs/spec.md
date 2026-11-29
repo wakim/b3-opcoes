@@ -384,7 +384,7 @@ Regras:
 | `GET /api/t/{t}/chain?exp=&delta=` | cadeia; cada linha traz `iv_fwd_sensitivity_pts` e as flags `iv_forward_sensitive`/`sensitivity_spot_fallback`/`sensitivity_unavailable` (ADR-061); também `iv_site_pct` (IV no padrão dos sites, ADR-063) | 60 s |
 | `GET /api/t/{t}/events` | `events` | 1 h |
 | `GET /api/t/{t}/prices?days=&offset=` | fechamento do papel por sessão do lake (escala do B2 aplicada, provento não descontado) + marcas; 60 pontos por página (ADR-050) | 60 s |
-| `GET /api/s/{t}/{maturity}?date=` | `series` (resumo + histórico); sem `date`, última sessão; com `date`, corte histórico `refdate <= date` e `as_of_session=date` | 60 s |
+| `GET /api/s/{t}/{maturity}?date=` | `series` (resumo + histórico, com `underlying` resolvido pelo ISIN); sem `date`, última sessão; com `date`, corte histórico `refdate <= date` e `as_of_session=date` | 60 s |
 | ~~`GET /api/backtest?class=&t=`~~ | não exposto (ADR-027) | — |
 | `GET /api/glossary` · `GET /api/glossary/{key}` | lista e verbete; o número do dia vem da tela, não do texto (ADR-031) | 1 h |
 | ~~`GET /api/briefing?date=`~~ | não existe; o relatório do dia é `b3o screen` → `data/out/` | — |

@@ -723,6 +723,7 @@ export const PRESENTATION = {
       rv_shock_day: v('pregao dominante na RV', 'um pregão domina a volatilidade realizada'),
       expired: v('expired', 'vencimento no próprio dia: sem prazo para anualizar'),
       no_spot: v('no_spot', 'sem fechamento do papel na sessão'),
+      underlying_unresolved: v('ativo-objeto não resolvido', 'não foi possível identificar o papel desta opção'),
       iv_expired: v('iv_expired', 'vencimento no próprio dia: só valor intrínseco'),
       no_rates: v('no_rates', 'sem curva de taxa na sessão'),
       no_forward: v('no_forward', 'sem preço a termo utilizável'),

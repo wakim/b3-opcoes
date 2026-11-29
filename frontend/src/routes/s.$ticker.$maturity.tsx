@@ -29,6 +29,7 @@ const IDC = 'bg-card px-[12px] py-[10px]'
 const IDT = 'text-[calc(11px*var(--font-scale))] text-[color:var(--text-2)] lg:text-label'
 const IDD = 'mt-[4px] text-[calc(12px*var(--font-scale))] text-foreground [overflow-wrap:anywhere] lg:text-detail'
 const IDD_NUM = `${IDD} font-mono tabular-nums`
+const BACK = 'mb-[12px] inline-flex min-h-[44px] items-center font-mono text-[calc(12px*var(--font-scale))] text-[color:var(--text-2)] focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-primary lg:text-label'
 
 function SeriesPage() {
   const p = usePresentation()
@@ -72,9 +73,13 @@ function SeriesPage() {
 
   return (
     <>
-      <Link className="mb-[12px] inline-flex min-h-[44px] items-center font-mono text-[calc(12px*var(--font-scale))] text-[color:var(--text-2)] focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-primary lg:text-label" to="/t/$ticker" params={{ ticker }}>
-        <span aria-hidden="true">‹</span> {ticker}
-      </Link>
+      {data.underlying ? (
+        <Link className={BACK} to="/t/$ticker" params={{ ticker: data.underlying }}>
+          <span aria-hidden="true">‹</span> {data.underlying}
+        </Link>
+      ) : (
+        <span className={BACK}><span aria-hidden="true">‹</span> {ticker}</span>
+      )}
       <h1 className="mt-[4px] mb-[16px] text-[calc(28px*var(--font-scale))] font-medium tracking-[-0.02em] lg:text-screen-title lg:leading-title">{p.copy('screen', 'serie').label}</h1>
 
       <dl className="grid grid-cols-2 gap-px overflow-hidden rounded-[6px] border border-border bg-border">

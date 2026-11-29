@@ -488,10 +488,11 @@ async def main_async() -> int:
             json.dumps(chain_all["meta"]),
         )
         check(
-            series["data"]["ticker"] == SERIES_TICKER
+            series["data"]["underlying"] == TICKER
+            and series["data"]["ticker"] == SERIES_TICKER
             and series["data"]["maturity"] == SERIES_MATURITY
             and len(series["data"]["history"]) > 0,
-            "series devolve identidade + histórico",
+            "series devolve identidade + subjacente + histórico",
             f"n={len(series['data']['history'])}",
         )
         check(

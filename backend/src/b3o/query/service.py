@@ -1287,8 +1287,13 @@ class SeriesPoint:
 
 @dataclass(frozen=True, slots=True)
 class SeriesDetail:
-    """Identidade + última linha + histórico de uma série (`ticker`, `maturity`)."""
+    """Identidade + última linha + histórico de uma série (`ticker`, `maturity`).
 
+    `underlying` é o ativo-objeto resolvido pelo ISIN no dia da última linha;
+    nunca é inferido pelo prefixo do ticker da opção.
+    """
+
+    underlying: str | None
     ticker: str
     maturity: date
     side: str
@@ -2650,7 +2655,11 @@ class QueryService:
             spot_brl=self._spot_brl(paper, series_day) if paper else None,
             curve=_dedup_curve(self.rates_curve(series_day)),
         )
+        flags = [str(flag) for flag in (last[8] or ())] + sens_flags + site_flags
+        if paper is None:
+            flags.append("underlying_unresolved")
         return SeriesDetail(
+            underlying=paper,
             ticker=code,
             maturity=maturity,
             side=str(last[9]),
@@ -2659,7 +2668,7 @@ class QueryService:
             leg_id=str(last[12]),
             t=float(last[13]),
             is_liquid=bool(last[7]),
-            flags=[str(flag) for flag in (last[8] or ())] + sens_flags + site_flags,
+            flags=flags,
             gamma=None if last[4] is None else float(last[4]),
             theta_brl=None if last[5] is None else float(last[5]),
             vega_brl=None if last[6] is None else float(last[6]),

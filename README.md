@@ -10,9 +10,9 @@ Ferramenta pessoal de apoio à decisão em opções de ações da B3. Ingestão 
 
 | | |
 |---|---|
-| Planejamento | ✅ completo — spec v0.6, direção visual, log de decisões (ADR-001…067) |
+| Planejamento | ✅ completo — spec v0.7, direção visual, log de decisões (ADR-001…068) |
 | Código | 🟢 **F0–F5 e F8 completos**; **F6 e F7 implementados e validados tecnicamente, aceitação do dono pendente**; F9 (Expert/Leigo) implementada; F10 encerrado como descritivo; F11/F12 (convenções contra sites, sensibilidade da IV, dividendo implícito, IV no padrão dos sites, desconto com taxa efetiva) entregues. Lake 2024–2026 (727 sessões até 27/11/2026), `model_version=7`, painel descritivo, API/MCP, PWA offline, Carteira e Diário/calibração. F1b: o sinal **não passou** (ADR-023); nada preditivo é construído. |
-| Fase atual | **Uso de F6/F7** — F6 aguarda reconciliação de 2 posições; F7 aguarda 30 pregões de uso e ≥ 10 previsões avaliadas; **F1c em coleta** desde 30/11/2026 (ADR-059) |
+| Fase atual | **Uso de F6/F7** — F6 aguarda reconciliação de 2 posições; F7 aguarda 30 pregões de uso e ≥ 10 previsões avaliadas |
 | Runtime | 🐳 tudo em container (`compose.yaml`); runner no host: `podman compose` |
 | Repositório | `git@github.com:wakim/b3-opcoes.git` (SSH), só o branch `main` — push por pacote |
 
@@ -129,7 +129,8 @@ ordena** estruturas (ADR-028). `quantity` é em **ações** (1 contrato = 100), 
 
 `b3o backtest` continua existindo como **registro histórico do portão** (F1b): o sinal de
 reversão do VRP **não passou** (ADR-023) e **não** é exposto no MCP nem usado como insumo de
-decisão.
+decisão. A etapa F1c foi cancelada antes da coleta e seu código/CLI foi removido (ADR-068);
+o backtest F1b volta a cobrir todo o lago, sem corte de cegueira.
 
 Frontend: **Vite + React + TypeScript + TanStack Router/Query** (SPA pura), em `frontend/`. Build no serviço `web`:
 

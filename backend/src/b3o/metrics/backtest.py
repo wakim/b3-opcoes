@@ -45,7 +45,6 @@ from b3o.derive.backtest import (
     gate_verdicts,
 )
 from b3o.derive.corporate_events import dividend_dates, event_factor_series, scale_factors
-from b3o.derive.f1c import REGISTRATION_START
 from b3o.derive.realized import OhlcBar, yang_zhang_vol
 from b3o.derive.signal import CLASS_ORDER, NONE, PREMIUM_CHEAP, PREMIUM_RICH
 from b3o.ingest.errors import SourceError, SourceFailure
@@ -120,10 +119,7 @@ def load_observations(
     recalcula). Cada descarte é contado por motivo — nunca zero silencioso.
     """
     service = QueryService(Path(config.data_dir))
-    # Cegueira do F1c (ADR-059): o backtest do F1b não lê sessão ≥ 2026-11-30 —
-    # nem como data de observação nem dentro da RV futura —, senão seria uma
-    # rota para espiar a amostra antes do julgamento.
-    lake = [day for day in service.lake_calendar() if day < REGISTRATION_START]
+    lake = service.lake_calendar()
     if not lake:
         raise SourceFailure(
             SourceError(

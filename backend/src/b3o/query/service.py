@@ -37,6 +37,8 @@ import hashlib
 import json
 import logging
 import math
+import os
+import threading
 import uuid
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
@@ -1438,6 +1440,8 @@ class QueryService:
     def __init__(self, data_dir: Path, database_url: str | None = None) -> None:
         self.data_dir = Path(data_dir)
         self.journal = JournalStore(database_url)
+        self._health_lock = threading.Lock()
+        self._health_cache: tuple[tuple[object, ...], Health] | None = None
 
     # ---------------------------- calendário ---------------------------- #
 
@@ -4451,6 +4455,50 @@ class QueryService:
     # ------------------------------ health ------------------------------ #
 
     def health(self) -> Health:
+        """`Health` do lake, recalculado só quando um arquivo que o alimenta mudou.
+
+        Montar o `Health` relê o lake inteiro (13 s no container de teste, 4,5–5 s
+        na app, medido em 28/11/2026) e o lake só muda quando o `prepare` ou o
+        `metrics` gravam. A chave é o `stat` de arquivos de caminho **fixo** — os
+        dois sidecars de estado (o `prepare` grava o `prepare_state.json` no fim,
+        depois de todas as escritas) e as partições de métrica e de curva dos anos
+        conhecidos; listar diretório no bind 9p custa segundos, `stat` de caminho
+        conhecido custa milissegundos. `expected_last_session` depende de hoje e é
+        refeito a cada chamada. O conteúdo é o mesmo do cálculo direto.
+        """
+        expected = _expected_last_session(date.today())
+        expected_value = expected.isoformat() if expected else None
+        with self._health_lock:
+            cached = self._health_cache
+        key = self._health_key(cached[1].lake_years if cached else None)
+        if cached is not None and cached[0] == key:
+            return replace(cached[1], expected_last_session=expected_value)
+        value = self._health_uncached()
+        if isinstance(value.lake_years, list):
+            # a chave precisa cobrir os anos que este cálculo enxergou
+            key = self._health_key(value.lake_years)
+        with self._health_lock:
+            self._health_cache = (key, value)
+        return replace(value, expected_last_session=expected_value)
+
+    def _health_key(self, years: object) -> tuple[object, ...]:
+        """Impressão digital barata dos arquivos que o `Health` lê (só `stat`)."""
+        paths = [self.data_dir / PREPARE_STATE_FILE, self.data_dir / "ingest_state.json"]
+        if isinstance(years, list):
+            for year in years:
+                for table in ("metrics_series", "metrics_underlying", "metrics_term", "rates_di"):
+                    paths.append(self.data_dir / table / f"year={year}" / "part-0.parquet")
+        key: list[object] = [tuple(years) if isinstance(years, list) else None]
+        for path in paths:
+            try:
+                stat = os.stat(path)
+            except OSError:
+                key.append((str(path), None))
+            else:
+                key.append((str(path), stat.st_mtime_ns, stat.st_size))
+        return tuple(key)
+
+    def _health_uncached(self) -> Health:
         """Monta o `Health`: cada leitura falha no próprio item, nunca no todo."""
         prepare = load_prepare_state(self.data_dir)
 

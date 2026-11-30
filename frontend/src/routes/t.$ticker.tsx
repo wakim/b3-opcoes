@@ -104,8 +104,12 @@ function TickerPage() {
     if (!box || !chain.data || !activeMaturity) return
     const separator = box.querySelector<HTMLElement>('[data-chain-spot]')
     if (!separator) return
-    box.scrollTop = separator.offsetTop + separator.offsetHeight / 2 - box.clientHeight / 2
-    box.scrollLeft = separator.offsetLeft + separator.offsetWidth / 2 - box.clientWidth / 2
+    // O separador vive num TableCell: offsetTop/offsetLeft não têm o mesmo
+    // offsetParent da caixa de scroll. Medir as duas caixas mantém o centro real.
+    const boxRect = box.getBoundingClientRect()
+    const separatorRect = separator.getBoundingClientRect()
+    box.scrollTop = box.scrollTop + separatorRect.top - boxRect.top + separatorRect.height / 2 - box.clientHeight / 2
+    box.scrollLeft = box.scrollLeft + separatorRect.left - boxRect.left + separatorRect.width / 2 - box.clientWidth / 2
   }, [activeMaturity, nearOnly, liquidOnly, chain.data])
 
   if (overview.isError) return <ErrorState error={overview.error} />

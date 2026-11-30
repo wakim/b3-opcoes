@@ -15,15 +15,14 @@ import { Button } from './ui/button'
 import { Input } from './ui/input'
 import { InfoTip } from './InfoTip'
 import { IvForwardMark } from './IvForwardMark'
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from './ui/table'
 
 type Side = { put?: ChainRow; call?: ChainRow }
 type StrikePair = Side & { strike: number; liquidSides: number }
 type MaturityGroup = { maturity: string; strikes: StrikePair[]; totalStrikes: number }
 
 const LIQUIDITY_FLAGS = ['no_trade_5d', 'one_sided', 'wide_spread'] as const
-// As colunas de preço acomodam "preço de fechamento" no perfil Leigo e
-// valores mono com mais dígitos; 96 px é a largura medida desse rótulo no desktop.
-const CHAIN_GRID = 'grid grid-cols-[92px_96px_96px_16px_72px_minmax(132px,1fr)_72px_16px_96px_96px_92px] gap-x-[4px]'
+const CHAIN_HEAD_CLASS = 'h-auto py-[10px] text-[calc(11px*var(--font-scale))] font-normal leading-[1.2] whitespace-normal text-[color:var(--text-2)] lg:text-label lg:leading-[1.2]'
 
 function liquidityReasonCodes(row: ChainRow): string[] {
   return LIQUIDITY_FLAGS.filter((code) => row.flags.includes(code))
@@ -139,58 +138,12 @@ function SeriesCodeLink({ row, side }: { row: ChainRow; side: 'put' | 'call' }) 
     <Link
       to="/s/$ticker/$maturity"
       params={{ ticker: row.ticker, maturity: row.maturity }}
-      className={`absolute top-1/2 z-[1] inline-flex min-h-[44px] min-w-[44px] -translate-y-1/2 items-center whitespace-nowrap font-mono text-[calc(11.5px*var(--font-scale))] leading-[1.2] text-foreground no-underline hover:underline hover:underline-offset-[3px] lg:text-detail lg:leading-table ${side === 'put' ? 'left-[12px]' : 'right-[12px] text-right'} ${focusInset}`}
+      className={`inline-flex min-h-[44px] min-w-[44px] items-center whitespace-nowrap font-mono text-[calc(11.5px*var(--font-scale))] leading-[1.2] text-foreground no-underline hover:underline hover:underline-offset-[3px] lg:text-detail lg:leading-table ${side === 'call' ? 'ml-auto justify-end text-right' : ''} ${focusInset}`}
       aria-label={p.copy('liquidity', 'open_series', { ticker: row.ticker, maturity: row.maturity }).label}
     >
       {row.ticker}
     </Link>
   )
-}
-
-function CompactSide({
-  row,
-  side,
-  spot,
-  strike,
-}: {
-  row: ChainRow | undefined
-  side: 'put' | 'call'
-  spot: number | null | undefined
-  strike: number
-}) {
-  if (!row) {
-    return side === 'put' ? (
-      <>
-        <span />
-        <span className="text-right font-mono tabular-nums text-muted-foreground">—</span>
-        <span className="text-right font-mono tabular-nums text-muted-foreground">—</span>
-        <span />
-        <span className="text-right font-mono tabular-nums text-muted-foreground">—</span>
-      </>
-    ) : (
-      <>
-        <span className="text-right font-mono tabular-nums text-muted-foreground">—</span>
-        <span />
-        <span className="text-right font-mono tabular-nums text-muted-foreground">—</span>
-        <span className="text-right font-mono tabular-nums text-muted-foreground">—</span>
-        <span />
-      </>
-    )
-  }
-  const itm = spot != null && (side === 'put' ? strike > spot : strike < spot)
-  const itmClass = itm ? 'bg-muted/40' : ''
-  const code = (
-    <span className={`invisible min-w-0 whitespace-nowrap font-mono text-[calc(11.5px*var(--font-scale))] leading-[1.2] text-foreground lg:text-detail lg:leading-table ${side === 'put' ? 'text-left' : 'text-right'}`}>
-      {row.ticker}
-    </span>
-  )
-  const price = <span className={`min-w-0 text-right font-mono tabular-nums ${itmClass}`}>{fmt(row.close_brl)}</span>
-  const iv = <span className={`min-w-0 text-right font-mono tabular-nums ${itmClass}`}>{fmt(row.iv_pct, 1)}<IvForwardMark flags={row.flags} /></span>
-  const liquidity = <span className={`flex min-w-0 justify-center ${itmClass}`}><LiquidityMarker row={row} align={side === 'put' ? 'start' : 'end'} /></span>
-  const delta = <span className={`min-w-0 text-right font-mono tabular-nums ${itmClass}`}>{fmt(row.delta)}</span>
-  return side === 'put'
-    ? <>{code}{price}{iv}{liquidity}{delta}</>
-    : <>{delta}{liquidity}{iv}{price}{code}</>
 }
 
 function SpotLine({ spot }: { spot: number }) {
@@ -391,53 +344,91 @@ export function Chain({
   }
 
   return (
-    <div className="min-w-[940px]">
+    <div className="min-w-0">
       {groups.map((groupRow) => {
         const spotIndex = spot != null ? groupRow.strikes.findIndex((pair) => pair.strike > spot) : -1
         return (
-          <section key={groupRow.maturity}>
-            <div className="sticky top-0 z-[2] bg-muted">
-              <header className="flex justify-between gap-[8px] border-b border-border px-[12px] py-[8px] font-mono text-[calc(11px*var(--font-scale))] text-[color:var(--text-2)] lg:text-label">
-                <span>{dateBr(groupRow.maturity)}</span>
-                <span className="font-mono tabular-nums">
-                  {p.copy('screen', 'chain_strikes_shown', { shown: groupRow.strikes.length, total: groupRow.totalStrikes }).label}
-                </span>
-              </header>
-              <div
-                className={`${CHAIN_GRID} items-center border-b border-border px-[12px] py-[8px] text-[calc(11px*var(--font-scale))] leading-[1.2] text-muted-foreground lg:text-label`}
-                aria-hidden="true"
-              >
-                <span className="min-w-0">{p.copy('put').label}</span>
-                <span className="min-w-0 text-right">{p.copy('table', 'price').label}</span>
-                <span className="min-w-0 text-right">{p.copy('iv_pct', 'column').label}</span>
-                <span />
-                <span className="min-w-0 text-right">{p.copy('delta', 'column').label}</span>
-                <span className="text-center">{p.copy('strike', 'expanded').label}</span>
-                <span className="min-w-0 text-right">{p.copy('delta', 'column').label}</span>
-                <span />
-                <span className="min-w-0 text-right">{p.copy('iv_pct', 'column').label}</span>
-                <span className="min-w-0 text-right">{p.copy('table', 'price').label}</span>
-                <span className="min-w-0 text-right">{p.copy('call').label}</span>
-              </div>
-            </div>
-            {groupRow.strikes.length === 0 ? (
-              <p className="border-b border-border bg-card px-[12px] py-[12px] text-[calc(11.5px*var(--font-scale))] text-muted-foreground lg:text-detail">
-                {p.copy('screen', 'chain_filter_empty').label}
-              </p>
-            ) : (
-              <>
-                {groupRow.strikes.map((pair, index) => {
-                  const id = `${groupRow.maturity}:${pair.strike.toFixed(2)}`
-                  const detailsId = `chain-details-${groupRow.maturity}-${pair.strike.toFixed(2).replace('.', '-')}`
-                  const expanded = open === id
-                  const seriesLabel = [pair.put?.ticker, pair.call?.ticker].filter(Boolean).join(' / ')
-                  return (
-                    <Fragment key={id}>
-                      {spot != null && index === spotIndex && <SpotLine spot={spot} />}
-                      <div data-chain-row data-strike={pair.strike} className="relative">
-                        <button
-                          type="button"
-                          className={`${CHAIN_GRID} min-h-[44px] w-full cursor-pointer items-center border-b border-border bg-card px-[12px] py-[8px] text-left text-[calc(12px*var(--font-scale))] tabular-nums text-foreground transition-[background-color] duration-[120ms] ease-[ease] hover:bg-muted/50 ${focusInset} aria-expanded:bg-muted lg:text-chain lg:leading-table`}
+          <Table
+            key={groupRow.maturity}
+            contained={false}
+            className="border-separate border-spacing-0 font-mono tabular-nums text-[calc(12px*var(--font-scale))] lg:text-chain lg:leading-table"
+          >
+            <TableHeader className="sticky top-0 z-[2] bg-muted">
+              <TableRow className="border-none">
+                <TableHead
+                  colSpan={11}
+                  scope="colgroup"
+                  className="h-auto px-[12px] py-[8px] text-left font-mono text-[calc(11px*var(--font-scale))] font-normal leading-[1.2] whitespace-normal text-[color:var(--text-2)] lg:text-label"
+                >
+                  <span className="flex justify-between gap-[8px]">
+                    <span>{dateBr(groupRow.maturity)}</span>
+                    <span className="tabular-nums">
+                      {p.copy('screen', 'chain_strikes_shown', { shown: groupRow.strikes.length, total: groupRow.totalStrikes }).label}
+                    </span>
+                  </span>
+                </TableHead>
+              </TableRow>
+              <TableRow className="border-none">
+                <TableHead scope="col" className={`${CHAIN_HEAD_CLASS} px-[8px] text-left`}>
+                  {p.copy('put').label}
+                </TableHead>
+                <TableHead scope="col" className={`${CHAIN_HEAD_CLASS} px-[8px] text-right`}>
+                  {p.copy('table', 'price').label}
+                </TableHead>
+                <TableHead scope="col" className={`${CHAIN_HEAD_CLASS} px-[8px] text-right`}>
+                  {p.copy('iv_pct', 'column').label}
+                </TableHead>
+                <TableHead scope="col" aria-label={p.copy('liquidity').label} className={`${CHAIN_HEAD_CLASS} px-0`} />
+                <TableHead scope="col" className={`${CHAIN_HEAD_CLASS} px-[8px] text-right`}>
+                  {p.copy('delta', 'column').label}
+                </TableHead>
+                <TableHead scope="col" className={`${CHAIN_HEAD_CLASS} px-[8px] text-center`}>
+                  {p.copy('strike', 'expanded').label}
+                </TableHead>
+                <TableHead scope="col" className={`${CHAIN_HEAD_CLASS} px-[8px] text-right`}>
+                  {p.copy('delta', 'column').label}
+                </TableHead>
+                <TableHead scope="col" aria-label={p.copy('liquidity').label} className={`${CHAIN_HEAD_CLASS} px-0`} />
+                <TableHead scope="col" className={`${CHAIN_HEAD_CLASS} px-[8px] text-right`}>
+                  {p.copy('iv_pct', 'column').label}
+                </TableHead>
+                <TableHead scope="col" className={`${CHAIN_HEAD_CLASS} px-[8px] text-right`}>
+                  {p.copy('table', 'price').label}
+                </TableHead>
+                <TableHead scope="col" className={`${CHAIN_HEAD_CLASS} px-[8px] text-right`}>
+                  {p.copy('call').label}
+                </TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {groupRow.strikes.length === 0 ? (
+                <TableRow>
+                  <TableCell colSpan={11} className="px-[12px] py-[12px] text-left whitespace-normal text-muted-foreground lg:text-detail">
+                    {p.copy('screen', 'chain_filter_empty').label}
+                  </TableCell>
+                </TableRow>
+              ) : (
+                <>
+                  {groupRow.strikes.map((pair, index) => {
+                    const id = `${groupRow.maturity}:${pair.strike.toFixed(2)}`
+                    const detailsId = `chain-details-${groupRow.maturity}-${pair.strike.toFixed(2).replace('.', '-')}`
+                    const expanded = open === id
+                    const seriesLabel = [pair.put?.ticker, pair.call?.ticker].filter(Boolean).join(' / ')
+                    const putItm = spot != null && pair.strike > spot
+                    const callItm = spot != null && pair.strike < spot
+                    return (
+                      <Fragment key={id}>
+                        {spot != null && index === spotIndex && (
+                          <TableRow className="border-none">
+                            <TableCell colSpan={11} className="border-none p-0 text-left whitespace-normal">
+                              <SpotLine spot={spot} />
+                            </TableCell>
+                          </TableRow>
+                        )}
+                        <TableRow
+                          data-chain-row
+                          data-strike={pair.strike}
+                          tabIndex={0}
                           aria-expanded={expanded}
                           aria-controls={detailsId}
                           aria-label={p.copy('screen', expanded ? 'chain_collapse' : 'chain_expand', {
@@ -445,30 +436,77 @@ export function Chain({
                             strike: fmt(pair.strike),
                             maturity: groupRow.maturity,
                           }).label}
-                          onClick={() => setOpen(expanded ? null : id)}
+                          className={`cursor-pointer outline-none transition-colors aria-expanded:bg-muted/50 ${focusInset}`}
+                          onClick={(event) => {
+                            const target = event.target
+                            if (target instanceof Element && target.closest('a, button, input, select, textarea, [role="button"]')) return
+                            setOpen(expanded ? null : id)
+                          }}
+                          onKeyDown={(event) => {
+                            if (event.target !== event.currentTarget) return
+                            if (event.key !== 'Enter' && event.key !== ' ') return
+                            event.preventDefault()
+                            setOpen(expanded ? null : id)
+                          }}
                         >
-                          <CompactSide row={pair.put} side="put" spot={spot} strike={pair.strike} />
-                          <span className="flex items-center justify-center font-mono font-medium tabular-nums">{fmt(pair.strike)}</span>
-                          <CompactSide row={pair.call} side="call" spot={spot} strike={pair.strike} />
-                        </button>
-                        {pair.put && <SeriesCodeLink row={pair.put} side="put" />}
-                        {pair.call && <SeriesCodeLink row={pair.call} side="call" />}
-                      </div>
-                      <div id={detailsId} hidden={!expanded} className="grid grid-cols-2 gap-[12px] border-b border-border bg-card p-[12px]">
-                        {expanded && (
-                          <>
-                            <SideDetail title={p.copy('put').label} row={pair.put} onMetric={onMetric} onAddLeg={onAddLeg} />
-                            <SideDetail title={p.copy('call').label} row={pair.call} onMetric={onMetric} onAddLeg={onAddLeg} />
-                          </>
-                        )}
-                      </div>
-                    </Fragment>
-                  )
-                })}
-                {spot != null && spotIndex === -1 && <SpotLine spot={spot} />}
-              </>
-            )}
-          </section>
+                          <TableCell className="px-[8px] py-0 text-left align-middle whitespace-nowrap">
+                            {pair.put && <SeriesCodeLink row={pair.put} side="put" />}
+                          </TableCell>
+                          <TableCell className={`px-[8px] py-[6px] text-right align-middle whitespace-nowrap ${putItm ? 'bg-muted/40' : ''}`}>
+                            {pair.put ? fmt(pair.put.close_brl) : <span className="text-muted-foreground">—</span>}
+                          </TableCell>
+                          <TableCell className={`px-[8px] py-[6px] text-right align-middle whitespace-nowrap ${putItm ? 'bg-muted/40' : ''}`}>
+                            {pair.put ? <>{fmt(pair.put.iv_pct, 1)}<IvForwardMark flags={pair.put.flags} /></> : <span className="text-muted-foreground">—</span>}
+                          </TableCell>
+                          <TableCell className={`px-[4px] py-[6px] text-center align-middle whitespace-nowrap ${putItm ? 'bg-muted/40' : ''}`}>
+                            {pair.put && <LiquidityMarker row={pair.put} align="start" />}
+                          </TableCell>
+                          <TableCell className={`px-[8px] py-[6px] text-right align-middle whitespace-nowrap ${putItm ? 'bg-muted/40' : ''}`}>
+                            {pair.put ? fmt(pair.put.delta) : <span className="text-muted-foreground">—</span>}
+                          </TableCell>
+                          <TableCell className="px-[8px] py-[6px] text-center align-middle whitespace-nowrap font-medium">
+                            {fmt(pair.strike)}
+                          </TableCell>
+                          <TableCell className={`px-[8px] py-[6px] text-right align-middle whitespace-nowrap ${callItm ? 'bg-muted/40' : ''}`}>
+                            {pair.call ? fmt(pair.call.delta) : <span className="text-muted-foreground">—</span>}
+                          </TableCell>
+                          <TableCell className={`px-[4px] py-[6px] text-center align-middle whitespace-nowrap ${callItm ? 'bg-muted/40' : ''}`}>
+                            {pair.call && <LiquidityMarker row={pair.call} align="end" />}
+                          </TableCell>
+                          <TableCell className={`px-[8px] py-[6px] text-right align-middle whitespace-nowrap ${callItm ? 'bg-muted/40' : ''}`}>
+                            {pair.call ? <>{fmt(pair.call.iv_pct, 1)}<IvForwardMark flags={pair.call.flags} /></> : <span className="text-muted-foreground">—</span>}
+                          </TableCell>
+                          <TableCell className={`px-[8px] py-[6px] text-right align-middle whitespace-nowrap ${callItm ? 'bg-muted/40' : ''}`}>
+                            {pair.call ? fmt(pair.call.close_brl) : <span className="text-muted-foreground">—</span>}
+                          </TableCell>
+                          <TableCell className="px-[8px] py-0 text-right align-middle whitespace-nowrap">
+                            {pair.call && <SeriesCodeLink row={pair.call} side="call" />}
+                          </TableCell>
+                        </TableRow>
+                        <TableRow id={detailsId} hidden={!expanded} className="border-none">
+                          <TableCell colSpan={11} className="border-none p-0 text-left whitespace-normal">
+                            {expanded && (
+                              <div className="grid grid-cols-2 gap-[12px] border-b border-border bg-card p-[12px]">
+                                <SideDetail title={p.copy('put').label} row={pair.put} onMetric={onMetric} onAddLeg={onAddLeg} />
+                                <SideDetail title={p.copy('call').label} row={pair.call} onMetric={onMetric} onAddLeg={onAddLeg} />
+                              </div>
+                            )}
+                          </TableCell>
+                        </TableRow>
+                      </Fragment>
+                    )
+                  })}
+                  {spot != null && spotIndex === -1 && (
+                    <TableRow className="border-none">
+                      <TableCell colSpan={11} className="border-none p-0 text-left whitespace-normal">
+                        <SpotLine spot={spot} />
+                      </TableCell>
+                    </TableRow>
+                  )}
+                </>
+              )}
+            </TableBody>
+          </Table>
         )
       })}
     </div>

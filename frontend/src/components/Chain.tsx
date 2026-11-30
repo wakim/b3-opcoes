@@ -136,7 +136,7 @@ function SeriesCodeLink({ row, side }: { row: ChainRow; side: 'put' | 'call' }) 
     <Link
       to="/s/$ticker/$maturity"
       params={{ ticker: row.ticker, maturity: row.maturity }}
-      className={`absolute top-1/2 z-10 hidden min-h-[44px] min-w-[44px] -translate-y-1/2 items-center whitespace-nowrap font-mono text-[calc(11.5px*var(--font-scale))] leading-[1.2] text-foreground no-underline hover:underline hover:underline-offset-[3px] lg:inline-flex lg:text-detail lg:leading-table ${side === 'put' ? 'left-[12px]' : 'right-[12px] text-right'} ${focusInset}`}
+      className={`absolute top-1/2 z-[1] hidden min-h-[44px] min-w-[44px] -translate-y-1/2 items-center whitespace-nowrap font-mono text-[calc(11.5px*var(--font-scale))] leading-[1.2] text-foreground no-underline hover:underline hover:underline-offset-[3px] lg:inline-flex lg:text-detail lg:leading-table ${side === 'put' ? 'left-[12px]' : 'right-[12px] text-right'} ${focusInset}`}
       aria-label={p.copy('liquidity', 'open_series', { ticker: row.ticker, maturity: row.maturity }).label}
     >
       {row.ticker}
@@ -396,16 +396,16 @@ export function Chain({
                   <span className="lg:hidden">{p.copy('put').label}</span>
                   <span className="hidden lg:inline lg:w-[92px] lg:shrink-0">{p.copy('put').label}</span>
                   <span className="hidden min-w-[52px] text-right lg:inline">{p.copy('table', 'price').label}</span>
-                  <span className="hidden min-w-[44px] text-right lg:inline">IV</span>
-                  <span className="hidden min-w-[48px] text-right lg:inline">Δ</span>
+                  <span className="hidden min-w-[44px] max-w-[96px] text-right leading-[1.2] lg:inline">{p.copy('iv_pct', 'column').label}</span>
+                  <span className="hidden min-w-[48px] max-w-[72px] text-right leading-[1.2] lg:inline">{p.copy('delta', 'column').label}</span>
                 </span>
                 <span className="text-center">
                   <span className="lg:hidden">{p.copy('strike').label}</span>
                   <span className="hidden lg:inline">{p.copy('strike', 'expanded').label}</span>
                 </span>
                 <span className="flex min-w-0 items-center justify-end lg:gap-[12px]">
-                  <span className="hidden min-w-[48px] text-right lg:inline">Δ</span>
-                  <span className="hidden min-w-[44px] text-right lg:inline">IV</span>
+                  <span className="hidden min-w-[48px] max-w-[72px] text-right leading-[1.2] lg:inline">{p.copy('delta', 'column').label}</span>
+                  <span className="hidden min-w-[44px] max-w-[96px] text-right leading-[1.2] lg:inline">{p.copy('iv_pct', 'column').label}</span>
                   <span className="hidden min-w-[52px] text-right lg:inline">{p.copy('table', 'price').label}</span>
                   <span className="hidden lg:inline lg:w-[92px] lg:shrink-0 lg:text-right">{p.copy('call').label}</span>
                   <span className="lg:hidden">{p.copy('call').label}</span>

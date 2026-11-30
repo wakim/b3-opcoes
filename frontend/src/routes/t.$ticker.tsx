@@ -55,8 +55,9 @@ function TickerPage() {
   const openMetric: OpenMetric = (field, label, value, term, variant, params) =>
     setModal({ field, label, value, term, variant, params })
   const addLeg = (row: ChainRow, side: 'long' | 'short', quantity: number) => {
-    if (legs.length >= 60) return
-    setLegs((prev) => [...prev, { id: nextId(), kind: 'option', ticker: row.ticker, side, quantity }])
+    setLegs((prev) => prev.length >= 60
+      ? prev
+      : [...prev, { id: nextId(), kind: 'option', ticker: row.ticker, side, quantity }])
     setBuilderOpen(true)
   }
 

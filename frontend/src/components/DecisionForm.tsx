@@ -1,5 +1,6 @@
 /** Registro de decisão sem posição: notas livres nunca viram previsão. */
 import { useEffect, useState, type FormEvent } from 'react'
+import { Alert } from './ui/alert'
 import { useMutation } from '@tanstack/react-query'
 import {
   ApiError,
@@ -19,14 +20,7 @@ import { DialogClose } from './ui/dialog'
 import { Input } from './ui/input'
 import { NativeSelect } from './ui/native-select'
 import { Textarea } from './ui/textarea'
-import {
-  chainNote,
-  field,
-  fieldLabel,
-  note,
-  notice,
-  visuallyHidden,
-} from '../lib/classes'
+import { chainNote, field, fieldLabel, note, visuallyHidden } from '../lib/classes'
 
 // F8: o contorno de foco legado (`.builder__field input/select:focus-visible`, offset -2 px)
 // perde para o `outline-none` do primitive no estilo (fica `none`), mas cor e offset valem —
@@ -442,9 +436,9 @@ export function DecisionForm({
             primeiro pregão posterior; métrica ausente vira “sem dados”, não erro.
           </p>
           {validationError && (
-            <p className={`${notice} lg:text-label`} role="alert">
+            <Alert variant="notice" role="alert">
               {validationError}
-            </p>
+            </Alert>
           )}
           {create.isError && <ErrorState error={create.error} title={p.copy('error_title', 'decision').label} />}
           <div className="mt-[4px] flex flex-wrap justify-end gap-[8px] max-sm:grid max-sm:grid-cols-[minmax(0,1fr)]">

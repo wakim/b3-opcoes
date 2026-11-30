@@ -1,29 +1,8 @@
 /* CSS que fica fora dos utilitários (ADR-046): gráficos SVG (traço, dash,
    vector-effect, tooltip), régua/agulha (pseudo-elemento), tabelas com
-   primeira coluna/cabeçalho sticky sobre border-collapse: separate, hover em
-   descendentes da tabela de liquidez e o separador "·" das flags (::after).
+   primeira coluna/cabeçalho sticky sobre border-collapse: separate, e o separador "·" das flags (::after).
    Todo o resto é Tailwind no próprio componente ou em src/lib/classes.ts. */
 @layer components {
-
-.liquidity-table tbody tr {
-  cursor: pointer;
-}
-
-.liquidity-table tbody tr:hover td,
-.liquidity-table tbody tr:hover td:first-child {
-  background: var(--surface-2);
-}
-
-.liquidity-table tbody tr:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: -2px;
-}
-
-.screen-table.liquidity-table td {
-  padding-top: 12px;
-  padding-bottom: 12px;
-  line-height: calc(20px * var(--font-scale));
-}
 
 /* Régua — a assinatura -------------------------------------------------- */
 .ruler {

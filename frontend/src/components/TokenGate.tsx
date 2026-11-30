@@ -1,10 +1,11 @@
 /** Token de escrita do PWA: digitado uma vez, salvo só no localStorage. */
 import { useCallback, useEffect, useId, useState, type FormEvent } from 'react'
+import { Alert } from './ui/alert'
 import { useQuery } from '@tanstack/react-query'
 import { APP_TOKEN_STORAGE_KEY, apiGet, type Health } from '../lib/api'
 import { Button } from './ui/button'
 import { Input } from './ui/input'
-import { blockTitleBase, chainNote, field, fieldLabel, notice as noticeClass, note } from '../lib/classes'
+import { blockTitleBase, chainNote, field, fieldLabel, note } from '../lib/classes'
 import { usePresentation } from '../lib/presentation'
 
 const APP_TOKEN_EVENT = 'b3o:app-token-change'
@@ -136,9 +137,9 @@ export function TokenGate({
         <Button type="submit">{p.copy('token', 'save').label}</Button>
       </form>
       {(notice || error) && (
-        <p className={`${noticeClass} lg:text-label`} role="alert">
+        <Alert variant="notice" role="alert">
           {error ?? notice}
-        </p>
+        </Alert>
       )}
       <p className={`${note} lg:text-label`} id={`${id}-note`}>
         {p.copy('token', 'note').label}

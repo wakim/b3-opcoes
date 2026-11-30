@@ -1,5 +1,6 @@
 import { useCallback, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { Alert } from '../components/ui/alert'
 import { Link, createFileRoute } from '@tanstack/react-router'
 import {
   apiGet,
@@ -41,7 +42,6 @@ import {
   field,
   fieldLabel,
   focusInset,
-  notice,
   note,
   num,
   quiet,
@@ -154,15 +154,15 @@ function PositionDetailPage() {
       </div>
 
       {writeNotice && (
-        <p className={`${notice} lg:text-label`} role="status">
+        <Alert variant="notice" role="status">
           {writeNotice}
-        </p>
+        </Alert>
       )}
       {(position.data.meta?.truncated || position.data.meta?.note) && (
-        <p className={`${notice} lg:text-label`} role="status">
+        <Alert variant="notice" role="status">
           {position.data.meta.note ??
             'O payoff foi truncado no transporte e não é exibido como completo. Reabra a posição para tentar novamente.'}
-        </p>
+        </Alert>
       )}
 
       <p className="mb-[16px] text-[calc(11.5px*var(--font-scale))] lg:text-label">

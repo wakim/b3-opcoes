@@ -120,7 +120,7 @@ function DetailRow({
     const button = (
       <button
         type="button"
-        className="flex min-h-[44px] w-full cursor-pointer items-center justify-between gap-[8px] border-b border-border bg-transparent py-[3px] text-left text-[calc(11px*var(--font-scale))] text-foreground focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-primary lg:text-detail"
+        className={`flex min-h-[44px] w-full cursor-pointer items-center justify-between gap-[8px] border-b border-border bg-transparent py-[3px] text-left text-[calc(11px*var(--font-scale))] text-foreground ${focusInset} lg:text-detail`}
         onClick={() => onMetric(field, label, valueText ?? (typeof value === 'string' ? value : ''), term, variant, params)}
       >
         {content}
@@ -435,7 +435,7 @@ export function Chain({
                       <div data-chain-row data-strike={pair.strike} className="relative">
                         <button
                           type="button"
-                          className={`${CHAIN_GRID} min-h-[44px] w-full cursor-pointer items-center border-b border-border bg-card px-[12px] py-[8px] text-left text-[calc(12px*var(--font-scale))] tabular-nums text-foreground transition-[background-color] duration-[120ms] ease-[ease] hover:bg-muted/50 focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-[-2px] focus-visible:outline-primary aria-expanded:bg-muted lg:text-chain lg:leading-table`}
+                          className={`${CHAIN_GRID} min-h-[44px] w-full cursor-pointer items-center border-b border-border bg-card px-[12px] py-[8px] text-left text-[calc(12px*var(--font-scale))] tabular-nums text-foreground transition-[background-color] duration-[120ms] ease-[ease] hover:bg-muted/50 ${focusInset} aria-expanded:bg-muted lg:text-chain lg:leading-table`}
                           aria-expanded={expanded}
                           aria-controls={detailsId}
                           aria-label={p.copy('screen', expanded ? 'chain_collapse' : 'chain_expand', {

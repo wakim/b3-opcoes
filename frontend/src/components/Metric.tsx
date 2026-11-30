@@ -8,6 +8,7 @@
  * ela é template da entrada `metric.generic` do dicionário.
  */
 import type { ReactNode } from 'react'
+import { focusInset } from '../lib/classes'
 import { useCopy, type CopyParams, type PresentationKey } from '../lib/presentation'
 import { presentationKeyForField, type OpenMetric } from './metricKeys'
 import { InfoTip } from './InfoTip'
@@ -45,7 +46,7 @@ export function Metric({
   const classes = [
     'block min-h-[44px] bg-card px-[12px] py-[10px] text-left text-foreground',
     onOpen
-      ? 'cursor-pointer transition-[background-color] duration-[120ms] ease-[ease] hover:bg-secondary focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary'
+      ? `cursor-pointer transition-[background-color] duration-[120ms] ease-[ease] hover:bg-secondary ${focusInset}`
       : '',
   ].filter(Boolean).join(' ')
 

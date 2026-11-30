@@ -12,6 +12,8 @@ const inputVariants = cva(
       variant: {
         default: "",
         builder: builderFieldClass,
+        /** Busca de papel da tela Hoje: campo maior, fundo de cartão. */
+        search: `rounded-[4px] border-border bg-card px-[12px] py-[10px] text-[calc(14px*var(--font-scale))] shadow-none dark:bg-card focus-visible:ring-0 ${focusInset} lg:text-search`,
       },
     },
     defaultVariants: { variant: "default" },

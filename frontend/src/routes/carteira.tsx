@@ -1,5 +1,6 @@
 import { useCallback, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { Alert } from '../components/ui/alert'
 import { Link, createFileRoute } from '@tanstack/react-router'
 import {
   fetchPositionsAll,
@@ -29,7 +30,6 @@ import {
   blockCount,
   blockHead,
   blockTitleBase,
-  notice,
   noteBase,
   num,
   quiet,
@@ -137,9 +137,9 @@ function Carteira() {
       {portfolio.isError && <ErrorState error={portfolio.error} title={p.copy('error_title', 'wallet').label} />}
 
       {writeNotice && (
-        <p className={`${notice} lg:text-label`} role="status">
+        <Alert variant="notice" role="status">
           {writeNotice}
-        </p>
+        </Alert>
       )}
 
       {portfolio.data && (
@@ -150,13 +150,13 @@ function Carteira() {
           </p>
 
           {(portfolio.data.meta?.truncated || portfolio.data.meta?.note) && (
-            <p className={`${notice} lg:text-label`} role="status">
+            <Alert variant="notice" role="status">
               {portfolio.data.meta.note ??
                 p.copy('notice', 'truncated_positions', {
                   returned: portfolio.data.meta.returned,
                   total: portfolio.data.meta.total,
                 }).label}
-            </p>
+            </Alert>
           )}
 
           <PositionTotalsGrid totals={portfolio.data.data.totals} onMetric={openMetric} />

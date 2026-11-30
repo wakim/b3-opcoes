@@ -1,5 +1,6 @@
 /** Abertura de posição: o backend resolve preços, strike, IV e delta da sessão. */
 import { useEffect, useRef, useState, type FormEvent } from 'react'
+import { Alert } from './ui/alert'
 import { useMutation } from '@tanstack/react-query'
 import {
   apiWrite,
@@ -20,16 +21,7 @@ import { DialogClose } from './ui/dialog'
 import { Input } from './ui/input'
 import { NativeSelect } from './ui/native-select'
 import { Textarea } from './ui/textarea'
-import {
-  blockCountBase,
-  chainNote,
-  field,
-  fieldLabel,
-  note,
-  notice,
-  quiet,
-  visuallyHidden,
-} from '../lib/classes'
+import { blockCountBase, chainNote, field, fieldLabel, note, quiet, visuallyHidden } from '../lib/classes'
 
 // F8: o contorno de foco legado (`.builder__field input/select:focus-visible`, offset -2 px)
 // perde para o `outline-none` do primitive no estilo (fica `none`), mas cor e offset valem —
@@ -625,9 +617,9 @@ export function PositionForm({
           </p>
 
           {validationError && (
-            <p className={`${notice} lg:text-label`} role="alert">
+            <Alert variant="notice" role="alert">
               {validationError}
-            </p>
+            </Alert>
           )}
           {create.isError && <ErrorState error={create.error} title={p.copy('error_title', 'create_position').label} />}
 

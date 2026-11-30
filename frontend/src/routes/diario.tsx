@@ -1,5 +1,6 @@
 import { useCallback, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { Alert } from '../components/ui/alert'
 import { Link, createFileRoute } from '@tanstack/react-router'
 import {
   ApiError,
@@ -24,7 +25,6 @@ import {
   inlineLink,
   note,
   noteBase,
-  notice,
   num,
   quiet,
   quietLine,
@@ -179,9 +179,9 @@ function Diario() {
       )}
 
       {writeNotice && (
-        <p className={`${notice} lg:text-label`} role="status">
+        <Alert variant="notice" role="status">
           {writeNotice}
-        </p>
+        </Alert>
       )}
 
       <section className="mt-[24px]" aria-labelledby="journal-calibration-title">
@@ -213,9 +213,9 @@ function Diario() {
         {journal.isLoading && <Loading label={p.copy('loading', 'journal').label} />}
         {journal.isError && <ErrorState error={journal.error} title={p.copy('error_title', 'journal').label} />}
         {journal.data?.meta?.note && (
-          <p className={`${notice} lg:text-label`} role="status">
+          <Alert variant="notice" role="status">
             {journal.data.meta.note}
-          </p>
+          </Alert>
         )}
         {journal.data && journal.data.data.decisions.length === 0 ? (
           <div className="rounded-[6px] border border-dashed border-input bg-card px-[16px] py-[24px]">

@@ -6,6 +6,7 @@
  * nada é gravado (F6 é que grava).
  */
 import { useState, type Dispatch, type SetStateAction } from 'react'
+import { Alert } from './ui/alert'
 import { useMutation } from '@tanstack/react-query'
 import { apiPost, type Structure, type StructureLegInput, type LegSide } from '../lib/api'
 import { usePresentation } from '../lib/presentation'
@@ -273,9 +274,9 @@ export function StructureBuilder({
           </p>
 
           {result.capital_over && (
-            <p className="mb-[16px] border-l-2 border-input pl-[10px] text-[calc(11.5px*var(--font-scale))] text-[color:var(--text-2)] lg:text-label" role="status">
+            <Alert variant="notice" role="status">
               {p.copy('structure', 'capital_over').label}
-            </p>
+            </Alert>
           )}
           {result.flags.length > 0 && (
             <p className="my-[8px] text-[calc(11px*var(--font-scale))] text-muted-foreground lg:text-label">
@@ -314,9 +315,9 @@ export function StructureBuilder({
           />
 
           {scenariosUnavailable ? (
-            <p className="mb-[16px] border-l-2 border-input pl-[10px] text-[calc(11.5px*var(--font-scale))] text-[color:var(--text-2)] lg:text-label" role="status">
+            <Alert variant="notice" role="status">
               {p.copy('scenarios', 'unavailable_reason', { reason: scenarioReason }).label}
-            </p>
+            </Alert>
           ) : (
             <ScenariosTable scenarios={result.scenarios ?? []} />
           )}

@@ -1,5 +1,6 @@
 import { useMemo, useState, type KeyboardEvent } from 'react'
 import { useNavigate } from '@tanstack/react-router'
+import { Alert } from './ui/alert'
 import { useQuery } from '@tanstack/react-query'
 import { apiGet, type LiquidData, type ScreenRow } from '../lib/api'
 import { brl, brlCompact, dateBr, fmt, sharePct } from '../lib/format'
@@ -9,6 +10,7 @@ import { ScreenTable } from './ScreenTable'
 import { Button } from './ui/button'
 import { ToggleGroup, ToggleGroupItem } from './ui/toggle-group'
 import { usePresentation } from '../lib/presentation'
+import { focusInset } from '../lib/classes'
 import {
   TableBody,
   TableCell,
@@ -21,6 +23,8 @@ function spreadLabel(spreadPct: number | null, spreadBrl: number | null): string
   return spreadPct != null ? `${fmt(spreadPct, 1)}%` : brl(spreadBrl)
 }
 
+/** Linha clicável: fundo nas células (a primeira é sticky e opaca) e foco interno. */
+const linkRowClass = `cursor-pointer hover:[&>td]:bg-accent ${focusInset}`
 const headClass = 'px-[8px] py-[10px] font-normal text-[color:var(--text-2)] lg:text-table-head'
 const tabButtonClass =
   'h-[44px] rounded-[4px] border border-border bg-card px-[12px] py-[8px] font-mono text-[calc(11.5px*var(--font-scale))] font-normal tabular-nums whitespace-normal text-[color:var(--text-2)] shadow-none transition-colors dark:border-border dark:bg-card focus-visible:ring-0 focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-[-2px] focus-visible:outline-primary lg:text-control data-[state=on]:border-input data-[state=on]:bg-muted data-[state=on]:text-foreground dark:data-[state=on]:border-input dark:data-[state=on]:bg-muted'
@@ -103,8 +107,7 @@ export function LiquidityPanel({ rows }: { rows: ScreenRow[] }) {
                 'aria-label': p.copy('liquidity', 'region_papers').label,
                 tabIndex: 0,
               }}
-              className="liquidity-table"
-            >
+                          >
               <TableHeader>
                   <TableRow>
                     <TableHead scope="col" className={headClass}>{p.copy('liquidity', 'paper_column').label}</TableHead>
@@ -121,6 +124,7 @@ export function LiquidityPanel({ rows }: { rows: ScreenRow[] }) {
                   {visiblePapers.map((row) => (
                     <TableRow
                       key={row.underlying}
+                      className={linkRowClass}
                       role="link"
                       tabIndex={0}
                       aria-label={p.copy('liquidity', 'open_ticker', { ticker: row.underlying }).label}
@@ -183,9 +187,9 @@ export function LiquidityPanel({ rows }: { rows: ScreenRow[] }) {
       ) : (
         <>
           {liquid.data.meta?.truncated && (
-            <p className="mb-[16px] border-l-2 border-input pl-[10px] text-[calc(11.5px*var(--font-scale))] text-[color:var(--text-2)] lg:text-label" role="status">
+            <Alert variant="notice" role="status">
               {p.copy('liquidity', 'showing', { returned: liquid.data.meta.returned, total: liquid.data.meta.total }).label}
-            </p>
+            </Alert>
           )}
           <ScreenTable
             wrapperClassName="table-wrap table-wrap--scroll min-w-0 max-w-full"
@@ -194,8 +198,7 @@ export function LiquidityPanel({ rows }: { rows: ScreenRow[] }) {
               'aria-label': p.copy('liquidity', 'region_series').label,
               tabIndex: 0,
             }}
-            className="liquidity-table liquidity-table--series"
-          >
+                      >
             <TableHeader>
                 <TableRow>
                   <TableHead scope="col" className={headClass}>{p.copy('liquidity', 'series_column').label}</TableHead>
@@ -219,6 +222,7 @@ export function LiquidityPanel({ rows }: { rows: ScreenRow[] }) {
                 {liquid.data.data.rows.map((row) => (
                   <TableRow
                     key={`${row.ticker}:${row.maturity}`}
+                    className={linkRowClass}
                     role="link"
                     tabIndex={0}
                     aria-label={p.copy('liquidity', 'open_series', { ticker: row.ticker, maturity: row.maturity }).label}

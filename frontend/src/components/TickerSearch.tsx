@@ -40,7 +40,7 @@ export function TickerSearch() {
       </label>
       <Input
         id="ticker-search"
-        className="rounded-[4px] border-border bg-card px-[12px] py-[10px] text-[calc(14px*var(--font-scale))] shadow-none dark:bg-card focus-visible:ring-0 focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-[-2px] focus-visible:outline-primary lg:text-search"
+        variant="search"
         type="search"
         value={query}
         onChange={(event) => setQuery(event.target.value)}

@@ -1,6 +1,7 @@
 import * as React from "react"
 import { cva, type VariantProps } from "class-variance-authority"
 import { cn } from "@/lib/utils"
+import { notice } from "@/lib/classes"
 
 const alertVariants = cva("", {
   variants: {
@@ -9,6 +10,9 @@ const alertVariants = cva("", {
         "grid gap-2 rounded-[6px] border border-destructive/40 bg-destructive/5 p-4",
       "destructive-inline":
         "mb-[12px] rounded-[4px] border border-destructive bg-[rgba(200,131,131,0.08)] px-[12px] py-[10px] text-foreground",
+      /** Aviso neutro: filete à esquerda, sem matiz. `role` vem do consumidor
+       *  (`status` para informação, `alert` para erro de formulário). */
+      notice: `${notice} lg:text-label`,
     },
   },
   defaultVariants: {

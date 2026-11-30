@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
+import { Alert } from '../components/ui/alert'
 import { Link, createFileRoute } from '@tanstack/react-router'
 import { fetchScreenAll, type ScreenRow } from '../lib/api'
 import { brl, dateBr, fmt, sharePct } from '../lib/format'
@@ -151,7 +152,7 @@ function Hoje() {
       </MetricGrid>
 
       {summary.rv_shock_count > 0 && (
-        <p className="mb-[16px] border-l-2 border-input pl-[10px] text-[calc(11.5px*var(--font-scale))] text-[color:var(--text-2)] lg:text-label" role="status">
+        <Alert variant="notice" role="status">
           {p.copy('rv_shock', 'banner', { count: summary.rv_shock_count, total: summary.ok }).label}
           {summary.rv_shock_dates.length > 0 && (
             <> ({summary.rv_shock_dates.map((item) => `${dateBr(item.date)} em ${item.count}`).join(', ')})</>
@@ -171,7 +172,7 @@ function Hoje() {
           >
             {p.copy('rv_shock', 'what').label}
           </Button>
-        </p>
+        </Alert>
       )}
 
       <LiquidityPanel rows={rows} />

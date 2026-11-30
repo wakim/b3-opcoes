@@ -1,9 +1,12 @@
 import { useLayoutEffect, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
+import { Alert } from '../components/ui/alert'
 import { Link, createFileRoute } from '@tanstack/react-router'
 import { apiGet, fetchChainAll, type ChainRow, type Term, type Underlying } from '../lib/api'
 import { brl, dateBr, fmt, sharePct } from '../lib/format'
-import { back, tickerLink } from '../lib/classes'
+import { back, focusOutset, tickerLink } from '../lib/classes'
+import { Checkbox } from '../components/ui/checkbox'
+import { Disclosure } from '../components/Disclosure'
 import { ErrorState, Loading } from '../components/State'
 import { GlossaryMetric, MetricGrid } from '../components/Metric'
 import { Ruler } from '../components/Ruler'
@@ -37,6 +40,9 @@ import {
   TableRow,
 } from '../components/ui/table'
 
+
+/** Filtro da cadeia: mesmo 20 px e contorno externo do checkbox nativo anterior. */
+const checkboxClass = `size-[20px] focus-visible:ring-0 ${focusOutset}`
 export const Route = createFileRoute('/t/$ticker')({
   component: TickerPage,
 })
@@ -194,12 +200,12 @@ function TickerPage() {
       </MetricGrid>
 
       {summary?.flags.includes('rv_shock_day') && (
-        <p className="mb-[16px] border-l-2 border-input pl-[10px] text-[calc(11.5px*var(--font-scale))] text-[color:var(--text-2)] lg:text-label" role="status">
+        <Alert variant="notice" role="status">
           {p.copy('rv_shock', 'help', {
             share: sharePct(summary.rv_shock_share_pct),
             date: dateBr(summary.rv_shock_date),
           }).label}
-        </p>
+        </Alert>
       )}
 
       {data.notes.map((note) => (
@@ -301,20 +307,18 @@ function TickerPage() {
       <MaturitySelect term={term} active={activeMaturity} onPick={setPickedMaturity} />
       <div className="my-[10px] flex flex-wrap items-center gap-[16px]">
         <label className="flex min-h-[44px] cursor-pointer items-center gap-[8px] text-[calc(12.5px*var(--font-scale))] text-[color:var(--text-2)] lg:text-label">
-          <input
-            type="checkbox"
-            className="size-[20px] shrink-0 accent-primary focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-[2px] focus-visible:outline-primary"
+          <Checkbox
+            className={checkboxClass}
             checked={nearOnly}
-            onChange={(event) => setNearOnly(event.target.checked)}
+            onCheckedChange={(checked) => setNearOnly(checked === true)}
           />
           <span>{p.copy('screen', 'chain_filter_near').label}</span>
         </label>
         <label className="flex min-h-[44px] cursor-pointer items-center gap-[8px] text-[calc(12.5px*var(--font-scale))] text-[color:var(--text-2)] lg:text-label">
-          <input
-            type="checkbox"
-            className="size-[20px] shrink-0 accent-primary focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-[2px] focus-visible:outline-primary"
+          <Checkbox
+            className={checkboxClass}
             checked={liquidOnly}
-            onChange={(event) => setLiquidOnly(event.target.checked)}
+            onCheckedChange={(checked) => setLiquidOnly(checked === true)}
           />
           <span>{p.copy('screen', 'chain_filter_liquid').label}</span>
         </label>
@@ -348,10 +352,7 @@ function TickerPage() {
       <p className="my-[8px] font-mono text-[calc(10.5px*var(--font-scale))] leading-[1.45] text-muted-foreground lg:text-label">
         {p.copy('screen', 'chain_legend_short').label}
       </p>
-      <details className="mt-[6px]">
-        <summary className="flex min-h-[44px] cursor-pointer items-center text-[calc(11.5px*var(--font-scale))] text-[color:var(--text-2)] marker:text-muted-foreground lg:text-label">
-          {p.copy('screen', 'chain_legend_more').label}
-        </summary>
+      <Disclosure className="mt-[6px]" label={p.copy('screen', 'chain_legend_more').label}>
         <div className="pb-[8px]">
           <p className="my-[8px] text-[calc(11px*var(--font-scale))] leading-[1.45] text-muted-foreground lg:text-label lg:leading-body">
             {p.copy('screen', 'chain_legend_terms', {
@@ -369,12 +370,9 @@ function TickerPage() {
             {p.copy('screen', 'chain_liquidity_rule').label}
           </p>
         </div>
-      </details>
+      </Disclosure>
 
-      <details className="mt-[24px] border-t border-border pt-[8px]">
-        <summary className="flex min-h-[44px] cursor-pointer items-center text-[calc(11.5px*var(--font-scale))] text-[color:var(--text-2)] marker:text-muted-foreground lg:text-label">
-          {p.copy('screen', 'more_metrics').label}
-        </summary>
+      <Disclosure className="mt-[24px] border-t border-border pt-[8px]" label={p.copy('screen', 'more_metrics').label}>
         <MetricGrid>
           <GlossaryMetric
             field="iv_atm_30cd"
@@ -421,7 +419,7 @@ function TickerPage() {
             pct: p.copy('implied_div', 'pct_column').label,
           }).label}
         </p>
-      </details>
+      </Disclosure>
 
       <Button
         type="button"
@@ -508,8 +506,9 @@ function MaturitySelect({
         <div className="relative min-w-0">
           <Select value={selected} onValueChange={onPick}>
             <SelectTrigger
+              variant="screen"
               aria-label={p.copy('maturity', 'choose').label}
-              className="w-full min-w-0 bg-card px-[12px] pr-[40px] font-mono text-[calc(11.5px*var(--font-scale))] tabular-nums text-foreground shadow-none hover:bg-card focus-visible:ring-0 focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-[-2px] focus-visible:outline-primary dark:bg-card dark:hover:bg-card lg:text-control [&>svg]:hidden"
+              className="[&>svg]:hidden"
             >
               <SelectValue />
             </SelectTrigger>
@@ -524,14 +523,14 @@ function MaturitySelect({
             >
               {withIv.length > 0 && (
                 <SelectGroup>
-                  <SelectLabel className="px-[8px] py-[6px] text-[calc(10.5px*var(--font-scale))] text-[color:var(--text-2)] lg:text-label">
+                  <SelectLabel variant="screen">
                     {p.copy('screen', 'maturity_group_iv').label}
                   </SelectLabel>
                   {withIv.map((point) => (
                     <SelectItem
                       key={point.maturity}
                       value={point.maturity}
-                      className="min-h-[44px] rounded-[4px] px-[8px] py-[10px] text-[calc(11.5px*var(--font-scale))] focus:bg-muted lg:text-control"
+                      variant="screen"
                     >
                       {optionLabel(point)}
                     </SelectItem>
@@ -542,14 +541,14 @@ function MaturitySelect({
                 <>
                   <SelectSeparator />
                   <SelectGroup>
-                    <SelectLabel className="px-[8px] py-[6px] text-[calc(10.5px*var(--font-scale))] text-[color:var(--text-2)] lg:text-label">
+                    <SelectLabel variant="screen">
                       {p.copy('screen', 'maturity_group_no_iv').label}
                     </SelectLabel>
                     {withoutIv.map((point) => (
                       <SelectItem
                         key={point.maturity}
                         value={point.maturity}
-                        className="min-h-[44px] rounded-[4px] px-[8px] py-[10px] text-[calc(11.5px*var(--font-scale))] focus:bg-muted lg:text-control"
+                        variant="screen"
                       >
                         {optionLabel(point)}
                       </SelectItem>

@@ -1,7 +1,7 @@
-import { useRef, useState } from 'react'
-import { useInfiniteQuery, useQuery } from '@tanstack/react-query'
+import { useLayoutEffect, useRef, useState } from 'react'
+import { useQuery } from '@tanstack/react-query'
 import { Link, createFileRoute } from '@tanstack/react-router'
-import { apiGet, chainPath, type ChainData, type ChainRow, type Term, type Underlying } from '../lib/api'
+import { apiGet, fetchChainAll, type ChainRow, type Term, type Underlying } from '../lib/api'
 import { brl, dateBr, fmt, sharePct } from '../lib/format'
 import { back, tickerLink } from '../lib/classes'
 import { ErrorState, Loading } from '../components/State'
@@ -18,7 +18,7 @@ import type { ModalTarget, OpenMetric } from '../components/metricKeys'
 import { usePresentation } from '../lib/presentation'
 import { useLanguage } from '../lib/language'
 import { Button } from '../components/ui/button'
-import { NativeSelect } from '../components/ui/native-select'
+import { ToggleGroup, ToggleGroupItem } from '../components/ui/toggle-group'
 import {
   TableBody,
   TableCell,
@@ -31,14 +31,22 @@ export const Route = createFileRoute('/t/$ticker')({
   component: TickerPage,
 })
 
+type ChartView = 'price' | 'ivrv' | 'term'
+
+const CHART_TOGGLE_CLASS = 'h-[44px] rounded-[4px] border border-border bg-card px-[12px] py-[8px] font-mono text-[calc(11.5px*var(--font-scale))] font-normal whitespace-normal tabular-nums text-[color:var(--text-2)] lg:text-control data-[state=on]:border-input data-[state=on]:bg-muted data-[state=on]:text-foreground focus-visible:ring-0 focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-[-2px] focus-visible:outline-primary'
+
 function TickerPage() {
   const p = usePresentation()
-  const { mode } = useLanguage()
   const { ticker } = Route.useParams()
   const [pickedMaturity, setPickedMaturity] = useState<string | null>(null)
+  const [chartView, setChartView] = useState<ChartView>('price')
+  const [nearOnly, setNearOnly] = useState(true)
+  const [liquidOnly, setLiquidOnly] = useState(false)
+  const [builderOpen, setBuilderOpen] = useState(false)
   const [modal, setModal] = useState<ModalTarget | null>(null)
   const [legs, setLegs] = useState<BuilderLeg[]>([])
   const chainHeadingRef = useRef<HTMLHeadingElement>(null)
+  const chainBoxRef = useRef<HTMLDivElement>(null)
   const legId = useRef(0)
   const nextId = () => {
     legId.current += 1
@@ -47,11 +55,9 @@ function TickerPage() {
   const openMetric: OpenMetric = (field, label, value, term, variant, params) =>
     setModal({ field, label, value, term, variant, params })
   const addLeg = (row: ChainRow, side: 'long' | 'short', quantity: number) => {
-    setLegs((prev) =>
-      prev.length >= 60
-        ? prev
-        : [...prev, { id: nextId(), kind: 'option', ticker: row.ticker, side, quantity }],
-    )
+    if (legs.length >= 60) return
+    setLegs((prev) => [...prev, { id: nextId(), kind: 'option', ticker: row.ticker, side, quantity }])
+    setBuilderOpen(true)
   }
 
   const overview = useQuery({
@@ -67,29 +73,22 @@ function TickerPage() {
     ?? overview.data?.data.smile_maturity
     ?? term[0]?.maturity
     ?? null
-  const maturityIndex = activeMaturity ? term.findIndex((point) => point.maturity === activeMaturity) : -1
   const withIv = term.filter((point) => point.iv_atm != null)
-  const withoutIv = term.filter((point) => point.iv_atm == null)
 
-  function stepMaturity(delta: number) {
-    const next = term[maturityIndex + delta]
-    if (next) setPickedMaturity(next.maturity)
-  }
-
-  function openMaturity(maturity: string) {
-    setPickedMaturity(maturity)
-    chainHeadingRef.current?.focus({ preventScroll: true })
-    chainHeadingRef.current?.scrollIntoView({ block: 'start' })
-  }
-
-  const chain = useInfiniteQuery({
-    queryKey: ['chain', ticker, activeMaturity],
-    queryFn: ({ pageParam, signal }) =>
-      apiGet<ChainData>(chainPath(ticker, activeMaturity, pageParam), signal),
-    initialPageParam: 0,
-    getNextPageParam: (lastPage) => lastPage.meta?.next_offset ?? undefined,
+  const chain = useQuery({
+    queryKey: ['chain-all', ticker, activeMaturity],
+    queryFn: ({ signal }) => fetchChainAll(ticker, activeMaturity, signal),
     enabled: Boolean(activeMaturity),
+    staleTime: 10 * 60 * 1000,
   })
+
+  useLayoutEffect(() => {
+    const box = chainBoxRef.current
+    if (!box || !chain.data || !activeMaturity) return
+    const separator = box.querySelector<HTMLElement>('[data-chain-spot]')
+    if (!separator) return
+    box.scrollTop = separator.offsetTop - box.clientHeight / 2
+  }, [activeMaturity, nearOnly, chain.data])
 
   if (overview.isError) return <ErrorState error={overview.error} />
   if (overview.isLoading || !overview.data) return <Loading />
@@ -97,12 +96,6 @@ function TickerPage() {
   const data = overview.data.data
   const summary = data.summary
   const history = data.history
-  const chainRows = chain.data?.pages.flatMap((page) => page.data.rows) ?? []
-  const chainPayload: ChainData | null = chain.data
-    ? { ...chain.data.pages[0].data, rows: chainRows }
-    : null
-  const chainTotal = chain.data?.pages[0]?.meta?.total ?? chainRows.length
-  const nextOffset = chain.data?.pages[chain.data.pages.length - 1]?.meta?.next_offset
   const firstWithIv = term.findIndex((point) => point.iv_atm != null)
   const lastWithIv = term.reduce((acc, point, index) => (point.iv_atm != null ? index : acc), -1)
   const termWindow = firstWithIv >= 0 ? term.slice(firstWithIv, lastWithIv + 1) : []
@@ -110,44 +103,41 @@ function TickerPage() {
   const termIlliquidNote = illiquidAtm > 0
     ? p.copy('screen', 'term_caption_illiquid', { count: illiquidAtm }).label
     : ''
+  const selectedChart: ChartView = chartView === 'term' && withIv.length < 2 ? 'price' : chartView
+
+  function openMaturity(maturity: string) {
+    setPickedMaturity(maturity)
+    chainHeadingRef.current?.focus({ preventScroll: true })
+    chainHeadingRef.current?.scrollIntoView({ block: 'start' })
+  }
 
   return (
     <>
       <Link className={`${back} lg:text-label`} to="/">
         <span aria-hidden="true">‹</span> {p.copy('screen', 'hoje').label}
       </Link>
-      <h1 className="mt-[4px] mb-[16px] text-[calc(28px*var(--font-scale))] font-medium tracking-[-0.02em] lg:text-screen-title lg:leading-title">{ticker}</h1>
+      <div className="mt-[4px] mb-[16px] flex flex-wrap items-baseline gap-x-[14px]">
+        <h1 className="m-0 text-[calc(28px*var(--font-scale))] font-medium tracking-[-0.02em] lg:text-screen-title lg:leading-title">{ticker}</h1>
+        <span className="font-mono text-[calc(18px*var(--font-scale))] tabular-nums text-foreground lg:text-metric">
+          {brl(summary?.spot_brl)}
+        </span>
+      </div>
       <p className="mb-[16px] font-mono text-[calc(11px*var(--font-scale))] text-muted-foreground lg:text-label">
-        {data.counts.term} {p.copy('maturity', 'plural').label} · {data.counts.smile}{' '}
-        <InfoTip term="strike" variant="expanded"><abbr className="underline decoration-dotted" aria-label={`${p.copy('strike').label}: ${p.copy('strike', 'expanded').label}`}>{p.copy('strike', 'plural').label}</abbr></InfoTip> · {data.counts.history} {p.copy('screen', 'history_days').label}
+        {p.copy('screen', 'ticker_meta', {
+          session: dateBr(overview.data.as_of_session),
+          series: summary?.n_series ?? '—',
+          liquid: summary?.n_liquid_series ?? '—',
+          expiries: data.counts.term,
+        }).label}
       </p>
 
-      <MetricGrid>
-        <GlossaryMetric
-          field="spot_brl"
-          term="spot"
-          variant="close"
-          value={brl(summary?.spot_brl)}
-          onOpen={openMetric}
-        />
+      <MetricGrid columns={4}>
         <GlossaryMetric
           field="iv_atm_30d"
           term="iv_atm_30d"
           value={fmt(summary?.iv_atm_30d)}
           onOpen={openMetric}
           emphasis
-        />
-        <GlossaryMetric
-          field="iv_atm_30cd"
-          term="iv_atm_30cd"
-          value={fmt(data.iv_atm_30cd)}
-          onOpen={openMetric}
-        />
-        <GlossaryMetric
-          field="vrp"
-          term="vrp"
-          value={fmt(summary?.vrp)}
-          onOpen={openMetric}
         />
         <GlossaryMetric
           field="iv_rank_252"
@@ -167,6 +157,12 @@ function TickerPage() {
           }
         />
         <GlossaryMetric
+          field="vrp"
+          term="vrp"
+          value={fmt(summary?.vrp)}
+          onOpen={openMetric}
+        />
+        <GlossaryMetric
           field="vrp_z_252"
           term="vrp_z"
           variant="ruler"
@@ -183,33 +179,6 @@ function TickerPage() {
             />
           }
         />
-        <GlossaryMetric
-          field="days_to_liquidate"
-          term="days_to_liquidate"
-          value={fmt(summary?.days_to_liquidate)}
-          onOpen={openMetric}
-          note={
-            <Ruler
-              value={summary?.days_to_liquidate ?? null}
-              min={0}
-              max={10}
-              ticks={[0, 5, 10]}
-              format={(v) => fmt(v, 0)}
-              describe={p.copy('days_to_liquidate').label}
-            />
-          }
-        />
-        <GlossaryMetric
-          field="rv_shock_share_pct"
-          term="rv"
-          variant="shock"
-          value={
-            summary?.rv_shock_date
-              ? `${dateBr(summary.rv_shock_date)} · ${sharePct(summary.rv_shock_share_pct)}`
-              : '—'
-          }
-          onOpen={openMetric}
-        />
       </MetricGrid>
 
       {summary?.flags.includes('rv_shock_day') && (
@@ -225,16 +194,56 @@ function TickerPage() {
         <p className="my-[8px] text-[calc(11px*var(--font-scale))] text-muted-foreground lg:text-label" key={note}>{note}</p>
       ))}
 
-      <h2 className="mt-[24px] mb-[8px] text-[calc(13px*var(--font-scale))] font-medium lg:text-block-title lg:leading-title">{p.copy('chart', 'price_title').label}</h2>
-      <PriceChart
-        ticker={ticker}
-        shockDate={summary?.rv_shock_date}
-        shockSharePct={summary?.rv_shock_share_pct}
-      />
-
-      <h2 className="mt-[24px] mb-[8px] text-[calc(13px*var(--font-scale))] font-medium lg:text-block-title lg:leading-title">{p.copy('screen', 'iv_term_title').label}</h2>
-      {withIv.length >= 2 ? (
+      <div className="mt-[24px] flex flex-wrap items-center justify-between gap-[8px]">
+        <h2 className="m-0 text-[calc(13px*var(--font-scale))] font-medium lg:text-block-title lg:leading-title">
+          {p.copy('screen', 'chart_block_title').label}
+        </h2>
+        <ToggleGroup
+          type="multiple"
+          value={[selectedChart]}
+          onValueChange={(values) => { if (values.length) setChartView(values[values.length - 1] as ChartView) }}
+          className="flex flex-wrap gap-[4px]"
+          aria-label={p.copy('screen', 'chart_block_title').label}
+        >
+          <ToggleGroupItem value="price" className={CHART_TOGGLE_CLASS}>
+            {p.copy('screen', 'chart_view_price').label}
+          </ToggleGroupItem>
+          <ToggleGroupItem value="ivrv" className={CHART_TOGGLE_CLASS}>
+            {p.copy('screen', 'chart_view_ivrv').label}
+          </ToggleGroupItem>
+          {withIv.length >= 2 && (
+            <ToggleGroupItem value="term" className={CHART_TOGGLE_CLASS}>
+              {p.copy('screen', 'chart_view_term').label}
+            </ToggleGroupItem>
+          )}
+        </ToggleGroup>
+      </div>
+      {selectedChart === 'price' && (
+        <PriceChart
+          ticker={ticker}
+          shockDate={summary?.rv_shock_date}
+          shockSharePct={summary?.rv_shock_share_pct}
+          fitHeight={220}
+        />
+      )}
+      {selectedChart === 'ivrv' && (
         <LineChart
+          fitHeight={220}
+          labels={history.map((point) => point.date.slice(5))}
+          tipLabels={history.map((point) => dateBr(point.date))}
+          details={history.map((point) => (point.vrp != null ? `${p.copy('vrp').label} ${fmt(point.vrp)}` : null))}
+          series={[
+            { label: p.copy('iv_pct').label, values: history.map((point) => point.iv_atm_30d) },
+            { label: p.copy('rv', 'd30').label, values: history.map((point) => point.rv30), dashed: true },
+          ]}
+          formatValue={(v) => fmt(v, 1)}
+          ariaLabel={p.copy('screen', 'iv_rv_aria', { iv: p.copy('iv_pct').label, rv: p.copy('rv', 'd30').label, ticker }).label}
+          showPoints={false}
+        />
+      )}
+      {selectedChart === 'term' && withIv.length >= 2 && (
+        <LineChart
+          fitHeight={200}
           labels={termWindow.map((point) => point.maturity.slice(5))}
           xValues={termWindow.map((point) => point.t)}
           xTickValues={term.map((point) => point.t)}
@@ -267,97 +276,6 @@ function TickerPage() {
             axis: p.copy('chart', 'axis_hint').label,
           }).label}
         />
-      ) : (
-        <p className="my-[8px] text-[calc(11.5px*var(--font-scale))] text-muted-foreground lg:text-detail">{p.copy('chart', 'no_iv').label}</p>
-      )}
-      {withIv.length > 0 && (
-        <div className="mt-[8px]">
-          <p className="mt-[12px] mb-[4px] text-[calc(11px*var(--font-scale))] text-[color:var(--text-2)] lg:text-label">
-            {p.copy('screen', 'term_with_iv', { iv: p.copy('iv_pct', 'column').label }).label} <span className="ml-[8px] font-mono text-[calc(11px*var(--font-scale))] font-normal text-muted-foreground lg:text-label">{withIv.length}</span>
-          </p>
-          <TermTable rows={withIv} onSelectMaturity={openMaturity} />
-          <p className="my-[8px] text-[calc(11px*var(--font-scale))] text-muted-foreground lg:text-label">
-            {p.copy('screen', 'term_note', {
-              iv: p.copy('iv_pct', 'column').label,
-              strike: p.copy('strike').label,
-              delta: p.copy('delta').label,
-              liquid: p.copy('liquid_series').label,
-            }).label}
-          </p>
-          <p className="my-[8px] text-[calc(11px*var(--font-scale))] text-muted-foreground lg:text-label">
-            {p.copy('implied_div', 'note', {
-              brl: p.copy('implied_div', 'brl_column').label,
-              pct: p.copy('implied_div', 'pct_column').label,
-            }).label}
-          </p>
-        </div>
-      )}
-      {withoutIv.length > 0 && (
-        <details className="mt-[6px]">
-          <summary className="flex min-h-[44px] cursor-pointer items-center text-[calc(11.5px*var(--font-scale))] text-[color:var(--text-2)] marker:text-muted-foreground lg:text-label">{p.copy('screen', 'term_without_iv', { count: withoutIv.length, iv: p.copy('iv_pct', 'column').label }).label}</summary>
-          <TermTable rows={withoutIv} onSelectMaturity={openMaturity} className="mt-[4px] mb-[8px]" />
-        </details>
-      )}
-
-      <h2 className="mt-[24px] mb-[8px] text-[calc(13px*var(--font-scale))] font-medium lg:text-block-title lg:leading-title">{p.copy('screen', 'iv_rv_title', { iv: p.copy('iv_pct').label, rv: p.copy('rv', 'd30').label }).label}</h2>
-      <LineChart
-        compact
-        labels={history.map((point) => point.date.slice(5))}
-        tipLabels={history.map((point) => dateBr(point.date))}
-        details={history.map((point) => (point.vrp != null ? `${p.copy('vrp').label} ${fmt(point.vrp)}` : null))}
-        series={[
-          { label: p.copy('iv_pct').label, values: history.map((point) => point.iv_atm_30d) },
-          { label: p.copy('rv', 'd30').label, values: history.map((point) => point.rv30), dashed: true },
-        ]}
-        formatValue={(v) => fmt(v, 1)}
-        ariaLabel={p.copy('screen', 'iv_rv_aria', { iv: p.copy('iv_pct').label, rv: p.copy('rv', 'd30').label, ticker }).label}
-        showPoints={false}
-      />
-
-      <h2 className="mt-[24px] mb-[8px] text-[calc(13px*var(--font-scale))] font-medium lg:text-block-title lg:leading-title">{p.copy('maturity').label}</h2>
-      {term.length > 0 && (
-        <div className="mb-[8px] flex items-stretch gap-[6px]" role="group" aria-label={p.copy('maturity').label}>
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon"
-            className="h-[44px] w-[44px] flex-none cursor-pointer rounded-[4px] border border-border bg-card font-mono text-[calc(18px*var(--font-scale))] font-normal leading-none text-[color:var(--text-2)] focus-visible:ring-0 focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-[-2px] focus-visible:outline-primary lg:text-metric"
-            aria-label={p.copy('maturity', 'previous').label}
-            disabled={maturityIndex <= 0}
-            onClick={() => stepMaturity(-1)}
-          >
-            ‹
-          </Button>
-          <NativeSelect
-            className="min-w-0 flex-1 border-border bg-card px-[10px] py-[8px] font-mono text-[calc(12px*var(--font-scale))] tabular-nums text-foreground dark:bg-card focus-visible:ring-0 focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-[-2px] focus-visible:outline-primary lg:text-control"
-            aria-label={p.copy('maturity', 'choose').label}
-            value={activeMaturity ?? ''}
-            onChange={(event) => setPickedMaturity(event.target.value)}
-          >
-            {term.map((point) => (
-              <option key={point.maturity} value={point.maturity}>
-                {dateBr(point.maturity)}
-                {mode === 'expert' && point.atm_ticker
-                  ? ` · ${p.copy('screen', 'term_atm_code', { ticker: point.atm_ticker }).label}`
-                  : ''}
-                {point.iv_atm == null
-                  ? ` · ${p.copy('chart', 'no_iv').label}`
-                  : ` · ${p.copy('screen', 'term_atm_iv', { value: `${fmt(point.iv_atm, 1)}%` }).label}`}
-              </option>
-            ))}
-          </NativeSelect>
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon"
-            className="h-[44px] w-[44px] flex-none cursor-pointer rounded-[4px] border border-border bg-card font-mono text-[calc(18px*var(--font-scale))] font-normal leading-none text-[color:var(--text-2)] focus-visible:ring-0 focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-[-2px] focus-visible:outline-primary lg:text-metric"
-            aria-label={p.copy('maturity', 'next').label}
-            disabled={maturityIndex >= term.length - 1}
-            onClick={() => stepMaturity(1)}
-          >
-            ›
-          </Button>
-        </div>
       )}
 
       <h2
@@ -366,61 +284,209 @@ function TickerPage() {
         tabIndex={-1}
         className="mt-[24px] mb-[8px] scroll-mt-[96px] text-[calc(13px*var(--font-scale))] font-medium focus:outline-none lg:text-block-title lg:leading-title"
       >
-        {p.copy('screen', 'chain_title').label}
+        {p.copy('screen', 'options_block_title').label}
       </h2>
-      <p className="mb-[8px] text-[calc(11px*var(--font-scale))] leading-[1.45] text-muted-foreground lg:text-label lg:leading-body">
-        {p.copy('put').label} = opção de venda · {p.copy('call').label} = opção de compra ·{' '}
-        {p.copy('strike').label} = {p.copy('strike', 'expanded').label} · números em{' '}
-        {p.copy('iv_pct').label} ao ano.
-      </p>
-      <p className="mb-[8px] text-[calc(11px*var(--font-scale))] leading-[1.45] text-muted-foreground lg:text-label lg:leading-body">
-        {p.copy('screen', 'chain_code_hint').label}
-      </p>
-      <p className="mb-[8px] text-[calc(11px*var(--font-scale))] leading-[1.45] text-muted-foreground lg:text-label lg:leading-body">
-        {p.copy('screen', 'chain_order_note').label}
-      </p>
-      <p className="mb-[8px] text-[calc(11px*var(--font-scale))] leading-[1.45] text-muted-foreground lg:text-label lg:leading-body">
-        {p.copy('screen', 'chain_liquidity_rule').label}
-      </p>
+      <MaturityChips term={term} active={activeMaturity} onPick={setPickedMaturity} />
+      <div className="my-[10px] flex flex-wrap items-center gap-[16px]">
+        <label className="flex min-h-[44px] cursor-pointer items-center gap-[8px] text-[calc(12.5px*var(--font-scale))] text-[color:var(--text-2)] lg:text-label">
+          <input
+            type="checkbox"
+            className="size-[20px] shrink-0 accent-primary focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-[2px] focus-visible:outline-primary"
+            checked={nearOnly}
+            onChange={(event) => setNearOnly(event.target.checked)}
+          />
+          <span>{p.copy('screen', 'chain_filter_near').label}</span>
+        </label>
+        <label className="flex min-h-[44px] cursor-pointer items-center gap-[8px] text-[calc(12.5px*var(--font-scale))] text-[color:var(--text-2)] lg:text-label">
+          <input
+            type="checkbox"
+            className="size-[20px] shrink-0 accent-primary focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-[2px] focus-visible:outline-primary"
+            checked={liquidOnly}
+            onChange={(event) => setLiquidOnly(event.target.checked)}
+          />
+          <span>{p.copy('screen', 'chain_filter_liquid').label}</span>
+        </label>
+      </div>
       {chain.isLoading && <Loading label={p.copy('loading', 'chain').label} />}
       {chain.isError && <ErrorState error={chain.error} />}
-      {chainPayload && (
-        <>
-          <p
-            className="mb-[8px] text-[calc(11px*var(--font-scale))] leading-[1.45] text-muted-foreground lg:text-label lg:leading-body"
-            role="status"
-            aria-live="polite"
-          >
-            {p.copy('screen', 'chain_progress', { shown: chainRows.length, total: chainTotal }).label}
-          </p>
-          <Chain data={chainPayload} maturity={activeMaturity} onMetric={openMetric} onAddLeg={addLeg} />
-          {nextOffset != null && (
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              builder="button"
-              className="mt-[12px] min-h-[44px] w-full min-w-[44px] cursor-pointer lg:w-auto"
-              disabled={chain.isFetchingNextPage}
-              aria-busy={chain.isFetchingNextPage}
-              onClick={() => { void chain.fetchNextPage() }}
-            >
-              {p.copy('action', chain.isFetchingNextPage ? 'loading_more_options' : 'show_more_options').label}
-            </Button>
-          )}
-        </>
+      {chain.data?.meta?.truncated && (
+        <p className="my-[8px] text-[calc(11px*var(--font-scale))] text-muted-foreground lg:text-label" role="status">
+          {p.copy('screen', 'chain_truncated').label}
+        </p>
       )}
+      {chain.data && (
+        <div
+          ref={chainBoxRef}
+          role="region"
+          tabIndex={0}
+          aria-label={p.copy('screen', 'options_block_title').label}
+          className="relative max-h-[560px] overflow-y-auto rounded-[6px] border border-border"
+        >
+          <Chain
+            data={chain.data.data}
+            maturity={activeMaturity}
+            spot={summary?.spot_brl ?? null}
+            nearOnly={nearOnly}
+            liquidOnly={liquidOnly}
+            onMetric={openMetric}
+            onAddLeg={addLeg}
+          />
+        </div>
+      )}
+      <p className="my-[8px] font-mono text-[calc(10.5px*var(--font-scale))] leading-[1.45] text-muted-foreground lg:text-label">
+        {p.copy('screen', 'chain_legend_short').label}
+      </p>
+      <details className="mt-[6px]">
+        <summary className="flex min-h-[44px] cursor-pointer items-center text-[calc(11.5px*var(--font-scale))] text-[color:var(--text-2)] marker:text-muted-foreground lg:text-label">
+          {p.copy('screen', 'chain_legend_more').label}
+        </summary>
+        <div className="pb-[8px]">
+          <p className="my-[8px] text-[calc(11px*var(--font-scale))] leading-[1.45] text-muted-foreground lg:text-label lg:leading-body">
+            {p.copy('put').label} = opção de venda · {p.copy('call').label} = opção de compra ·{' '}
+            {p.copy('strike').label} = {p.copy('strike', 'expanded').label} · números em{' '}
+            {p.copy('iv_pct').label} ao ano.
+          </p>
+          <p className="my-[8px] text-[calc(11px*var(--font-scale))] leading-[1.45] text-muted-foreground lg:text-label lg:leading-body">
+            {p.copy('screen', 'chain_code_hint').label}
+          </p>
+          <p className="my-[8px] text-[calc(11px*var(--font-scale))] leading-[1.45] text-muted-foreground lg:text-label lg:leading-body">
+            {p.copy('screen', 'chain_liquidity_rule').label}
+          </p>
+        </div>
+      </details>
 
-      <StructureBuilder
-        underlying={ticker}
-        date={overview.data.as_of_session}
-        legs={legs}
-        setLegs={setLegs}
-        nextId={nextId}
-      />
+      <details className="mt-[24px] border-t border-border pt-[8px]">
+        <summary className="flex min-h-[44px] cursor-pointer items-center text-[calc(11.5px*var(--font-scale))] text-[color:var(--text-2)] marker:text-muted-foreground lg:text-label">
+          {p.copy('screen', 'more_metrics').label}
+        </summary>
+        <MetricGrid>
+          <GlossaryMetric
+            field="iv_atm_30cd"
+            term="iv_atm_30cd"
+            value={fmt(data.iv_atm_30cd)}
+            onOpen={openMetric}
+          />
+          <GlossaryMetric
+            field="days_to_liquidate"
+            term="days_to_liquidate"
+            value={fmt(summary?.days_to_liquidate)}
+            onOpen={openMetric}
+          />
+          <GlossaryMetric
+            field="rv_shock_share_pct"
+            term="rv"
+            variant="shock"
+            value={
+              summary?.rv_shock_date
+                ? `${dateBr(summary.rv_shock_date)} · ${sharePct(summary.rv_shock_share_pct)}`
+                : '—'
+            }
+            onOpen={openMetric}
+          />
+          <GlossaryMetric
+            field="rr25"
+            term="rr25"
+            value={fmt(summary?.rr25)}
+            onOpen={openMetric}
+          />
+        </MetricGrid>
+        <TermTable rows={term} onSelectMaturity={openMaturity} />
+        <p className="my-[8px] text-[calc(11px*var(--font-scale))] text-muted-foreground lg:text-label">
+          {p.copy('screen', 'term_note', {
+            iv: p.copy('iv_pct', 'column').label,
+            strike: p.copy('strike').label,
+            delta: p.copy('delta').label,
+            liquid: p.copy('liquid_series').label,
+          }).label}
+        </p>
+        <p className="my-[8px] text-[calc(11px*var(--font-scale))] text-muted-foreground lg:text-label">
+          {p.copy('implied_div', 'note', {
+            brl: p.copy('implied_div', 'brl_column').label,
+            pct: p.copy('implied_div', 'pct_column').label,
+          }).label}
+        </p>
+      </details>
+
+      <Button
+        type="button"
+        variant="outline"
+        builder="button"
+        className="mt-[16px] min-h-[44px]"
+        aria-expanded={builderOpen}
+        onClick={() => setBuilderOpen((value) => !value)}
+      >
+        {p.copy('screen', 'builder_toggle', { count: legs.length }).label}
+      </Button>
+      {builderOpen && (
+        <StructureBuilder
+          underlying={ticker}
+          date={overview.data.as_of_session}
+          legs={legs}
+          setLegs={setLegs}
+          nextId={nextId}
+        />
+      )}
 
       <MetricModal target={modal} onClose={() => setModal(null)} />
     </>
+  )
+}
+
+function MaturityChips({
+  term,
+  active,
+  onPick,
+}: {
+  term: Term[]
+  active: string | null
+  onPick: (maturity: string) => void
+}) {
+  const p = usePresentation()
+  const { mode } = useLanguage()
+  const [showAll, setShowAll] = useState(false)
+  const visible = showAll ? term : term.filter((point) => point.iv_atm != null || point.maturity === active)
+  const withoutIv = term.filter((point) => point.iv_atm == null).length
+  const chipClass = 'min-h-[44px] min-w-[92px] flex-none rounded-[4px] border border-border bg-card px-[10px] py-[6px] text-left aria-pressed:border-primary aria-pressed:bg-muted focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-[-2px] focus-visible:outline-primary'
+  return (
+    <div
+      role="group"
+      aria-label={p.copy('maturity').label}
+      className="flex gap-[6px] overflow-x-auto pb-[4px]"
+    >
+      {visible.map((point) => (
+        <button
+          key={point.maturity}
+          type="button"
+          className={chipClass}
+          aria-pressed={point.maturity === active}
+          title={mode === 'expert' && point.atm_ticker
+            ? p.copy('screen', 'term_atm_code', { ticker: point.atm_ticker }).label
+            : undefined}
+          onClick={() => onPick(point.maturity)}
+        >
+          <span className="block font-mono tabular-nums text-[calc(11.5px*var(--font-scale))] text-foreground lg:text-control">
+            {dateBr(point.maturity)}
+          </span>
+          <span className="mt-[2px] block font-mono tabular-nums text-[calc(10px*var(--font-scale))] text-muted-foreground lg:text-label">
+            {point.iv_atm != null
+              ? p.copy('screen', 'chip_iv', { iv: fmt(point.iv_atm, 1), liquid: point.n_liquid_strikes }).label
+              : p.copy('chart', 'no_iv').label}
+          </span>
+        </button>
+      ))}
+      {withoutIv > 0 && (
+        <button
+          type="button"
+          className={`${chipClass} border-dashed`}
+          aria-pressed={showAll}
+          onClick={() => setShowAll((value) => !value)}
+        >
+          <span className="block font-mono tabular-nums text-[calc(11px*var(--font-scale))] text-[color:var(--text-2)] lg:text-label">
+            {p.copy('screen', showAll ? 'chips_show_iv' : 'chips_show_all', { count: withoutIv }).label}
+          </span>
+        </button>
+      )}
+    </div>
   )
 }
 

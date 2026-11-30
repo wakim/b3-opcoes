@@ -12,7 +12,7 @@
  * fixa (mobile), com mouse, toque e teclado. A tabela de valores fica na página
  * que usa o gráfico — o tooltip não substitui o dado acessível.
  */
-import { useRef, useState, type KeyboardEvent, type PointerEvent } from 'react'
+import { useLayoutEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react'
 import { num, visuallyHidden } from '../lib/classes'
 import { usePresentation } from '../lib/presentation'
 
@@ -29,6 +29,8 @@ export interface LineChartProps {
   series: ChartSeries[]
   ariaLabel: string
   height?: number
+  /** Altura fixa em px; mede a largura do contêiner e usa-a como viewBox. */
+  fitHeight?: number
   formatValue?: (value: number) => string
   marks?: string[]
   compact?: boolean
@@ -73,6 +75,7 @@ export function LineChart({
   series,
   ariaLabel,
   height = 132,
+  fitHeight,
   formatValue = (v) => String(v),
   marks = [],
   compact = false,
@@ -91,18 +94,30 @@ export function LineChart({
 }: LineChartProps) {
   const p = usePresentation()
   const [active, setActive] = useState<number | null>(null)
+  const [measured, setMeasured] = useState<number | null>(null)
   const wrapRef = useRef<HTMLDivElement>(null)
 
   const finite = series
     .flatMap((s) => s.values)
     .filter((v): v is number => v != null && Number.isFinite(v))
+  const hasEnoughData = labels.length >= 2 && finite.length >= 2
 
-  if (labels.length < 2 || finite.length < 2) {
+  useLayoutEffect(() => {
+    if (fitHeight == null || !wrapRef.current) return
+    const observer = new ResizeObserver((entries) => {
+      const entry = entries[0]
+      if (entry) setMeasured(Math.round(entry.contentRect.width))
+    })
+    observer.observe(wrapRef.current)
+    return () => observer.disconnect()
+  }, [fitHeight, labels.length, hasEnoughData])
+
+  if (!hasEnoughData) {
     return <p className="mx-0 my-[8px] text-[calc(11.5px*var(--font-scale))] text-muted-foreground lg:text-detail">{p.copy('chart', 'no_data').label}</p>
   }
 
-  const W = 320
-  const H = compact ? Math.min(height, 96) : height
+  const W = fitHeight && measured ? Math.max(240, measured) : 320
+  const H = fitHeight ? fitHeight : compact ? Math.min(height, 96) : height
   const PAD = 6
   const PAD_X = 5
   const inner = H - 2 * PAD
@@ -385,7 +400,9 @@ export function LineChart({
                       className={`chart__dot${s.dashed ? ' chart__dot--muted' : ''}${hollow ? ' chart__dot--hollow' : ''}`}
                       cx={point.x}
                       cy={point.y}
-                      r={isActive ? 3.2 : point.i === lastIndex ? 2.5 : 1.8}
+                      r={fitHeight
+                        ? isActive ? 5 : point.i === lastIndex ? 4 : 3
+                        : isActive ? 3.2 : point.i === lastIndex ? 2.5 : 1.8}
                     />
                   )
                 })}

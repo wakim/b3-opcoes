@@ -342,7 +342,7 @@ export interface ChainData {
 /** Página da cadeia unificada: grade inteira, incluindo séries sem delta. */
 export const CHAIN_PAGE_SIZE = 60
 
-/** Contrato de paginação progressiva da cadeia; nenhum filtro preditivo. */
+/** Cadeia por strike: paginar por liquidez esconderia o começo da grade longe do dinheiro. */
 export function chainPath(
   ticker: string,
   maturity: string | null | undefined,
@@ -353,12 +353,41 @@ export function chainPath(
     delta_min: '0',
     delta_max: '1',
     include_without_delta: 'true',
-    sort: 'liquidity',
+    sort: 'strike',
     max_rows: String(CHAIN_PAGE_SIZE),
     offset: String(offset),
   })
   if (maturity) params.set('expiry', maturity)
   return `/api/t/${encodeURIComponent(ticker)}/chain?${params.toString()}`
+}
+
+/** Busca o vencimento inteiro em paralelo, com teto de segurança de 10 páginas. */
+export async function fetchChainAll(
+  ticker: string,
+  maturity: string | null | undefined,
+  signal?: AbortSignal,
+): Promise<Envelope<ChainData>> {
+  const first = await apiGet<ChainData>(chainPath(ticker, maturity, 0), signal)
+  const total = first.meta?.total ?? first.data.rows.length
+  const pageCount = Math.min(10, Math.ceil(total / CHAIN_PAGE_SIZE))
+  const offsets: number[] = []
+  for (let page = 1; page < pageCount; page += 1) offsets.push(page * CHAIN_PAGE_SIZE)
+  const pages = await Promise.all(
+    offsets.map((offset) => apiGet<ChainData>(chainPath(ticker, maturity, offset), signal)),
+  )
+  const rows = [...first.data.rows, ...pages.flatMap((page) => page.data.rows)]
+  return {
+    ...first,
+    data: { ...first.data, rows },
+    meta: {
+      ...(first.meta ?? { total, returned: rows.length, truncated: false }),
+      total,
+      returned: rows.length,
+      truncated: rows.length < total,
+      offset: 0,
+      next_offset: null,
+    },
+  }
 }
 
 export interface LiquidRow {

@@ -58,10 +58,12 @@ export function PriceChart({
   ticker,
   shockDate,
   shockSharePct,
+  fitHeight,
 }: {
   ticker: string
   shockDate?: string | null
   shockSharePct?: number | null
+  fitHeight?: number
 }) {
   const p = usePresentation()
   const prices = useQuery({
@@ -118,6 +120,7 @@ export function PriceChart({
         series={[{ label: p.copy('spot', 'close').label, values: points.map((point) => point.close_brl) }]}
         formatValue={(v) => brl(v)}
         ariaLabel={p.copy('chart', 'price_aria', { ticker, total: points.length }).label}
+        fitHeight={fitHeight}
         showPoints={false}
         dashedGap={1}
         gapLabel={p.copy('chart', 'no_trade_gap').label}

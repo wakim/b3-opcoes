@@ -4,10 +4,10 @@
  * lados. `bid_brl`/`ask_brl` nulos significam "sem oferta" — nunca `0,00`.
  * Open interest não está no payload da chain: não é exibido.
  */
-import { useMemo, useState, type ReactNode } from 'react'
+import { Fragment, useMemo, useState, type ReactNode } from 'react'
 import { Link } from '@tanstack/react-router'
-import { brl, fmt } from '../lib/format'
-import { focusInset, tickerLink } from '../lib/classes'
+import { brl, dateBr, fmt } from '../lib/format'
+import { focusInset, tickerLink, visuallyHidden } from '../lib/classes'
 import type { ChainData, ChainRow } from '../lib/api'
 import type { OpenMetric } from './metricKeys'
 import { usePresentation, type CopyParams, type PresentationKey } from '../lib/presentation'
@@ -18,7 +18,7 @@ import { IvForwardMark } from './IvForwardMark'
 
 type Side = { put?: ChainRow; call?: ChainRow }
 type StrikePair = Side & { strike: number; liquidSides: number }
-type MaturityGroup = { maturity: string; strikes: StrikePair[] }
+type MaturityGroup = { maturity: string; strikes: StrikePair[]; totalStrikes: number }
 
 const LIQUIDITY_FLAGS = ['no_trade_5d', 'one_sided', 'wide_spread'] as const
 
@@ -34,17 +34,24 @@ function LiquidityMarker({ row, align }: { row: ChainRow; align: 'start' | 'end'
     : reasons.length > 0
       ? `marker_${reasons[0]}`
       : 'marker_fallback'
+  const label = p.copy('liquidity', variant).label
   return (
     <span
-      className={`flex min-w-0 gap-[2px] text-[calc(10px*var(--font-scale))] leading-[1.25] text-[color:var(--text-2)] lg:text-label ${align === 'end' ? 'justify-end text-right' : 'justify-start text-left'}`}
+      className={`inline-flex min-w-[12px] items-center text-[calc(10px*var(--font-scale))] leading-[1.25] text-[color:var(--text-2)] lg:text-label ${align === 'end' ? 'justify-end text-right' : 'justify-start text-left'}`}
+      title={label}
     >
       <span aria-hidden="true">{row.is_liquid ? '●' : '○'}</span>
-      <span>{p.copy('liquidity', variant).label}</span>
+      <span className={visuallyHidden}>{label}</span>
     </span>
   )
 }
 
-function group(rows: ChainRow[]): MaturityGroup[] {
+function group(
+  rows: ChainRow[],
+  spot: number | null | undefined,
+  nearOnly: boolean,
+  liquidOnly: boolean,
+): MaturityGroup[] {
   const byMaturity = new Map<string, Map<string, Side>>()
   for (const row of rows) {
     let byStrike = byMaturity.get(row.maturity)
@@ -61,16 +68,23 @@ function group(rows: ChainRow[]): MaturityGroup[] {
     if (row.side.toUpperCase().startsWith('P')) pair.put = row
     else pair.call = row
   }
-  return [...byMaturity].map(([maturity, byStrike]) => ({
-    maturity,
-    strikes: [...byStrike]
+  return [...byMaturity].map(([maturity, byStrike]) => {
+    const all = [...byStrike]
       .map(([key, pair]) => ({
         strike: Number(key),
         liquidSides: Number(pair.put?.is_liquid ?? false) + Number(pair.call?.is_liquid ?? false),
         ...pair,
       }))
-      .sort((a, b) => b.liquidSides - a.liquidSides || a.strike - b.strike),
-  }))
+      .sort((a, b) => a.strike - b.strike)
+    const nearMin = spot != null ? spot * 0.9 : null
+    const nearMax = spot != null ? spot * 1.1 : null
+    const strikes = all.filter((pair) => {
+      if (nearOnly && nearMin != null && nearMax != null && (pair.strike < nearMin || pair.strike > nearMax)) return false
+      if (liquidOnly && !pair.put?.is_liquid && !pair.call?.is_liquid) return false
+      return true
+    })
+    return { maturity, strikes, totalStrikes: all.length }
+  })
 }
 
 function DetailRow({
@@ -122,11 +136,65 @@ function SeriesCodeLink({ row, side }: { row: ChainRow; side: 'put' | 'call' }) 
     <Link
       to="/s/$ticker/$maturity"
       params={{ ticker: row.ticker, maturity: row.maturity }}
-      className={`absolute bottom-[8px] z-10 inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-end whitespace-nowrap font-mono text-[calc(11.5px*var(--font-scale))] leading-[1.2] text-foreground no-underline hover:underline hover:underline-offset-[3px] lg:text-detail lg:leading-table ${side === 'put' ? 'left-[12px]' : 'right-[12px] text-right'} ${focusInset}`}
+      className={`absolute top-1/2 z-10 hidden min-h-[44px] min-w-[44px] -translate-y-1/2 items-center whitespace-nowrap font-mono text-[calc(11.5px*var(--font-scale))] leading-[1.2] text-foreground no-underline hover:underline hover:underline-offset-[3px] lg:inline-flex lg:text-detail lg:leading-table ${side === 'put' ? 'left-[12px]' : 'right-[12px] text-right'} ${focusInset}`}
       aria-label={p.copy('liquidity', 'open_series', { ticker: row.ticker, maturity: row.maturity }).label}
     >
       {row.ticker}
     </Link>
+  )
+}
+
+function CompactSide({
+  row,
+  side,
+  spot,
+  strike,
+}: {
+  row: ChainRow | undefined
+  side: 'put' | 'call'
+  spot: number | null | undefined
+  strike: number
+}) {
+  if (!row) {
+    return (
+      <span className={`flex min-w-0 items-center font-mono tabular-nums text-muted-foreground ${side === 'put' ? 'justify-start' : 'justify-end'}`}>
+        —
+      </span>
+    )
+  }
+  const itm = spot != null && (side === 'put' ? strike > spot : strike < spot)
+  const code = (
+    <span className="invisible hidden w-[92px] shrink-0 font-mono text-[calc(11.5px*var(--font-scale))] leading-[1.2] text-foreground lg:inline lg:text-detail lg:leading-table">
+      {row.ticker}
+    </span>
+  )
+  const price = <span className="min-w-[52px] text-right font-mono tabular-nums">{fmt(row.close_brl)}</span>
+  const iv = (
+    <span className="flex min-w-[44px] items-center justify-end gap-[2px] font-mono tabular-nums">
+      {fmt(row.iv_pct, 1)}<IvForwardMark flags={row.flags} /><LiquidityMarker row={row} align={side === 'put' ? 'start' : 'end'} />
+    </span>
+  )
+  const delta = <span className="hidden min-w-[48px] text-right font-mono tabular-nums lg:inline">{fmt(row.delta)}</span>
+  return (
+    <span className={`flex min-w-0 items-center gap-[12px] ${side === 'put' ? 'justify-start' : 'justify-end'} ${itm ? 'bg-muted/40' : ''}`}>
+      {side === 'put' ? <>{code}{price}{iv}{delta}</> : <>{delta}{iv}{price}{code}</>}
+    </span>
+  )
+}
+
+function SpotLine({ spot }: { spot: number }) {
+  const p = usePresentation()
+  return (
+    <div
+      data-chain-spot
+      role="separator"
+      aria-label={p.copy('screen', 'chain_spot_line', { value: brl(spot) }).label}
+      className="relative flex h-[32px] items-center justify-center border-t border-dashed border-primary bg-card"
+    >
+      <span className="rounded-[3px] bg-primary px-[6px] font-mono text-[calc(10px*var(--font-scale))] tabular-nums text-primary-foreground lg:text-label">
+        {brl(spot)}
+      </span>
+    </div>
   )
 }
 
@@ -278,18 +346,30 @@ function SideDetail({
 export function Chain({
   data,
   maturity,
+  spot,
+  nearOnly = false,
+  liquidOnly = false,
   onMetric,
   onAddLeg,
 }: {
   data: ChainData
   maturity?: string | null
+  spot?: number | null
+  nearOnly?: boolean
+  liquidOnly?: boolean
   onMetric: OpenMetric
   onAddLeg?: (row: ChainRow, side: 'long' | 'short', quantity: number) => void
 }) {
   const p = usePresentation()
   const [open, setOpen] = useState<string | null>(null)
-  const rows = maturity ? data.rows.filter((row) => row.maturity === maturity) : data.rows
-  const groups = useMemo(() => group(rows), [rows])
+  const rows = useMemo(
+    () => maturity ? data.rows.filter((row) => row.maturity === maturity) : data.rows,
+    [data.rows, maturity],
+  )
+  const groups = useMemo(
+    () => group(rows, spot, nearOnly, liquidOnly),
+    [rows, spot, nearOnly, liquidOnly],
+  )
 
   if (groups.length === 0) {
     return <p className="my-[8px] text-[calc(11.5px*var(--font-scale))] text-muted-foreground lg:text-detail">{p.copy('empty', 'chain').label}</p>
@@ -297,80 +377,92 @@ export function Chain({
 
   return (
     <div>
-      {groups.map((groupRow) => (
-        <section className="mb-[20px]" key={groupRow.maturity}>
-          <header className="flex justify-between gap-[8px] rounded-t-[4px] border border-b-0 border-border bg-muted px-[12px] py-[8px] font-mono text-[calc(11px*var(--font-scale))] text-[color:var(--text-2)] lg:text-label">
-            <span>{groupRow.maturity}</span>
-            <span className="font-mono tabular-nums">{groupRow.strikes.length} {p.copy('strike', 'plural').label}</span>
-          </header>
-          <div
-            className="grid grid-cols-[1fr_1fr_1fr] gap-[8px] border border-b-0 border-border px-[12px] py-[8px] text-[calc(11px*var(--font-scale))] text-muted-foreground [&>span:last-child]:text-right [&>span:nth-child(2)]:text-center lg:text-label"
-            aria-hidden="true"
-          >
-            <span>{p.copy('put').label}</span>
-            <span>{p.copy('strike', 'expanded').label}</span>
-            <span>{p.copy('call').label}</span>
-          </div>
-          {groupRow.strikes.map((pair, index) => {
-            const id = `${groupRow.maturity}:${pair.strike.toFixed(2)}`
-            const detailsId = `chain-details-${groupRow.maturity}-${pair.strike.toFixed(2).replace('.', '-')}`
-            const expanded = open === id
-            const seriesLabel = [pair.put?.ticker, pair.call?.ticker].filter(Boolean).join(' / ')
-            return (
-              <div key={id}>
-                <div className="relative">
-                  <button
-                    type="button"
-                    className={`grid min-h-[44px] w-full cursor-pointer grid-cols-[1fr_1fr_1fr] gap-[8px] border border-border bg-card px-[12px] py-[8px] text-left text-[calc(12px*var(--font-scale))] tabular-nums text-foreground transition-[background-color] duration-[120ms] ease-[ease] focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-primary aria-expanded:bg-muted lg:text-chain lg:leading-table${index > 0 ? ' border-t-0' : ''}`}
-                    aria-expanded={expanded}
-                    aria-controls={detailsId}
-                    aria-label={p.copy('screen', expanded ? 'chain_collapse' : 'chain_expand', {
-                      series: seriesLabel,
-                      strike: fmt(pair.strike),
-                      maturity: groupRow.maturity,
-                    }).label}
-                    onClick={() => setOpen(expanded ? null : id)}
-                  >
-                    <span className="flex min-w-0 flex-col items-start gap-[2px]">
-                      {pair.put ? (
-                        <>
-                          <span className="font-mono tabular-nums">{fmt(pair.put.iv_pct, 1)}<IvForwardMark flags={pair.put.flags} /></span>
-                          <LiquidityMarker row={pair.put} align="start" />
-                          <span className="invisible font-mono text-[calc(11.5px*var(--font-scale))] leading-[1.2] text-foreground lg:text-detail lg:leading-table">{pair.put.ticker}</span>
-                        </>
-                      ) : (
-                        <span className="font-mono tabular-nums">—</span>
-                      )}
-                    </span>
-                    <span className="flex items-center justify-center font-mono font-medium tabular-nums">{fmt(pair.strike)}</span>
-                    <span className="flex min-w-0 flex-col items-end gap-[2px]">
-                      {pair.call ? (
-                        <>
-                          <span className="font-mono tabular-nums">{fmt(pair.call.iv_pct, 1)}<IvForwardMark flags={pair.call.flags} /></span>
-                          <LiquidityMarker row={pair.call} align="end" />
-                          <span className="invisible font-mono text-[calc(11.5px*var(--font-scale))] leading-[1.2] text-foreground lg:text-detail lg:leading-table">{pair.call.ticker}</span>
-                        </>
-                      ) : (
-                        <span className="font-mono tabular-nums">—</span>
-                      )}
-                    </span>
-                  </button>
-                  {pair.put && <SeriesCodeLink row={pair.put} side="put" />}
-                  {pair.call && <SeriesCodeLink row={pair.call} side="call" />}
-                </div>
-                <div id={detailsId} hidden={!expanded} className="grid grid-cols-2 gap-[12px] rounded-b-[6px] border border-t-0 border-border bg-card p-[12px]">
-                  {expanded && (
-                    <>
-                      <SideDetail title={p.copy('put').label} row={pair.put} onMetric={onMetric} onAddLeg={onAddLeg} />
-                      <SideDetail title={p.copy('call').label} row={pair.call} onMetric={onMetric} onAddLeg={onAddLeg} />
-                    </>
-                  )}
-                </div>
+      {groups.map((groupRow) => {
+        const spotIndex = spot != null ? groupRow.strikes.findIndex((pair) => pair.strike > spot) : -1
+        return (
+          <section key={groupRow.maturity}>
+            <div className="sticky top-0 z-[2] bg-muted">
+              <header className="flex justify-between gap-[8px] border-b border-border px-[12px] py-[8px] font-mono text-[calc(11px*var(--font-scale))] text-[color:var(--text-2)] lg:text-label">
+                <span>{dateBr(groupRow.maturity)}</span>
+                <span className="font-mono tabular-nums">
+                  {p.copy('screen', 'chain_strikes_shown', { shown: groupRow.strikes.length, total: groupRow.totalStrikes }).label}
+                </span>
+              </header>
+              <div
+                className="grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] gap-[8px] border-b border-border px-[12px] py-[8px] text-[calc(11px*var(--font-scale))] text-muted-foreground lg:text-label"
+                aria-hidden="true"
+              >
+                <span className="flex min-w-0 items-center lg:gap-[12px]">
+                  <span className="lg:hidden">{p.copy('put').label}</span>
+                  <span className="hidden lg:inline lg:w-[92px] lg:shrink-0">{p.copy('put').label}</span>
+                  <span className="hidden min-w-[52px] text-right lg:inline">{p.copy('table', 'price').label}</span>
+                  <span className="hidden min-w-[44px] text-right lg:inline">IV</span>
+                  <span className="hidden min-w-[48px] text-right lg:inline">Δ</span>
+                </span>
+                <span className="text-center">
+                  <span className="lg:hidden">{p.copy('strike').label}</span>
+                  <span className="hidden lg:inline">{p.copy('strike', 'expanded').label}</span>
+                </span>
+                <span className="flex min-w-0 items-center justify-end lg:gap-[12px]">
+                  <span className="hidden min-w-[48px] text-right lg:inline">Δ</span>
+                  <span className="hidden min-w-[44px] text-right lg:inline">IV</span>
+                  <span className="hidden min-w-[52px] text-right lg:inline">{p.copy('table', 'price').label}</span>
+                  <span className="hidden lg:inline lg:w-[92px] lg:shrink-0 lg:text-right">{p.copy('call').label}</span>
+                  <span className="lg:hidden">{p.copy('call').label}</span>
+                </span>
               </div>
-            )
-          })}
-        </section>
-      ))}
+            </div>
+            {groupRow.strikes.length === 0 ? (
+              <p className="border-b border-border bg-card px-[12px] py-[12px] text-[calc(11.5px*var(--font-scale))] text-muted-foreground lg:text-detail">
+                {p.copy('screen', 'chain_filter_empty').label}
+              </p>
+            ) : (
+              <>
+                {groupRow.strikes.map((pair, index) => {
+                  const id = `${groupRow.maturity}:${pair.strike.toFixed(2)}`
+                  const detailsId = `chain-details-${groupRow.maturity}-${pair.strike.toFixed(2).replace('.', '-')}`
+                  const expanded = open === id
+                  const seriesLabel = [pair.put?.ticker, pair.call?.ticker].filter(Boolean).join(' / ')
+                  return (
+                    <Fragment key={id}>
+                      {spot != null && index === spotIndex && <SpotLine spot={spot} />}
+                      <div data-chain-row data-strike={pair.strike} className="relative">
+                        <button
+                          type="button"
+                          className="grid min-h-[44px] w-full cursor-pointer grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] gap-[8px] border-b border-border bg-card px-[12px] py-[8px] text-left text-[calc(12px*var(--font-scale))] tabular-nums text-foreground transition-[background-color] duration-[120ms] ease-[ease] focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-primary aria-expanded:bg-muted lg:text-chain lg:leading-table"
+                          aria-expanded={expanded}
+                          aria-controls={detailsId}
+                          aria-label={p.copy('screen', expanded ? 'chain_collapse' : 'chain_expand', {
+                            series: seriesLabel,
+                            strike: fmt(pair.strike),
+                            maturity: groupRow.maturity,
+                          }).label}
+                          onClick={() => setOpen(expanded ? null : id)}
+                        >
+                          <CompactSide row={pair.put} side="put" spot={spot} strike={pair.strike} />
+                          <span className="flex items-center justify-center font-mono font-medium tabular-nums">{fmt(pair.strike)}</span>
+                          <CompactSide row={pair.call} side="call" spot={spot} strike={pair.strike} />
+                        </button>
+                        {pair.put && <SeriesCodeLink row={pair.put} side="put" />}
+                        {pair.call && <SeriesCodeLink row={pair.call} side="call" />}
+                      </div>
+                      <div id={detailsId} hidden={!expanded} className="grid grid-cols-2 gap-[12px] border-b border-border bg-card p-[12px]">
+                        {expanded && (
+                          <>
+                            <SideDetail title={p.copy('put').label} row={pair.put} onMetric={onMetric} onAddLeg={onAddLeg} />
+                            <SideDetail title={p.copy('call').label} row={pair.call} onMetric={onMetric} onAddLeg={onAddLeg} />
+                          </>
+                        )}
+                      </div>
+                    </Fragment>
+                  )
+                })}
+                {spot != null && spotIndex === -1 && <SpotLine spot={spot} />}
+              </>
+            )}
+          </section>
+        )
+      })}
     </div>
   )
 }

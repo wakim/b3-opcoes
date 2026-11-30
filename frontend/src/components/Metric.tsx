@@ -117,9 +117,20 @@ export function GlossaryMetric({
 
 /** `inCard`: dentro do cartão de posição a margem inferior é 12 px (era o
   * seletor `.position-card .metric-grid` do legado). */
-export function MetricGrid({ children, inCard = false }: { children: ReactNode; inCard?: boolean }) {
+export function MetricGrid({
+  children,
+  inCard = false,
+  columns = 3,
+}: {
+  children: ReactNode
+  inCard?: boolean
+  columns?: 3 | 4
+}) {
+  const gridColumns = columns === 4
+    ? 'grid-cols-[repeat(2,minmax(0,1fr))] lg:grid-cols-[repeat(4,minmax(0,1fr))]'
+    : 'grid-cols-[repeat(2,minmax(0,1fr))] sm:grid-cols-[repeat(3,minmax(0,1fr))]'
   return (
-    <div className={`${inCard ? 'mb-[12px]' : 'mb-[16px]'} grid grid-cols-[repeat(2,minmax(0,1fr))] gap-[1px] overflow-hidden rounded-[6px] border border-border bg-border sm:grid-cols-[repeat(3,minmax(0,1fr))]`}>
+    <div className={`${inCard ? 'mb-[12px]' : 'mb-[16px]'} grid ${gridColumns} gap-[1px] overflow-hidden rounded-[6px] border border-border bg-border`}>
       {children}
     </div>
   )

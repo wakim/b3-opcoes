@@ -1,0 +1,9 @@
+A pasta precisa existir no repositório porque o Podman não cria pasta de bind mount
+(mesmo motivo do backups/.gitkeep no projeto Imoveis).
+
+Estrutura esperada em runtime:
+
+  data/raw/          arquivos baixados (COTAHIST, OI, curva DI)
+  data/lake/         Parquet particionado por ano
+  data/journal.db    único estado escrito pelo sistema
+  data/ingest_state.json

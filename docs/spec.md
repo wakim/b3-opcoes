@@ -101,7 +101,7 @@ intraday e qualquer preço vivo · OI com mais de 10 dias · fundamentos · not�
 
 Regras do ambiente:
 
-- `./data:/data` é o único bind mount de dado (`B3_DATA_DIR=/data`). `.venv` e `node_modules` vivem em **volumes nomeados** — no bind mount do Windows eles não preservam modo e ficam lentos.
+- O lake vive no volume nomeado `b3o-lake` em `/data` (`B3_DATA_DIR=/data`); só `./data/out` e `./data/bench` são bind (ADR-072). `.venv` e `node_modules` vivem em **volumes nomeados** — no bind mount do Windows eles não preservam modo e ficam lentos.
 - `TZ=America/Sao_Paulo` no container; a data de referência continua vindo do arquivo, nunca do relógio.
 - Porta publicada sempre em `127.0.0.1` no host: quem expõe é o `tailscale serve`.
 - `.env` opcional (`env_file` com `required: false`): `APP_TOKEN`, `B3_DATA_DIR`, `LOG_LEVEL`.

@@ -20,8 +20,12 @@ x-runtime: &runtime-base
     - path: .env
       required: false
   volumes:
-    # único bind mount de dado (ADR-003); o lake sobrevive a `compose down`
-    - ./data:/data
+    # ADR-072: o lake mora no volume nomeado (ext4 da VM), fora do bind 9p do Windows;
+    # só relatórios e brutos de benchmark ficam no host. Sobrevive a `compose down`
+    # (não a `down -v`). Repetido em test/dev/bench: YAML não mescla listas.
+    - b3o-lake:/data
+    - ./data/out:/data/out
+    - ./data/bench:/data/bench
 
 services:
   # Journal transacional F6: PostgreSQL em volume nomeado, sem porta publicada.
@@ -69,7 +73,9 @@ services:
       <<: *runtime-env
       DATABASE_URL: *database-url
     volumes:
-      - ./data:/data
+      - b3o-lake:/data
+      - ./data/out:/data/out
+      - ./data/bench:/data/bench
       # código bind para iteração rápida; .venv vive na imagem, nunca no bind (ADR-003)
       - ./backend/src:/app/src
       - ./backend/scripts:/app/scripts
@@ -94,7 +100,9 @@ services:
     ports:
       - "127.0.0.1:${B3_APP_PORT:-8083}:8080"
     volumes:
-      - ./data:/data
+      - b3o-lake:/data
+      - ./data/out:/data/out
+      - ./data/bench:/data/bench
       - ./backend/src:/app/src
       - ./backend/migrations:/app/migrations
       - ./backend/alembic.ini:/app/alembic.ini
@@ -181,11 +189,14 @@ services:
       app:
         condition: service_started
     volumes:
-      - ./data:/data
+      - b3o-lake:/data
+      - ./data/out:/data/out
+      - ./data/bench:/data/bench
       - ./backend/scripts:/scripts:ro
     command: ["python", "-c", "import playwright; print('bench ok')"]
 
 volumes:
+  b3o-lake:
   b3o-node-modules:
   b3o-postgres:
 

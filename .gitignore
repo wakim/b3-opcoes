@@ -1,6 +1,13 @@
 # dados
-data/
+data/*
 !data/.gitkeep
+# binds do compose (ADR-072): a pasta precisa existir antes do `compose up`
+!data/out/
+data/out/*
+!data/out/.gitkeep
+!data/bench/
+data/bench/*
+!data/bench/.gitkeep
 
 # python
 .venv/
@@ -35,3 +42,8 @@ out/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# ADR-072: re-inclui só o .gitkeep de data/out (a regra out/ acima o pegaria)
+!data/out/
+data/out/*
+!data/out/.gitkeep

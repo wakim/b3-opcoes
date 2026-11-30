@@ -118,7 +118,7 @@ class SmilePoint:
     """Δ por ação com o sinal da ponta (call > 0, put < 0); `None` sem IV."""
 
     flags: tuple[str, ...] = ()
-    """Flags da série vindas do pipeline (`wide_spread`, `american_call_ex_div`, …)."""
+    """Flags da série vindas do pipeline (`wide_spread`, `american_call_itm`, …)."""
 
 
 @dataclass(frozen=True, slots=True)

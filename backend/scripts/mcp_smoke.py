@@ -6,8 +6,9 @@ contra o servidor `app` no ar. O que ele prova, com saída colada:
 1. `tools/list` traz `health`, `screen`, `underlying`, `chain`, `series`, `events`,
    `positions` e `structure_eval`, cada uma com "Use quando" e "Não use para" e sem
    vocabulário preditivo;
-2. `screen` de 19/11 devolve 289/163/126, IV mediana 31,112 e VRP −32,511
-   (n=36, modelo 7; n=34 no 6, 31,146/−32,477 n=36 no modelo 5 e 31,43/−30,66
+2. `screen` de 19/11 devolve 289/163/126, IV mediana 31,404 e VRP −32,511
+   (n=32, modelo 8 — EGIE3/ENEV3/HAPV3/TAEE11 perdem o forward do 2º vencimento
+   pelo mínimo de pares, ADR-070; 31,112/−32,511 n=36 no modelo 7; n=34 no 6, 31,146/−32,477 n=36 no modelo 5 e 31,43/−30,66
    n=35 no modelo 2 — conferidas no Parquet em 29/11/2026), com no máximo 60
    linhas e `truncated` coerente;
 3. `underlying PETR4` traz spot 42,67, IV 31,40 (modelo 6 em diante; 31,43 até o 5),
@@ -154,13 +155,13 @@ def verify_screen(body: dict[str, Any]) -> None:
         json.dumps(summary["by_reason"]),
     )
     check(
-        abs(summary["iv_median"] - 31.111954) < 0.01 and summary["iv_count"] == 36,
-        "screen IV mediana 31,112 (n=36, modelo 7)",
+        abs(summary["iv_median"] - 31.404339) < 0.01 and summary["iv_count"] == 32,
+        "screen IV mediana 31,404 (n=32, modelo 8)",
         f"{summary['iv_median']} n={summary['iv_count']}",
     )
     check(
-        abs(summary["vrp_median"] + 32.510636) < 0.01 and summary["vrp_count"] == 36,
-        "screen VRP mediana −32,511 (n=36, modelo 7)",
+        abs(summary["vrp_median"] + 32.510636) < 0.01 and summary["vrp_count"] == 32,
+        "screen VRP mediana −32,511 (n=32, modelo 8)",
         f"{summary['vrp_median']} n={summary['vrp_count']}",
     )
     check(

@@ -3,9 +3,10 @@
 `s = |Δ| · 1% · F / vega` onde `vega` é R$/ação por **1 ponto** de vol (como
 `vega_brl` em `metrics_series`) e `F` é o forward em R$. O numerador é a
 variação do preço da opção (R$) quando o forward muda 1%; dividida pelo vega por
-ponto, dá **quantos pontos de IV** o resultado move. `|Δ|` é o gravado — o delta
-da série é descontado (`DF·N(d1)`) e o uso aqui é o mesmo da medição do F10
-(`data/out/f10-outliers-2026-11-27/sensitivity.py`).
+ponto, dá **quantos pontos de IV** o resultado move. `|Δ|` é o gravado — desde o
+modelo 8 é o delta de spot (`N(d1)`, ADR-070), e `∂V/∂F = DF·N(d1)`; a medida
+usa o gravado, como na medição do F10 (`data/out/f10-outliers-2026-11-27/sensitivity.py`,
+feita com o delta descontado do modelo 7 — a diferença é o fator `DF`, ~1%).
 
 Série muito dentro do dinheiro tem valor quase todo intrínseco: o vega é pequeno
 diante do delta e qualquer discordância de forward vira dezenas de pontos de IV.

@@ -1,31 +1,33 @@
-"""Gregas de Black-76 em unidade interpretável (F1.4, spec §5.4/§6.0) — PURO.
+"""Gregas de opção de ação em unidade interpretável (F1.4, spec §5.4/§6.0) — PURO.
 
-Com `V` = preço Black-76, `φ`/`N` = densidade/CDF normal padrão, `d1`, `d2` como em
-`iv.py` e `DF = e^{−rT}` (a taxa contínua sai do próprio DF: `r = −ln(DF)/T`, a mesma
-que o `DF` da curva implica — não se passa taxa por fora):
+O preço é Black-76 sobre o forward da paridade (`iv.py`), mas as gregas são as
+de **opção de ação**: derivadas com o **spot fixo** e o provento esperado fixo
+em valor presente (`D`, ADR-062), não com o forward fixo (ADR-070, modelo 8).
+Com `F = (S − D)/DF` vale `∂F/∂S = 1/DF`, `∂F/∂T|S = r·F` e `∂F/∂r|S = T·F`; daí
+(`φ`/`N` = densidade/CDF normal, `d1`, `d2` como em `iv.py`, `r = −ln(DF)/T`):
 
-    delta_call = DF·N(d1)                  delta_put = −DF·N(−d1)
-    gamma      = DF·φ(d1) / (F·σ·√T)       (= ∂²V/∂F²; F é o proxy do spot da Onda D)
-    vega       = DF·F·φ(d1)·√T             (∂V/∂σ, por 1.00 de σ)
-    theta      = r·V − DF·F·φ(d1)·σ/(2√T)  (= −∂V/∂T, anual)
-    rho        = −T·V                      (= ∂V/∂r, com F fixo)
+    delta_call = N(d1)                       delta_put = −N(−d1)
+    gamma      = φ(d1) / (DF·F·σ·√T)         (= ∂²V/∂S²)
+    vega       = DF·F·φ(d1)·√T               (∂V/∂σ, por 1.00 de σ)
+    theta_call = −DF·F·φ(d1)·σ/(2√T) − r·K·DF·N(d2)    (= −∂V/∂T, anual)
+    theta_put  = −DF·F·φ(d1)·σ/(2√T) + r·K·DF·N(−d2)
+    rho_call   =  T·K·DF·N(d2)           rho_put = −T·K·DF·N(−d2)   (= ∂V/∂r)
 
-As duas identidades usadas acima são exatas no Black-76: `F·φ(d1) = K·φ(d2)` (daí o
-termo único de theta/vega) e `∂d1/∂T = ∂d2/∂T + σ/(2√T)`. Fonte da forma fechada:
-Black (1976); a mesma tabela em Haug (2007), cap. "Black-76" — e o teste confere cada
-grega contra **diferença finita independente**, não contra a fórmula.
+Sem provento (`D = 0`) é exatamente Black-Scholes. Até o modelo 7 as gregas eram
+as do Black-76 com `F` fixo (`DF·N(d1)`, `ρ = −T·V`): rho de call **negativo** e
+theta de call 20–70% menor que o de mercado (medido em 27/11/2026, ADR-070).
 
-Unidades (contrato Onda D §1, `docs/glossario.md`):
-- `delta`: por ação, adimensional, call `+`, put `−`;
-- `gamma`: variação de delta por unidade de `F`, na moeda de `F` (se `F` é centavos,
-  γ sai "por centavo"); a fronteira em `metrics/series.py` multiplica por 100 para
-  gravar a variação do delta por ação para cada R$1 de variação de F/forward;
-- `theta_brl`: R$ (ou ¢, a moeda de `F`) **por dia útil** — Θ anual ÷ 252,
-  por ação (÷ `quote_factor`, porque `preço por ação = preço ÷ FATCOT`);
+Unidades (contrato Onda D §1, `docs/glossario.md`), todas **por ação** e na moeda
+de `F`/`K` (o chamador já passa o preço por ação — `close ÷ FATCOT` —, então
+nenhuma grega divide pelo `quote_factor` de novo; até o modelo 7 dividia, e as
+séries com FATCOT 100 saíam 100× menores):
+- `delta`: adimensional, call `+`, put `−`;
+- `gamma`: variação de delta por unidade de spot, na moeda de `F` (se `F` é
+  centavos, γ sai "por centavo"; `metrics/series.py` multiplica por 100);
+- `theta_brl`: **por dia útil** — Θ anual ÷ 252;
 - `theta_pct`: % do prêmio **por dia útil** (`theta_brl / prêmio × 100`);
-- `vega_brl`: R$ por ação por **1 ponto** de vol (σ 25% → 26%: derivada × 0,01),
-  já dividido pelo `quote_factor`;
-- `rho`: R$ por ação por **1 ponto percentual** de taxa (derivada × 0,01), ÷ `quote_factor`.
+- `vega_brl`: por **1 ponto** de vol (σ 25% → 26%: derivada × 0,01);
+- `rho`: por **1 ponto percentual** da taxa contínua (derivada × 0,01).
 
 `t == 0` não tem grega definida (delta é degrau, gamma é infinito): levanta `ValueError`
 — na prática a IV dessa série é `None` (`iv_expired`) e a linha não chega aqui.
@@ -51,20 +53,20 @@ class Greeks:
     """Por ação; call `+`, put `−` (nunca `|delta|`)."""
 
     gamma: float
-    """∂²V/∂F² por ação, na moeda de `F` (se `F` é centavos, γ é por centavo;
+    """∂²V/∂S² por ação, na moeda de `F` (se `F` é centavos, γ é por centavo;
     a fronteira de métricas converte centavo→por real multiplicando por 100)."""
 
     theta_brl: float
-    """Θ por **dia útil**, por ação, na moeda de `F` (÷ `quote_factor`)."""
+    """Θ por **dia útil**, por ação, na moeda de `F` (spot fixo)."""
 
     theta_pct: float | None
     """Θ em % do prêmio por dia útil; `None` quando o prêmio é `<= 0` (não há % de zero)."""
 
     vega_brl: float
-    """ν por ação por **1 ponto** de vol, na moeda de `F` (÷ `quote_factor`)."""
+    """ν por ação por **1 ponto** de vol, na moeda de `F`."""
 
     rho: float
-    """ρ por ação por **1 ponto percentual** de taxa, na moeda de `F` (÷ `quote_factor`)."""
+    """ρ por ação por **1 ponto percentual** de taxa contínua, na moeda de `F` (spot fixo)."""
 
 
 def greeks_black76(
@@ -74,43 +76,40 @@ def greeks_black76(
     t: float,
     df: float,
     sigma: float,
-    *,
-    quote_factor: int = 1,
 ) -> Greeks:
-    """Gregas de uma call (`kind="C"`) ou put (`kind="P"`) europeia sobre o forward.
+    """Gregas (spot fixo) de uma call (`kind="C"`) ou put (`kind="P"`) europeia.
 
-    `quote_factor` é o `FATCOT` da série (1 na maioria, 100 em parte das opções):
-    as gregas de preço (`theta_brl`, `vega_brl`, `rho`) saem por ação dividindo por
-    ele; `delta` é adimensional e `gamma` fica na unidade de `F`.
+    `F`, `K` e o preço implícito são **por ação** (o `close ÷ FATCOT` já foi feito
+    pelo chamador); o resultado também é por ação, na moeda de `F`.
     """
-    _validate(kind, F, K, t, df, sigma, quote_factor)
+    _validate(kind, F, K, t, df, sigma)
 
     sqrt_t = math.sqrt(t)
     vol_t = sigma * sqrt_t
-    log_moneyness = math.log(F / K)
-    d1 = (log_moneyness + 0.5 * vol_t * vol_t) / vol_t
+    d1 = (math.log(F / K) + 0.5 * vol_t * vol_t) / vol_t
     d2 = d1 - vol_t
-    cdf_d1 = norm_cdf(d1)
-    cdf_d2 = norm_cdf(d2)
     pdf_d1 = norm_pdf(d1)
     discounted_forward = df * F
-    decay = discounted_forward * pdf_d1 * sigma / (2.0 * sqrt_t)  # −∂[DF·F·(termo)]/∂T
+    discounted_strike = df * K
+    decay = discounted_forward * pdf_d1 * sigma / (2.0 * sqrt_t)
     rate = -math.log(df) / t  # taxa contínua implicada pelo próprio DF
 
     if kind == "C":
-        price = df * (F * cdf_d1 - K * cdf_d2)
-        delta = df * cdf_d1
+        price = discounted_forward * norm_cdf(d1) - discounted_strike * norm_cdf(d2)
+        delta = norm_cdf(d1)
+        theta_annual = -decay - rate * discounted_strike * norm_cdf(d2)
+        rho_unit = t * discounted_strike * norm_cdf(d2)
     else:
-        price = df * (K * norm_cdf(-d2) - F * norm_cdf(-d1))
-        delta = -df * norm_cdf(-d1)
+        price = discounted_strike * norm_cdf(-d2) - discounted_forward * norm_cdf(-d1)
+        delta = -norm_cdf(-d1)
+        theta_annual = -decay + rate * discounted_strike * norm_cdf(-d2)
+        rho_unit = -t * discounted_strike * norm_cdf(-d2)
 
-    theta_annual = rate * price - decay
-    factor = float(quote_factor)
-    theta_brl = theta_annual / SESSIONS_PER_YEAR / factor
-    vega_brl = discounted_forward * pdf_d1 * sqrt_t * 0.01 / factor
-    rho = -t * price * 0.01 / factor
-    gamma = discounted_forward * pdf_d1 / (F * F * vol_t)
-    theta_pct = (theta_annual / SESSIONS_PER_YEAR / price) * 100.0 if price > 0.0 else None
+    theta_brl = theta_annual / SESSIONS_PER_YEAR
+    vega_brl = discounted_forward * pdf_d1 * sqrt_t * 0.01
+    rho = rho_unit * 0.01
+    gamma = pdf_d1 / (discounted_forward * vol_t)
+    theta_pct = (theta_brl / price) * 100.0 if price > 0.0 else None
 
     return Greeks(
         delta=delta,
@@ -129,7 +128,6 @@ def _validate(
     t: float,
     df: float,
     sigma: float,
-    quote_factor: int,
 ) -> None:
     """Entradas válidas e domínio em que a grega existe (t > 0, σ > 0)."""
     if kind not in ("C", "P"):
@@ -144,5 +142,3 @@ def _validate(
         raise ValueError(f"gregas não existem em t={t} (vencimento no fechamento: só intrínseco)")
     if sigma <= 0.0:
         raise ValueError(f"gregas não existem em sigma={sigma}")
-    if quote_factor <= 0:
-        raise ValueError(f"quote_factor precisa ser positivo: {quote_factor}")

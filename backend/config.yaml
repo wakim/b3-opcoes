@@ -25,7 +25,7 @@ log_level: INFO
 # taxa efetiva). Ver ADR-065.
 # v7 (29/11/2026): teto de carry do forward acima da curva +5% → +6% a.a. (medido:
 # o excesso positivo é ruído transitório, sem quebra em 5). Ver ADR-066.
-model_version: 7
+model_version: 8
 
 # Fonte do COTAHIST (medido em 22/11/2026 — ver AGENTS.md):
 # o padrão antigo arquivos.b3.com.br/dados/pregao/cotahist/ está morto (404);

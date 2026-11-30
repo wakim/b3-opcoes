@@ -168,9 +168,9 @@ Uma linha por `(refdate, underlying, maturity)`: `t` (du/252), `forward` (centav
 
 ### 5.4 `core.metrics_series`
 
-`iv`, `delta`, `gamma`, `theta_brl`, `theta_pct`, `vega_brl`, `rho`, `iv_pct_252`, `flags[]` (`wide_spread`, `no_trade_5d`, `bfly_negative`, `sparse_chain`, `one_sided`, `iv_extrapolated`, `scale_event`, `american_call_ex_div`).
+`iv`, `delta`, `gamma`, `theta_brl`, `theta_pct`, `vega_brl`, `rho`, `iv_pct_252`, `flags[]` (`wide_spread`, `no_trade_5d`, `bfly_negative`, `sparse_chain`, `one_sided`, `iv_extrapolated`, `scale_event`, `american_call_itm`).
 
-`american_call_ex_div`: call americana ITM com ex-dividendo antes do vencimento — a IV por Black-76 está contaminada pelo valor do exercício antecipado e a série fica fora do smile.
+`american_call_itm`: call americana com Δ > 0,85 — a IV por modelo europeu pode estar contaminada pelo valor do exercício antecipado e a série fica fora do smile. Até o modelo 7 a regra era `american_call_ex_div` (ITM **e** provento até o vencimento), mas o provento futuro só existe no lake depois da data ex: era look-ahead no backfill (ADR-070).
 
 ### 5.5 Insumos externos e auxiliares
 
@@ -214,7 +214,7 @@ Forward = strike de cruzamento (`C = P`, interpolado). Sem cruzamento na grade �
 Black-76 sobre `(F, K, T, DF, σ)`, inversão por Brent em `[1e-4, 5]`.
 *Sanidade:* recomputar com `r ± 100 bp`; `max|ΔIV| < 0,25`.
 
-O gamma publicado é `∂Δ/∂F` por ação para **R$1 de variação de `F`** (proxy do spot). `greeks_black76` recebe `F` em centavos e devolve gamma por centavo; a fronteira em `metrics/series.py` grava `gamma = greeks.gamma * 100.0` (ADR-052). `theta_brl`/`vega_brl`/`rho` saem na moeda de `F` e continuam **divididos por 100** para virar reais por ação; `theta_pct` é adimensional e não muda.
+As gregas são de **opção de ação, com spot fixo** (ADR-070, modelo 8): o preço é Black-76 sobre o forward da paridade, e o provento esperado entra fixo em valor presente (`F = (S − D)/DF`). Daí `Δ = N(d1)` / `−N(−d1)`, `Γ = φ(d1)/(DF·F·σ√T)`, `ν = DF·F·φ(d1)·√T`, `Θ = −DF·F·φ(d1)·σ/(2√T) ∓ r·K·DF·N(±d2)` e `ρ = ±T·K·DF·N(±d2)`, com `r = −ln(DF)/T` (contínua). Até o modelo 7 eram as de forward fixo (`DF·N(d1)`, `ρ = −T·V`). O gamma publicado é `∂Δ/∂S` por ação para **R$1 de variação do papel**: `greeks_black76` recebe `F` em centavos e devolve gamma por centavo; a fronteira em `metrics/series.py` grava `gamma = greeks.gamma * 100.0` (ADR-052). `theta_brl`/`vega_brl`/`rho` saem na moeda de `F` e são **divididos por 100** para virar reais por ação; o preço já entra por ação (`close ÷ FATCOT`), então nenhuma grega divide pelo `quote_factor` de novo (até o modelo 7 dividia: 100× menor nas séries de FATCOT 100). `theta_pct` é adimensional.
 
 ### 6.4 ATM 30d
 Por vencimento: IV no strike `K = F` por interpolação de variância total `w = σ²T` em `log(K/F)`.

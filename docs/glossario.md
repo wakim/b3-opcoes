@@ -80,7 +80,7 @@ O gráfico "Fechamento do papel" mostra esse número pregão a pregão. Desdobra
 
 **No painel** — `Δ −0,41`: se a ação cair R$ 1,00, o prêmio sobe ~R$ 0,41 (na primeira ordem).
 
-**Convenção** — o delta do painel é o do Black-76 **descontado**: `DF·N(d1)` na call e `−DF·N(−d1)` na put, com `DF` da curva DI. Alguns sites mostram só `N(d1)`, com o forward `spot·e^(rT)` e sem provento; a diferença de `DF` (~1% em 20 pregões) e de forward aparece no segundo ou terceiro decimal. Veja **Convenções e comparação com outros sites**.
+**Convenção** — o delta do painel é a sensibilidade ao **preço do papel**: `N(d1)` na call e `−N(−d1)` na put, com `d1` calculado sobre o forward da paridade (que já embute o provento esperado). Até o modelo 7 o painel mostrava o delta em relação ao forward, `DF·N(d1)`, ~1% menor em 20 pregões e ~10% menor em um ano (ADR-070). Veja **Convenções e comparação com outros sites**.
 
 ## Prêmio líquido de uma estrutura
 
@@ -390,7 +390,7 @@ O gráfico "Fechamento do papel" mostra esse número pregão a pregão. Desdobra
 
 **No painel** — `Θ R$ 0,008 · −0,56%/dia`: em 10 dias úteis, ~5,5% do prêmio evapora se nada mais mudar. E o decaimento **acelera** na última semana.
 
-**Convenção** — o theta do painel é **por dia útil** (Θ anual ÷ 252). Calculadoras que usam **dia corrido** (a B3Lab divide por 365) mostram um número menor para a mesma opção: para comparar, multiplique o nosso por 252/365 (≈ 0,69). Veja **Convenções e comparação com outros sites**.
+**Convenção** — o theta do painel é **por dia útil** (Θ anual ÷ 252), com o **preço do papel parado** (inclui o custo de carregar a posição até o vencimento: `Θ = −DF·F·φ(d1)·σ/(2√T) − r·K·DF·N(d2)` na call). Até o modelo 7 o forward ficava parado, e o theta de call saía 20–70% menor que o de mercado (ADR-070). Calculadoras que usam **dia corrido** (a B3Lab divide por 365) mostram um número menor para a mesma opção: para comparar, multiplique o nosso por 252/365 (≈ 0,69). Veja **Convenções e comparação com outros sites**.
 
 ## Vega
 
@@ -402,11 +402,19 @@ O gráfico "Fechamento do papel" mostra esse número pregão a pregão. Desdobra
 
 ## Gamma
 
-**O que é** — a taxa de variação do delta para cada **R$1 de variação do forward** (proxy do spot), por ação. É o que faz a posição "acelerar" quando o papel se aproxima do strike.
+**O que é** — a taxa de variação do delta para cada **R$1 de variação do papel**, por ação (`φ(d1)/(DF·F·σ√T)`, ADR-070; até o modelo 7 era por R$1 de forward). É o que faz a posição "acelerar" quando o papel se aproxima do strike.
 
-**Erro comum** — ignorar gamma no vencimento. Perto do vencimento, ATM, o delta deixa de ser estável: ele vira 0 ou 1 em horas. Posição vendida ATM na semana do vencimento é a forma mais rápida de perder o controle. Confundir gamma por centavo com gamma por real também erra por 100×: o painel usa gamma **por R$1 de forward**, nunca por centavo.
+**Erro comum** — ignorar gamma no vencimento. Perto do vencimento, ATM, o delta deixa de ser estável: ele vira 0 ou 1 em horas. Posição vendida ATM na semana do vencimento é a forma mais rápida de perder o controle. Confundir gamma por centavo com gamma por real também erra por 100×: o painel usa gamma **por R$1 do papel**, nunca por centavo.
 
 **No painel** — gamma máximo no strike ATM; cresce à medida que o vencimento chega.
+
+## Rho
+
+**O que é** — quanto o prêmio muda, por ação, para cada **1 ponto percentual** a mais na taxa de juro (contínua), com o preço do papel e o provento esperado parados: `ρ = T·K·DF·N(d2)` na call e `−T·K·DF·N(−d2)` na put.
+
+**Erro comum** — esperar rho negativo em call. Juro maior encarece o forward da ação, então a call **ganha** e a put **perde**. Até o modelo 7 o campo era o rho do Black-76 com forward fixo (`−T·V`), negativo nas calls (ADR-070).
+
+**No MCP/API** — campo `rho` da série, em R$ por ação; é pequeno perto do vencimento e cresce com o prazo.
 
 ## Forward implícito
 
@@ -428,7 +436,7 @@ O gráfico "Fechamento do papel" mostra esse número pregão a pregão. Desdobra
 
 **No painel** — medido em 27/11/2026 contra OBM e opcoes.net: com `s > 5` houve 9,1% de IV divergente além de 5 pontos no OBM (18 de 198) contra 0,4% nas demais (2 de 521); no opcoes.net, 33,1% (59/178) contra 2,1% (11/520). PETRM654 (put, venc. 15/01/2027, K/S 1,51): `s = 8,21` com IV 108,5%; PETR4 18/12 no dinheiro: `s ≈ 5` (T ≈ 20/252).
 
-**Como é calculada** — na leitura, nunca gravada: `|Δ|` e `vega_brl` de `metrics_series` (o Δ é o descontado, `DF·N(d1)`) e `F` do `metrics_term` do vencimento. Sem forward gravado, usa o **fechamento do papel** com a flag `sensitivity_spot_fallback`; sem Δ ou vega positivo, fica `null` com `sensitivity_unavailable`. É uma medida descritiva de confiança na IV: não diz se a opção está cara ou barata.
+**Como é calculada** — na leitura, nunca gravada: `|Δ|` e `vega_brl` de `metrics_series` (o Δ de spot, `N(d1)`, desde o modelo 8) e `F` do `metrics_term` do vencimento. Sem forward gravado, usa o **fechamento do papel** com a flag `sensitivity_spot_fallback`; sem Δ ou vega positivo, fica `null` com `sensitivity_unavailable`. É uma medida descritiva de confiança na IV: não diz se a opção está cara ou barata.
 
 ## IV no padrão dos sites
 
@@ -448,7 +456,7 @@ O gráfico "Fechamento do papel" mostra esse número pregão a pregão. Desdobra
 
 **Theta** — no painel, por **dia útil** (Θ anual ÷ 252); na B3Lab, por **dia corrido** (Θ ÷ 365). Para comparar: nosso × 252/365.
 
-**Delta** — no painel, **descontado**: `DF·N(d1)` (Black-76). No OBM, `N(d1)` com forward `spot·e^(rT)`, sem provento. A diferença de `DF` e de forward é pequena perto do dinheiro.
+**Delta, theta, gamma e rho** — no painel, de **spot fixo** (como os sites): `Δ = N(d1)`. A diferença para o OBM é só o forward: o nosso vem da paridade (com provento), o dele é `spot·e^(rT)`. Até o modelo 7 o painel usava as gregas de forward fixo — delta `DF·N(d1)`, theta sem o custo de carregamento e **rho de call negativo** (ADR-070).
 
 **Skew 25Δ** — no painel, `rr25 = IV(call 25Δ) − IV(put 25Δ)`. No OBM, `IV(put 25Δ) − IV(put 50Δ)`. Não são a mesma medida.
 
@@ -498,9 +506,9 @@ O gráfico "Fechamento do papel" mostra esse número pregão a pregão. Desdobra
 
 **O que é** — a opção **americana** pode ser exercida a qualquer momento até o vencimento; a **europeia**, só no vencimento. Na B3 o estilo é definido por série: no nome do papel, `PETRE` indica europeia e `PETR`, americana.
 
-**Erro comum** — supor que todas as opções de ação são do mesmo estilo. Na B3, **todas as puts de ação são europeias**, e as calls existem nos dois estilos — em 2026, cerca de dois terços das séries de call eram americanas. Numa call americana ITM com ex-dividendo antes do vencimento, o exercício antecipado tem valor, e a IV calculada por modelo europeu sai contaminada.
+**Erro comum** — supor que todas as opções de ação são do mesmo estilo. Na B3, **todas as puts de ação são europeias**, e as calls existem nos dois estilos — em 2026, cerca de dois terços das séries de call eram americanas. Numa call americana bem dentro do dinheiro, o exercício antecipado pode ter valor (antes de provento), e a IV calculada por modelo europeu sai contaminada.
 
-**No painel** — essas séries recebem a flag `american_call_ex_div` e ficam fora do smile e do forward.
+**No painel** — call americana com Δ > 0,85 recebe a flag `american_call_itm` e fica fora do smile; call americana dentro do dinheiro também não entra no forward. A regra não olha provento futuro: o calendário de proventos só conhece o passado, e usar a data ex que ainda não aconteceu deixaria o histórico diferente da sessão do dia (ADR-070; até o modelo 7 a flag era `american_call_ex_div`).
 
 ---
 

@@ -18,11 +18,12 @@ Unidades
 --------
 `strike`, `mid` e preços em **centavos por ação**; IV em **% a.a.**; o `iv.py`
 devolve fração e a conversão `×100` mora aqui. `theta_brl`/`vega_brl`/`rho` saem
-de `greeks.greeks_black76` na moeda de `F` (centavos) e são **divididos por 100**
-para virar R$ por ação — o nome do campo no contrato diz R$; o `/quote_factor` já
-é feito pela grega. `gamma` é a exceção: como é ∂Δ/∂F, converter `F` de centavos
-para R$ exige **multiplicar por 100** (γ por centavo → γ por R$ de variação do
-forward, isto é, a variação do delta por ação para cada R$1 de variação de F/forward).
+de `greeks.greeks_black76` na moeda de `F` (centavos por ação: o preço já entra
+como `close ÷ quote_factor`, e nenhuma grega divide pelo fator de novo — ADR-070)
+e são **divididos por 100** para virar R$ por ação. `gamma` é a exceção: como é
+∂Δ/∂S, converter de centavos para R$ exige **multiplicar por 100** (γ por centavo
+→ variação do delta por ação para cada R$1 de variação do papel). As gregas são de
+spot fixo (ADR-070, modelo 8), não de forward fixo.
 
 Smile por strike (contrato §4.5 passo 6)
 ---------------------------------------
@@ -30,14 +31,14 @@ Uma linha por strike: a IV é a **média** das IVs válidas de call e put do mes
 strike (paridade manda que sejam iguais; a média divide o ruído de tick) e o `Δ`
 do ponto é o da perna **OTM** (call acima do forward, put abaixo; nunca a média
 de Δ de call com Δ de put, que se anula). Perna sem IV (intrínseco, preço fora de
-faixa, `leg_mismatch`, `american_call_ex_div`) fica fora da média; strike sem
+faixa, `leg_mismatch`, `american_call_itm`) fica fora da média; strike sem
 nenhuma perna válida fica fora do smile.
 """
 
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Collection, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import date
 
@@ -52,7 +53,7 @@ SPREAD_MAX_PCT = 10.0
 """Spread máximo, em % do mid (`(ask − bid) / mid × 100`), para a série ser líquida."""
 
 AMERICAN_CALL_DELTA = 0.85
-"""Δ acima disto marca a call americana ITM (contrato §4.5 passo 7)."""
+"""Δ acima disto marca a call americana ITM, que sai do smile (ADR-070)."""
 
 FLAG_ZERO_STRIKE = "zero_strike"
 """Linha de opção com `strike <= 0` (órfã de ajuste de grade do IBOV, AGENTS)."""
@@ -87,8 +88,15 @@ FLAG_NO_FORWARD = "no_forward"
 FLAG_FORWARD_OUTLIER = "forward_outlier"
 """Forward rejeitado pela sanidade de carry: `|ln(F/S)/T − r| > 5% a.a.`."""
 
-FLAG_AMERICAN_CALL_EX_DIV = "american_call_ex_div"
-"""Call americana ITM com ex-dividendo antes do vencimento: fora do smile."""
+FLAG_AMERICAN_CALL_ITM = "american_call_itm"
+"""Call americana com Δ > 0,85: fora do smile (ADR-070).
+
+Até o modelo 7 a regra era "ITM **e** provento entre a sessão e o vencimento"
+(`american_call_ex_div`), mas o provento futuro só existe no lake depois que
+acontece: o backfill excluía a série e a sessão do dia nunca (look-ahead). Sem
+calendário de proventos futuros, a regra honesta é a mesma nas duas pontas: toda
+call americana bem dentro do dinheiro sai, porque o prêmio de exercício antecipado
+pode estar no preço. A put europeia do mesmo strike continua no smile."""
 
 FLAG_SCALE_EVENT = "scale_event"
 """Evento de escala (desdobramento/grupamento) do papel na sessão."""
@@ -156,7 +164,7 @@ class EvaluatedQuote:
             return False
         excluded = {
             FLAG_LEG_MISMATCH,
-            FLAG_AMERICAN_CALL_EX_DIV,
+            FLAG_AMERICAN_CALL_ITM,
             FLAG_INCONSISTENT,
         }
         return not (excluded & set(self.flags))
@@ -271,7 +279,6 @@ def evaluate_quote(
     forward: float | None,
     df: float | None,
     lake_last: date,
-    dividend_dates: Collection[date],
     scale_event: bool,
     trades_5d: int,
     extra_flags: Sequence[str] = (),
@@ -330,10 +337,9 @@ def evaluate_quote(
                 quote.t,
                 df,
                 sigma,
-                quote_factor=quote.quote_factor,
             )
-            if _american_call_ex_div(quote, greeks, dividend_dates):
-                flags.append(FLAG_AMERICAN_CALL_EX_DIV)
+            if _american_call_itm(quote, greeks):
+                flags.append(FLAG_AMERICAN_CALL_ITM)
 
     liquid = is_liquid_series(quote, spread, trades_5d)
     return EvaluatedQuote(
@@ -348,15 +354,9 @@ def evaluate_quote(
     )
 
 
-def _american_call_ex_div(
-    quote: OptionQuote,
-    greeks: Greeks,
-    dividend_dates: Collection[date],
-) -> bool:
-    """Call `A` com Δ > 0,85 e provento entre hoje e o vencimento (spec §5.4/§6.2)."""
-    if quote.side != "C" or quote.style != "A" or greeks.delta <= AMERICAN_CALL_DELTA:
-        return False
-    return any(quote.refdate <= day <= quote.maturity for day in dividend_dates)
+def _american_call_itm(quote: OptionQuote, greeks: Greeks) -> bool:
+    """Call `A` com Δ > 0,85 (ADR-070) — sem olhar provento futuro."""
+    return quote.side == "C" and quote.style == "A" and greeks.delta > AMERICAN_CALL_DELTA
 
 
 def build_strike_smile(
@@ -453,9 +453,9 @@ def series_metrics(
         quote_factor=quote.quote_factor,
         iv=evaluated.iv_pct,
         delta=None if greeks is None else greeks.delta,
-        # γ é ∂Δ/∂F: F entra em centavos, então γ sai "por centavo". Multiplicar
+        # γ é ∂Δ/∂S: F entra em centavos, então γ sai "por centavo". Multiplicar
         # por 100 converte para variação do delta por ação para cada R$1 de
-        # variação de F/forward.
+        # variação do papel.
         gamma=None if greeks is None else greeks.gamma * 100.0,
         theta_brl=None if greeks is None else greeks.theta_brl / 100.0,
         theta_pct=None if greeks is None else greeks.theta_pct,
@@ -469,7 +469,7 @@ def series_metrics(
 
 
 __all__ = [
-    "FLAG_AMERICAN_CALL_EX_DIV",
+    "FLAG_AMERICAN_CALL_ITM",
     "FLAG_BFLY_NEGATIVE",
     "FLAG_CALENDAR_VIOLATION",
     "FLAG_FORWARD_OUTLIER",

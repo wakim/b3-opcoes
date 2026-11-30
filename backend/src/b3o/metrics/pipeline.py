@@ -815,8 +815,8 @@ class _Context:
         outlier_maturities: set[date] = set()
         for maturity in maturities:
             forward_methods[maturity] = "none"
-            pairs = self._parity_chain(group, maturity, spot, dividends, refdate)
-            usable = _usable_pairs(pairs)
+            pairs = self._parity_chain(group, maturity)
+            usable = _usable_pairs(pairs, spot)
             if len(usable) < MIN_FORWARD_PAIRS:
                 # Cruzamento com 2 pontos é ruído: sem corroboração, sem forward.
                 forwards[maturity] = None
@@ -884,7 +884,6 @@ class _Context:
                     forward=forwards[option.maturity],
                     df=df_by_maturity[option.maturity],
                     lake_last=self.lake_last,
-                    dividend_dates=dividends,
                     scale_event=scale_today,
                     trades_5d=trades_5d.get(option.ticker, 0),
                     extra_flags=extra,
@@ -1156,11 +1155,14 @@ class _Context:
         self,
         group: Sequence[OptionDay],
         maturity: date,
-        spot: float,
-        dividends: Sequence[date],
-        refdate: date,
     ) -> list[ParityQuote]:
-        """Pares call/put do vencimento em centavos por ação (ADR-017: o `close`)."""
+        """Pares call/put do vencimento em centavos por ação (ADR-017: o `close`).
+
+        `call_ex_div` fica sempre `False` (ADR-070): o provento futuro só aparece no
+        lake depois da data ex, então olhar "provento até o vencimento" era
+        look-ahead no backfill. A call americana ITM já sai pelo `forward.py`
+        (`strike <= spot`), com ou sem provento; a OTM entra nas duas pontas.
+        """
         calls: dict[int, tuple[tuple[int, int, str], OptionDay]] = {}
         puts: dict[int, tuple[tuple[int, int, str], OptionDay]] = {}
         for option in group:
@@ -1177,11 +1179,6 @@ class _Context:
         for strike in sorted(set(calls) & set(puts)):
             call = calls[strike][1]
             put = puts[strike][1]
-            ex_div = (
-                call.style == "A"
-                and strike < spot
-                and any(refdate <= day <= maturity for day in dividends)
-            )
             pairs.append(
                 ParityQuote(
                     strike=strike,
@@ -1189,7 +1186,6 @@ class _Context:
                     put_mid=put.close / put.quote_factor,
                     call_style=call.style,
                     put_style=put.style,
-                    call_ex_div=ex_div,
                 )
             )
         return pairs
@@ -1277,19 +1273,21 @@ def _push_optional(bucket: deque[float], value: object) -> None:
         bucket.append(number)
 
 
-def _usable_pairs(pairs: Sequence[ParityQuote]) -> list[ParityQuote]:
-    """Pares que a paridade aceita (mesmo filtro de estilo do `forward.py`).
+def _usable_pairs(pairs: Sequence[ParityQuote], spot: float) -> list[ParityQuote]:
+    """Pares que a paridade aceita (mesmo filtro do `forward.py`).
 
     Put `E` (as puts da B3 são todas europeias), estilo conhecido e call
-    americana só sem ex-dividendo. O cruzamento de 2 pontos só é aceito com
-    **3 pares utilizáveis** na cadeia como corroboração.
+    americana só OTM (`strike > spot`, a mesma referência `F₀` do `forward.py`;
+    ADR-070 — até o modelo 7 a americana ITM contava aqui quando não havia
+    provento **futuro** no lake, o que era look-ahead). O cruzamento de 2 pontos
+    só é aceito com **3 pares utilizáveis** na cadeia como corroboração.
     """
     return [
         pair
         for pair in pairs
         if pair.put_style == "E"
         and pair.call_style is not None
-        and not (pair.call_style == "A" and pair.call_ex_div)
+        and not (pair.call_style == "A" and pair.strike <= spot)
     ]
 
 

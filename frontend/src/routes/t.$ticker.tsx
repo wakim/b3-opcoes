@@ -16,8 +16,18 @@ import { StructureBuilder, type BuilderLeg } from '../components/StructureBuilde
 import { ScreenTable } from '../components/ScreenTable'
 import type { ModalTarget, OpenMetric } from '../components/metricKeys'
 import { usePresentation } from '../lib/presentation'
-import { useLanguage } from '../lib/language'
+import { ChevronDown, ChevronLeft, ChevronRight } from 'lucide-react'
 import { Button } from '../components/ui/button'
+import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectLabel,
+  SelectSeparator,
+  SelectTrigger,
+  SelectValue,
+} from '../components/ui/select'
 import { ToggleGroup, ToggleGroupItem } from '../components/ui/toggle-group'
 import {
   TableBody,
@@ -288,7 +298,7 @@ function TickerPage() {
       >
         {p.copy('screen', 'options_block_title').label}
       </h2>
-      <MaturityChips term={term} active={activeMaturity} onPick={setPickedMaturity} />
+      <MaturitySelect term={term} active={activeMaturity} onPick={setPickedMaturity} />
       <div className="my-[10px] flex flex-wrap items-center gap-[16px]">
         <label className="flex min-h-[44px] cursor-pointer items-center gap-[8px] text-[calc(12.5px*var(--font-scale))] text-[color:var(--text-2)] lg:text-label">
           <input
@@ -438,7 +448,7 @@ function TickerPage() {
   )
 }
 
-function MaturityChips({
+function MaturitySelect({
   term,
   active,
   onPick,
@@ -448,49 +458,131 @@ function MaturityChips({
   onPick: (maturity: string) => void
 }) {
   const p = usePresentation()
-  const { mode } = useLanguage()
-  const [showAll, setShowAll] = useState(false)
-  const visible = showAll ? term : term.filter((point) => point.iv_atm != null || point.maturity === active)
-  const withoutIv = term.filter((point) => point.iv_atm == null).length
-  const chipClass = 'min-h-[44px] min-w-[92px] flex-none rounded-[4px] border border-border bg-card px-[10px] py-[6px] text-left aria-pressed:border-primary aria-pressed:bg-muted focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-[-2px] focus-visible:outline-primary'
+  const selectedPoint = term.find((point) => point.maturity === active) ?? term[0]
+  if (!selectedPoint) return null
+
+  const selected = selectedPoint.maturity
+  const selectedIndex = term.findIndex((point) => point.maturity === selected)
+  const withIv = term.filter((point) => point.iv_atm != null)
+  const withoutIv = term.filter((point) => point.iv_atm == null)
+  const optionLabel = (point: Term) => point.iv_atm != null
+    ? p.copy('screen', 'maturity_option_iv', {
+        maturity: dateBr(point.maturity),
+        iv: fmt(point.iv_atm, 1),
+        liquid: point.n_liquid_strikes,
+      }).label
+    : p.copy('screen', 'maturity_option_no_iv', {
+        maturity: dateBr(point.maturity),
+        liquid: point.n_liquid_strikes,
+      }).label
+  const move = (offset: -1 | 1) => {
+    const point = term[selectedIndex + offset]
+    if (point) onPick(point.maturity)
+  }
+  const summary = [
+    dateBr(selectedPoint.maturity),
+    selectedPoint.iv_atm != null
+      ? p.copy('screen', 'term_atm_iv', { value: fmt(selectedPoint.iv_atm, 1) }).label
+      : p.copy('chart', 'no_iv').label,
+    p.copy('screen', 'maturity_liquid_count', { count: selectedPoint.n_liquid_strikes }).label,
+    ...(selectedPoint.atm_ticker
+      ? [p.copy('screen', 'term_atm_code', { ticker: selectedPoint.atm_ticker }).label]
+      : []),
+  ].join(' · ')
+
   return (
-    <div
-      role="group"
-      aria-label={p.copy('maturity').label}
-      className="flex gap-[6px] overflow-x-auto pb-[4px]"
-    >
-      {visible.map((point) => (
-        <button
-          key={point.maturity}
+    <div className="max-w-[560px]">
+      <div className="grid grid-cols-[44px_minmax(0,1fr)_44px] gap-[4px]">
+        <Button
           type="button"
-          className={chipClass}
-          aria-pressed={point.maturity === active}
-          title={mode === 'expert' && point.atm_ticker
-            ? p.copy('screen', 'term_atm_code', { ticker: point.atm_ticker }).label
-            : undefined}
-          onClick={() => onPick(point.maturity)}
+          variant="ghost"
+          builder="button"
+          size="icon"
+          className="px-0"
+          aria-label={p.copy('maturity', 'previous').label}
+          disabled={selectedIndex <= 0}
+          onClick={() => move(-1)}
         >
-          <span className="block font-mono tabular-nums text-[calc(11.5px*var(--font-scale))] text-foreground lg:text-control">
-            {dateBr(point.maturity)}
-          </span>
-          <span className="mt-[2px] block font-mono tabular-nums text-[calc(10px*var(--font-scale))] text-muted-foreground lg:text-label">
-            {point.iv_atm != null
-              ? p.copy('screen', 'chip_iv', { iv: fmt(point.iv_atm, 1), liquid: point.n_liquid_strikes }).label
-              : p.copy('chart', 'no_iv').label}
-          </span>
-        </button>
-      ))}
-      {withoutIv > 0 && (
-        <button
+          <ChevronLeft aria-hidden="true" />
+        </Button>
+        <div className="relative min-w-0">
+          <Select value={selected} onValueChange={onPick}>
+            <SelectTrigger
+              aria-label={p.copy('maturity', 'choose').label}
+              className="w-full min-w-0 bg-card px-[12px] pr-[40px] font-mono text-[calc(11.5px*var(--font-scale))] tabular-nums text-foreground shadow-none hover:bg-card focus-visible:ring-0 focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-[-2px] focus-visible:outline-primary dark:bg-card dark:hover:bg-card lg:text-control [&>svg]:hidden"
+            >
+              <SelectValue />
+            </SelectTrigger>
+            <ChevronDown
+              aria-hidden="true"
+              className="pointer-events-none absolute right-[12px] top-1/2 size-[16px] -translate-y-1/2 text-[color:var(--text-2)]"
+            />
+            <SelectContent
+              position="popper"
+              align="start"
+              className="max-h-[320px] min-w-[var(--radix-select-trigger-width)] rounded-[6px] border-border bg-card p-[4px] shadow-none"
+            >
+              {withIv.length > 0 && (
+                <SelectGroup>
+                  <SelectLabel className="px-[8px] py-[6px] text-[calc(10.5px*var(--font-scale))] text-[color:var(--text-2)] lg:text-label">
+                    {p.copy('screen', 'maturity_group_iv').label}
+                  </SelectLabel>
+                  {withIv.map((point) => (
+                    <SelectItem
+                      key={point.maturity}
+                      value={point.maturity}
+                      className="min-h-[44px] rounded-[4px] px-[8px] py-[10px] text-[calc(11.5px*var(--font-scale))] focus:bg-muted lg:text-control"
+                    >
+                      {optionLabel(point)}
+                    </SelectItem>
+                  ))}
+                </SelectGroup>
+              )}
+              {withoutIv.length > 0 && (
+                <>
+                  <SelectSeparator />
+                  <SelectGroup>
+                    <SelectLabel className="px-[8px] py-[6px] text-[calc(10.5px*var(--font-scale))] text-[color:var(--text-2)] lg:text-label">
+                      {p.copy('screen', 'maturity_group_no_iv').label}
+                    </SelectLabel>
+                    {withoutIv.map((point) => (
+                      <SelectItem
+                        key={point.maturity}
+                        value={point.maturity}
+                        className="min-h-[44px] rounded-[4px] px-[8px] py-[10px] text-[calc(11.5px*var(--font-scale))] focus:bg-muted lg:text-control"
+                      >
+                        {optionLabel(point)}
+                      </SelectItem>
+                    ))}
+                  </SelectGroup>
+                </>
+              )}
+            </SelectContent>
+          </Select>
+        </div>
+        <Button
           type="button"
-          className={`${chipClass} border-dashed`}
-          aria-pressed={showAll}
-          onClick={() => setShowAll((value) => !value)}
+          variant="ghost"
+          builder="button"
+          size="icon"
+          className="px-0"
+          aria-label={p.copy('maturity', 'next').label}
+          disabled={selectedIndex >= term.length - 1}
+          onClick={() => move(1)}
         >
-          <span className="block font-mono tabular-nums text-[calc(11px*var(--font-scale))] text-[color:var(--text-2)] lg:text-label">
-            {p.copy('screen', showAll ? 'chips_show_iv' : 'chips_show_all', { count: withoutIv }).label}
-          </span>
-        </button>
+          <ChevronRight aria-hidden="true" />
+        </Button>
+      </div>
+      <p
+        className="mt-[8px] min-h-[28px] font-mono text-[calc(11px*var(--font-scale))] tabular-nums text-[color:var(--text-2)] lg:text-label"
+        aria-live="polite"
+      >
+        {summary}
+      </p>
+      {withIv.length >= 2 && (
+        <p className="mt-[8px] text-[calc(10.5px*var(--font-scale))] leading-[1.45] text-muted-foreground lg:text-detail lg:leading-body">
+          {p.copy('screen', 'maturity_dropdown_note', { chart: p.copy('screen', 'chart_view_term').label }).label}
+        </p>
       )}
     </div>
   )

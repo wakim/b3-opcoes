@@ -23,6 +23,13 @@ Os bytes do Parquet são determinísticos para o mesmo lote (medido no teste de 
 o writer do pyarrow não embute timestamp, e cada `write_batch` de `WRITE_BATCH_ROWS` vira
 exatamente um row group (confirmado no pyarrow 26: 3 lotes → 3 row groups) — o mesmo input
 produz o mesmo `sha256`.
+
+**A partição publicada é ordenada por `SORT_COLUMNS` (ADR-073).** O arquivo da B3 vem por
+instrumento (armadilha 4), e gravado nessa ordem cada `refdate = ?` lia o ano inteiro: as
+estatísticas de row group não podiam podar nada. Depois da escrita em streaming, o DuckDB
+reordena o tmp (spill em `/tmp`, teto de memória) e reescreve em lotes; quem lê não pode
+depender da ordem física (nenhum consumidor dependia: `build_legs` e o B2 agrupam e ordenam
+por conta própria).
 """
 
 from __future__ import annotations
@@ -37,6 +44,7 @@ from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 
@@ -57,6 +65,20 @@ TMP_DIR = "tmp"
 
 WRITE_BATCH_ROWS = 100_000
 """Linhas por `RecordBatch` na escrita (contrato §2; nunca o ano inteiro em RAM)."""
+
+SORT_COLUMNS: tuple[str, ...] = (
+    "refdate",
+    "tpmerc",
+    "ticker",
+    "maturity",
+    "strike",
+    "distribution_id",
+)
+"""Ordem física da partição (ADR-073): data primeiro, para o `refdate = ?` podar row groups.
+
+O desempate termina em todas as colunas (`_sort_partition`), então a ordem é total e o
+`sha256` continua determinístico.
+"""
 
 READ_BATCH_ROWS = 50_000
 """Linhas por lote na leitura.
@@ -243,6 +265,22 @@ def write_cotahist_year(rows: Iterable[CotahistRow], year: int, data_dir: Path) 
                 )
             )
 
+        sorted_path = tmp_dir / "part-0.sorted.parquet"
+        resorted = _sort_partition(tmp_path, sorted_path)
+        if resorted != written:
+            raise SourceFailure(
+                SourceError(
+                    code="bad_data",
+                    message=(
+                        f"partição ordenada com {resorted} linhas, consumidas {written} "
+                        f"(year={int(year):04d})"
+                    ),
+                    hint="ordenação truncada: disco/memória do container; partição intacta",
+                )
+            )
+        tmp_path.unlink()
+        tmp_path = sorted_path
+
         sha256 = _sha256_file(tmp_path)
         partition_dir.mkdir(parents=True, exist_ok=True)
         # bind do Windows: `os.replace` sobre arquivo existente dá EACCES → `replace_file`
@@ -267,6 +305,55 @@ def write_cotahist_year(rows: Iterable[CotahistRow], year: int, data_dir: Path) 
         seconds,
     )
     return WriteStats(rows=written, path=partition_path, sha256=sha256, seconds=seconds)
+
+
+def _sort_partition(source: Path, target: Path) -> int:
+    """Reescreve `source` em `target` na ordem de `SORT_COLUMNS` (ADR-073), em lotes.
+
+    Mesmo padrão do merge de métricas (`store/metrics.py`): `con.sql(...)` +
+    `to_arrow_reader` (não materializa), spill do sort em `/tmp` e teto de memória, e o
+    writer do pyarrow com o schema canônico — o DuckDB não decide tipo nem compressão.
+    """
+    leading = list(SORT_COLUMNS)
+    order = ", ".join(
+        f"{name} ASC NULLS FIRST"
+        for name in leading + [c for c in RAW_COTAHIST_COLUMNS if c not in leading]
+    )
+    columns = ", ".join(RAW_COTAHIST_COLUMNS)
+    sql = f"SELECT {columns} FROM read_parquet($src) ORDER BY {order}"
+    spill = Path("/tmp") / f"duckdb-cotahist-{uuid.uuid4().hex[:8]}"
+    written = 0
+    try:
+        with duckdb.connect() as connection:
+            connection.execute("SET memory_limit = '900MB'")
+            connection.execute(f"SET temp_directory = '{spill.as_posix()}'")
+            reader = connection.sql(sql, params={"src": str(source)}).to_arrow_reader(
+                WRITE_BATCH_ROWS
+            )
+            with open(target, "wb") as handle:
+                with pq.ParquetWriter(handle, RAW_COTAHIST_SCHEMA, compression="snappy") as writer:
+                    for batch in reader:
+                        arrays = [
+                            batch.column(index).cast(RAW_COTAHIST_SCHEMA.field(index).type)
+                            for index in range(batch.num_columns)
+                        ]
+                        writer.write_batch(
+                            pa.RecordBatch.from_arrays(arrays, schema=RAW_COTAHIST_SCHEMA)
+                        )
+                        written += batch.num_rows
+                handle.flush()
+                os.fsync(handle.fileno())
+    except duckdb.Error as exc:
+        raise SourceFailure(
+            SourceError(
+                code="bad_data",
+                message=f"falha ao ordenar a partição {source}: {exc}",
+                hint="memória/disco do container; a partição publicada não foi tocada",
+            )
+        ) from exc
+    finally:
+        shutil.rmtree(spill, ignore_errors=True)
+    return written
 
 
 def read_cotahist_years(

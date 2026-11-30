@@ -9,6 +9,10 @@ x-db-environment: &db-environment
 x-database-url: &database-url "postgresql+psycopg://${POSTGRES_USER:-b3o}:${POSTGRES_PASSWORD:-b3o-local}@db:5432/${POSTGRES_DB:-b3o}"
 
 x-runtime: &runtime-base
+  # Uma imagem só para app/prepare/prepare-watch (ADR-073): antes cada serviço gerava a sua
+  # (b3-opcoes-app, b3-opcoes-prepare-watch) e um podia rodar código mais velho que o outro.
+  # O prefixo `localhost/` impede o Podman de tentar puxar de docker.io.
+  image: localhost/b3o-runtime:latest
   build:
     context: .
     target: runtime
@@ -30,7 +34,10 @@ x-runtime: &runtime-base
 services:
   # Journal transacional F6: PostgreSQL em volume nomeado, sem porta publicada.
   db:
-    image: postgres:latest
+    # Major fixo (ADR-073): um major novo muda o layout do volume (data/PGMAJOR) e o
+    # container não sobe sem pg_upgrade. A tag do major continua recebendo os patches.
+    image: postgres:19
+    restart: unless-stopped
     environment: *db-environment
     volumes:
       # PostgreSQL 18+: o mount pai permite que o entrypoint crie data/PGMAJOR.
@@ -44,6 +51,7 @@ services:
   # FastAPI + /mcp (F3). Monta a API HTTP e o MCP Streamable HTTP no mesmo processo.
   app:
     <<: *runtime-base
+    restart: unless-stopped
     depends_on:
       db:
         condition: service_healthy
@@ -59,10 +67,22 @@ services:
       - sh
       - -c
       - alembic upgrade head && exec uvicorn b3o.api:app --host 0.0.0.0 --port 8080
+    healthcheck:
+      # /api/health tem cache; a 1ª chamada depois de subir monta o Health inteiro (~2 s)
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/api/health?probe=1', timeout=10)"
+      interval: 30s
+      timeout: 15s
+      retries: 3
+      start_period: 60s
 
   # Container de ferramentas (image dev): é aqui que se roda `b3o ...`, python, ruff.
   # NÃO há suíte de testes (diretiva do dono, 22/11/2026 — ADR-019).
   test:
+    image: localhost/b3o-dev:latest
     build:
       context: .
       target: dev
@@ -87,6 +107,8 @@ services:
   # backend com --reload (profile dev)
   dev:
     <<: *runtime-base
+    # sobrepõe a imagem herdada do x-runtime: aqui o alvo é `dev`, não `runtime`
+    image: localhost/b3o-dev:latest
     build:
       context: .
       target: dev

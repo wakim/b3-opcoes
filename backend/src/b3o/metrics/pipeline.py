@@ -42,7 +42,10 @@ from __future__ import annotations
 
 import logging
 import math
+import os
+import shutil
 import statistics
+import tempfile
 import time
 from bisect import bisect_right
 from collections import defaultdict, deque
@@ -94,12 +97,17 @@ from b3o.metrics.underlying import (
 )
 from b3o.query.service import OptionDay, QueryService, SpotBar
 from b3o.store.metrics import (
+    METRICS_SERIES_TABLE,
+    METRICS_TERM_TABLE,
+    METRICS_UNDERLYING_TABLE,
+    MetricsSpool,
     read_metrics_series,
     read_metrics_underlying,
     write_metrics_series,
     write_metrics_term,
     write_metrics_underlying,
 )
+from b3o.store.stage import stage_inputs
 
 log = logging.getLogger(__name__)
 
@@ -313,6 +321,55 @@ def run_metrics(
             )
         )
 
+    chunks = _chunks(requested, BLOCK_SESSIONS if backfill else len(requested))
+    staged = len(chunks) > 1
+    try:
+        return _run_chunks(
+            config, service, lake, lake_last, requested, chunks, data_dir, staged, started
+        )
+    finally:
+        if staged:
+            # o `_run_chunks` cria e apaga o diretório; este é o seguro contra exceção
+            shutil.rmtree(_stage_root(data_dir), ignore_errors=True)
+
+
+def _stage_root(data_dir: Path) -> Path:
+    """Diretório local (fora do bind) do staging de um run; um por processo."""
+    return Path(tempfile.gettempdir()) / f"b3o-metrics-{os.getpid()}"
+
+
+def _run_chunks(
+    config: Config,
+    service: QueryService,
+    lake: Sequence[date],
+    lake_last: date,
+    requested: Sequence[date],
+    chunks: Sequence[Sequence[date]],
+    data_dir: Path,
+    staged: bool,
+    started: float,
+) -> MetricsSummary:
+    """Calcula bloco a bloco e grava (direto no lake ou pelo spool, se `staged`).
+
+    `staged` (mais de um bloco, i.e. `--backfill` longo): as entradas são lidas de
+    uma cópia local (`stage_inputs`) e os blocos vão para um `MetricsSpool`,
+    publicado uma vez por tabela × ano no fim. Mesmo número, mesmo arquivo; muda
+    só quantas vezes o bind `./data` é aberto (AGENTS, "Armadilhas do F10").
+    """
+    spool: MetricsSpool | None = None
+    if staged:
+        root = _stage_root(data_dir)
+        shutil.rmtree(root, ignore_errors=True)
+        t0 = time.perf_counter()
+        size = stage_inputs(data_dir, root / "inputs")
+        log.info(
+            "metrics staging: %.0f MB de entrada copiados em %.1fs",
+            size / 1e6,
+            time.perf_counter() - t0,
+        )
+        service = QueryService(root / "inputs")
+        spool = MetricsSpool(data_dir, root / "spool")
+
     context = _Context(
         service=service,
         lake=lake,
@@ -329,7 +386,6 @@ def run_metrics(
     )
     iv_values: list[float] = []
 
-    chunks = _chunks(requested, BLOCK_SESSIONS if backfill else len(requested))
     for chunk in chunks:
         series_rows: list[dict[str, object]] = []
         underlying_rows: list[dict[str, object]] = []
@@ -354,24 +410,41 @@ def run_metrics(
 
         written_dates = {row["refdate"] for row in series_rows}
         written_dates |= {row["refdate"] for row in underlying_rows}
-        if series_rows:
-            stats = write_metrics_series(
-                series_rows, data_dir, refdates_replaced=written_dates
-            )
-            summary.series_sha256 = stats.sha256
-            summary.series += len(series_rows)
-        if underlying_rows:
-            stats = write_metrics_underlying(
-                underlying_rows, data_dir, refdates_replaced=written_dates
-            )
-            summary.underlying_sha256 = stats.sha256
-            summary.underlyings += len(
-                {(row["refdate"], row["underlying"]) for row in underlying_rows}
-            )
-        if term_rows:
-            stats = write_metrics_term(term_rows, data_dir, refdates_replaced=written_dates)
-            summary.term_sha256 = stats.sha256
-            summary.terms += len(term_rows)
+        if spool is not None:
+            if series_rows:
+                summary.series += spool.add(
+                    METRICS_SERIES_TABLE, series_rows, refdates_replaced=written_dates
+                )
+            if underlying_rows:
+                spool.add(
+                    METRICS_UNDERLYING_TABLE, underlying_rows, refdates_replaced=written_dates
+                )
+                summary.underlyings += len(
+                    {(row["refdate"], row["underlying"]) for row in underlying_rows}
+                )
+            if term_rows:
+                summary.terms += spool.add(
+                    METRICS_TERM_TABLE, term_rows, refdates_replaced=written_dates
+                )
+        else:
+            if series_rows:
+                stats = write_metrics_series(
+                    series_rows, data_dir, refdates_replaced=written_dates
+                )
+                summary.series_sha256 = stats.sha256
+                summary.series += len(series_rows)
+            if underlying_rows:
+                stats = write_metrics_underlying(
+                    underlying_rows, data_dir, refdates_replaced=written_dates
+                )
+                summary.underlying_sha256 = stats.sha256
+                summary.underlyings += len(
+                    {(row["refdate"], row["underlying"]) for row in underlying_rows}
+                )
+            if term_rows:
+                stats = write_metrics_term(term_rows, data_dir, refdates_replaced=written_dates)
+                summary.term_sha256 = stats.sha256
+                summary.terms += len(term_rows)
         log.info(
             "metrics bloco %s..%s: %d série(s), %d papel(is)",
             chunk[0].isoformat(),
@@ -383,6 +456,19 @@ def run_metrics(
         del underlying_rows
         del term_rows
         context.prune(chunk[-1])
+
+    if spool is not None:
+        t0 = time.perf_counter()
+        published = spool.publish()
+        if METRICS_SERIES_TABLE in published:
+            summary.series_sha256 = published[METRICS_SERIES_TABLE].sha256
+        if METRICS_UNDERLYING_TABLE in published:
+            summary.underlying_sha256 = published[METRICS_UNDERLYING_TABLE].sha256
+        if METRICS_TERM_TABLE in published:
+            summary.term_sha256 = published[METRICS_TERM_TABLE].sha256
+        log.info("metrics publicação das partições: %.1fs", time.perf_counter() - t0)
+        spool.cleanup()
+        shutil.rmtree(_stage_root(data_dir), ignore_errors=True)
 
     summary.iv_atm_median = statistics.median(iv_values) if iv_values else None
     summary.seconds = time.perf_counter() - started

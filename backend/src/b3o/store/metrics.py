@@ -378,6 +378,23 @@ def write_metrics_underlying(
     )
 
 
+def _table_specs() -> dict[str, _TableSpec]:
+    return {
+        METRICS_SERIES_TABLE: _TableSpec(
+            METRICS_SERIES_TABLE, METRICS_SERIES_COLUMNS, METRICS_SERIES_SPEC,
+            METRICS_SERIES_SCHEMA, _SERIES_SORT_KEYS, metrics_series_path,
+        ),
+        METRICS_UNDERLYING_TABLE: _TableSpec(
+            METRICS_UNDERLYING_TABLE, METRICS_UNDERLYING_COLUMNS, METRICS_UNDERLYING_SPEC,
+            METRICS_UNDERLYING_SCHEMA, _UNDERLYING_SORT_KEYS, metrics_underlying_path,
+        ),
+        METRICS_TERM_TABLE: _TableSpec(
+            METRICS_TERM_TABLE, METRICS_TERM_COLUMNS, METRICS_TERM_SPEC,
+            METRICS_TERM_SCHEMA, _TERM_SORT_KEYS, metrics_term_path,
+        ),
+    }
+
+
 def _merge_days(
     refdate_replaced: date | None,
     refdates_replaced: Collection[date] | None,
@@ -507,9 +524,162 @@ def _publish(
     return expected, sha256
 
 
-def _merge_partition(
+@dataclass(frozen=True, slots=True)
+class _TableSpec:
+    """O que `_write` precisa saber de cada tabela de métrica."""
+
+    table: str
+    columns: Sequence[str]
+    spec: Mapping[str, _Column]
+    schema: pa.Schema
+    sort_keys: list[tuple[str, str]]
+    path_for: object
+
+
+class MetricsSpool:
+    """Acumula os blocos do `--backfill` em disco local e publica cada partição **uma vez**.
+
+    Por que existe (medido em 30/11/2026, AGENTS "Armadilhas do F10"): o escritor
+    por bloco reescrevia a partição inteira do ano a cada 20 sessões — 12 vezes
+    por ano × 3 tabelas, cada uma com `mkdir`/`stat`/`open`/`rename`/`glob` no
+    bind `./data`. No Windows o bind é servido pelo `podman.exe machine
+    server9p`, que **vaza ~18 handles por operação de metadado** e fica mais
+    lento quanto mais handles acumula; transferir bytes não vaza nem custa.
+
+    Semântica igual à de `write_metrics_*(..., refdates_replaced=datas_do_bloco)`
+    chamado bloco a bloco: as linhas antigas das datas recalculadas saem, as das
+    outras datas ficam, a ordem é a mesma e o Parquet final sai pelo mesmo
+    `_merge_partition` (DuckDB `ORDER BY` → lotes de 100 000 → `ParquetWriter`
+    zstd). A diferença é de I/O e de falha: a partição do bind só é tocada no
+    `publish`; se o processo morrer antes, o lake fica como estava (antes ficava
+    meio recalculado, com o ano misturando blocos novos e antigos).
+
+    `spool_dir` tem que ser disco local do processo (o `/tmp` do container),
+    nunca o bind: é ali que os blocos vão e voltam.
+    """
+
+    def __init__(self, data_dir: Path, spool_dir: Path) -> None:
+        self.data_dir = Path(data_dir)
+        self.spool_dir = Path(spool_dir)
+        self._files: dict[tuple[str, int], list[Path]] = defaultdict(list)
+        self._days: dict[tuple[str, int], set[date]] = defaultdict(set)
+        self._count = 0
+
+    def add(
+        self,
+        table: str,
+        rows: Iterable[Mapping[str, object]],
+        *,
+        refdates_replaced: Collection[date],
+    ) -> int:
+        """Valida o bloco (mesmas regras do escritor) e guarda um Parquet por ano."""
+        spec = _table_specs()[table]
+        merge_days = frozenset(refdates_replaced)
+        payload = _validated(rows, table=spec.table, columns=spec.columns, spec=spec.spec)
+        wrong = sorted({row["refdate"] for row in payload if row["refdate"] not in merge_days})
+        if wrong:
+            raise _bad_row(
+                table,
+                f"merge de datas recebeu refdate(s) {wrong} fora de {sorted(merge_days)}",
+                hint="passe refdates_replaced=None para substituir a partição inteira",
+            )
+        by_year: dict[int, list[dict[str, object]]] = defaultdict(list)
+        for row in payload:
+            by_year[row["refdate"].year].append(row)  # type: ignore[union-attr]
+        for year, year_rows in by_year.items():
+            self._count += 1
+            path = self.spool_dir / table / f"year={year:04d}" / f"block-{self._count:05d}.parquet"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            pq.write_table(
+                pa.Table.from_pylist(year_rows, schema=spec.schema), path, compression="zstd"
+            )
+            self._files[(table, year)].append(path)
+            self._days[(table, year)].update(merge_days)
+        return len(payload)
+
+    def publish(self) -> dict[str, WriteStats]:
+        """Publica cada `(tabela, ano)` no bind; devolve o último `WriteStats` por tabela."""
+        result: dict[str, WriteStats] = {}
+        for table, year in sorted(self._files):
+            started = time.perf_counter()
+            spec = _table_specs()[table]
+            target = spec.path_for(self.data_dir, year)  # type: ignore[operator]
+            rows, sha256 = _publish_spooled(
+                self._files[(table, year)],
+                target,
+                schema=spec.schema,
+                sort_keys=spec.sort_keys,
+                merge_days=frozenset(self._days[(table, year)]),
+            )
+            result[table] = WriteStats(
+                rows=rows, path=target, sha256=sha256, seconds=time.perf_counter() - started
+            )
+        return result
+
+    def cleanup(self) -> None:
+        shutil.rmtree(self.spool_dir, ignore_errors=True)
+
+
+def _publish_spooled(
+    blocks: Sequence[Path],
     target: Path,
-    new_path: Path,
+    *,
+    schema: pa.Schema,
+    sort_keys: list[tuple[str, str]],
+    merge_days: frozenset[date],
+) -> tuple[int, str]:
+    """`_publish` com os blocos já em Parquet local (um `ORDER BY` só por partição).
+
+    Partição inexistente + um bloco só reproduz o caminho do escritor por bloco
+    (`write_table(sort_by)`); nos outros casos o arquivo final sai do
+    `_merge_partition`, como saía o do último bloco do ano.
+    """
+    tmp_dir = target.parents[2] / TMP_DIR / f"metrics-{uuid.uuid4().hex[:12]}"
+    tmp_path = tmp_dir / PARTITION_FILE
+    try:
+        tmp_dir.mkdir(parents=True)
+        exists = target.is_file()
+        if not exists and len(blocks) == 1:
+            table = pq.read_table(blocks[0], schema=schema)
+            expected = table.num_rows
+            pq.write_table(table.sort_by(sort_keys), tmp_path, compression="zstd")
+            del table
+        else:
+            if exists:
+                _check_partition_schema(target, schema)
+            expected = _merge_partition(
+                target if exists else None, blocks, tmp_path, schema=schema,
+                sort_keys=sort_keys, merge_days=merge_days, tmp_dir=tmp_dir,
+            )
+        written = pq.read_metadata(tmp_path).num_rows
+        if written != expected:
+            raise SourceFailure(
+                SourceError(
+                    code="bad_data",
+                    message=f"Parquet de {target} com {written} linhas, esperadas {expected}",
+                    hint="escrita truncada: disco cheio ou falha do pyarrow; partição intacta",
+                )
+            )
+        sha256 = _sha256_file(tmp_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        replace_file(tmp_path, target)
+        _remove_stale_parts(target.parent)
+    except OSError as exc:
+        raise SourceFailure(
+            SourceError(
+                code="storage_error",
+                message=f"falha de disco ao gravar {target}: {exc}",
+                hint=_HINT_DISK,
+            )
+        ) from exc
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    return expected, sha256
+
+
+def _merge_partition(
+    target: Path | None,
+    new_path: Path | Sequence[Path],
     tmp_path: Path,
     *,
     schema: pa.Schema,
@@ -532,14 +702,25 @@ def _merge_partition(
     """
     columns = ", ".join(schema.names)
     order = ", ".join(f"{name} {direction.upper()}" for name, direction in sort_keys)
-    sql = (
-        f"SELECT {columns} FROM ("
-        f"  SELECT {columns} FROM read_parquet($old)"
-        "   WHERE refdate NOT IN (SELECT unnest($days::DATE[]))"
-        "   UNION ALL BY NAME"
-        f"  SELECT {columns} FROM read_parquet($new)"
-        f") ORDER BY {order}"
-    )
+    new_paths = [str(new_path)] if isinstance(new_path, Path) else [str(p) for p in new_path]
+    params: dict[str, object] = {"new": new_paths}
+    if target is None:  # partição nova: só os blocos (MetricsSpool)
+        sql = (
+            f"SELECT {columns} FROM ("
+            f"  SELECT {columns} FROM read_parquet($new)"
+            f") ORDER BY {order}"
+        )
+    else:
+        sql = (
+            f"SELECT {columns} FROM ("
+            f"  SELECT {columns} FROM read_parquet($old)"
+            "   WHERE refdate NOT IN (SELECT unnest($days::DATE[]))"
+            "   UNION ALL BY NAME"
+            f"  SELECT {columns} FROM read_parquet($new)"
+            f") ORDER BY {order}"
+        )
+        params["old"] = [str(target)]
+        params["days"] = sorted(merge_days)
     spill = Path("/tmp") / f"duckdb-metrics-{uuid.uuid4().hex[:8]}"
     """Spill do sort do DuckDB em `/tmp` do processo.
 
@@ -552,14 +733,7 @@ def _merge_partition(
         with duckdb.connect() as connection:
             connection.execute("SET memory_limit = '900MB'")
             connection.execute(f"SET temp_directory = '{spill.as_posix()}'")
-            reader = connection.sql(
-                sql,
-                params={
-                    "old": [str(target)],
-                    "new": [str(new_path)],
-                    "days": sorted(merge_days),
-                },
-            ).to_arrow_reader(100_000)
+            reader = connection.sql(sql, params=params).to_arrow_reader(100_000)
             with pq.ParquetWriter(tmp_path, schema, compression="zstd") as writer:
                 for batch in reader:
                     arrays = [

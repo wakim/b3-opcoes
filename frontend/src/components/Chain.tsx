@@ -21,7 +21,9 @@ type StrikePair = Side & { strike: number; liquidSides: number }
 type MaturityGroup = { maturity: string; strikes: StrikePair[]; totalStrikes: number }
 
 const LIQUIDITY_FLAGS = ['no_trade_5d', 'one_sided', 'wide_spread'] as const
-const CHAIN_GRID = 'grid grid-cols-[92px_56px_96px_16px_72px_minmax(80px,1fr)_72px_16px_96px_56px_92px] gap-x-[4px]'
+// As colunas de preço acomodam "preço de fechamento" no perfil Leigo e
+// valores mono com mais dígitos; 96 px é a largura medida desse rótulo no desktop.
+const CHAIN_GRID = 'grid grid-cols-[92px_96px_96px_16px_72px_minmax(132px,1fr)_72px_16px_96px_96px_92px] gap-x-[4px]'
 
 function liquidityReasonCodes(row: ChainRow): string[] {
   return LIQUIDITY_FLAGS.filter((code) => row.flags.includes(code))
@@ -389,7 +391,7 @@ export function Chain({
   }
 
   return (
-    <div className="min-w-[860px]">
+    <div className="min-w-[940px]">
       {groups.map((groupRow) => {
         const spotIndex = spot != null ? groupRow.strikes.findIndex((pair) => pair.strike > spot) : -1
         return (

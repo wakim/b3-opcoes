@@ -88,7 +88,8 @@ function TickerPage() {
     if (!box || !chain.data || !activeMaturity) return
     const separator = box.querySelector<HTMLElement>('[data-chain-spot]')
     if (!separator) return
-    box.scrollTop = separator.offsetTop - box.clientHeight / 2
+    box.scrollTop = separator.offsetTop + separator.offsetHeight / 2 - box.clientHeight / 2
+    box.scrollLeft = separator.offsetLeft + separator.offsetWidth / 2 - box.clientWidth / 2
   }, [activeMaturity, nearOnly, chain.data])
 
   if (overview.isError) return <ErrorState error={overview.error} />
@@ -321,7 +322,7 @@ function TickerPage() {
           role="region"
           tabIndex={0}
           aria-label={p.copy('screen', 'options_block_title').label}
-          className="relative max-h-[560px] overflow-y-auto rounded-[6px] border border-border"
+          className="relative max-h-[560px] overflow-auto rounded-[6px] border border-border"
         >
           <Chain
             data={chain.data.data}

@@ -21,6 +21,7 @@ type StrikePair = Side & { strike: number; liquidSides: number }
 type MaturityGroup = { maturity: string; strikes: StrikePair[]; totalStrikes: number }
 
 const LIQUIDITY_FLAGS = ['no_trade_5d', 'one_sided', 'wide_spread'] as const
+const CHAIN_GRID = 'grid grid-cols-[92px_56px_96px_16px_72px_minmax(80px,1fr)_72px_16px_96px_56px_92px] gap-x-[4px]'
 
 function liquidityReasonCodes(row: ChainRow): string[] {
   return LIQUIDITY_FLAGS.filter((code) => row.flags.includes(code))
@@ -136,7 +137,7 @@ function SeriesCodeLink({ row, side }: { row: ChainRow; side: 'put' | 'call' }) 
     <Link
       to="/s/$ticker/$maturity"
       params={{ ticker: row.ticker, maturity: row.maturity }}
-      className={`absolute top-1/2 z-[1] hidden min-h-[44px] min-w-[44px] -translate-y-1/2 items-center whitespace-nowrap font-mono text-[calc(11.5px*var(--font-scale))] leading-[1.2] text-foreground no-underline hover:underline hover:underline-offset-[3px] lg:inline-flex lg:text-detail lg:leading-table ${side === 'put' ? 'left-[12px]' : 'right-[12px] text-right'} ${focusInset}`}
+      className={`absolute top-1/2 z-[1] inline-flex min-h-[44px] min-w-[44px] -translate-y-1/2 items-center whitespace-nowrap font-mono text-[calc(11.5px*var(--font-scale))] leading-[1.2] text-foreground no-underline hover:underline hover:underline-offset-[3px] lg:text-detail lg:leading-table ${side === 'put' ? 'left-[12px]' : 'right-[12px] text-right'} ${focusInset}`}
       aria-label={p.copy('liquidity', 'open_series', { ticker: row.ticker, maturity: row.maturity }).label}
     >
       {row.ticker}
@@ -156,30 +157,38 @@ function CompactSide({
   strike: number
 }) {
   if (!row) {
-    return (
-      <span className={`flex min-w-0 items-center font-mono tabular-nums text-muted-foreground ${side === 'put' ? 'justify-start' : 'justify-end'}`}>
-        —
-      </span>
+    return side === 'put' ? (
+      <>
+        <span />
+        <span className="text-right font-mono tabular-nums text-muted-foreground">—</span>
+        <span className="text-right font-mono tabular-nums text-muted-foreground">—</span>
+        <span />
+        <span className="text-right font-mono tabular-nums text-muted-foreground">—</span>
+      </>
+    ) : (
+      <>
+        <span className="text-right font-mono tabular-nums text-muted-foreground">—</span>
+        <span />
+        <span className="text-right font-mono tabular-nums text-muted-foreground">—</span>
+        <span className="text-right font-mono tabular-nums text-muted-foreground">—</span>
+        <span />
+      </>
     )
   }
   const itm = spot != null && (side === 'put' ? strike > spot : strike < spot)
+  const itmClass = itm ? 'bg-muted/40' : ''
   const code = (
-    <span className="invisible hidden w-[92px] shrink-0 font-mono text-[calc(11.5px*var(--font-scale))] leading-[1.2] text-foreground lg:inline lg:text-detail lg:leading-table">
+    <span className={`invisible min-w-0 whitespace-nowrap font-mono text-[calc(11.5px*var(--font-scale))] leading-[1.2] text-foreground lg:text-detail lg:leading-table ${side === 'put' ? 'text-left' : 'text-right'}`}>
       {row.ticker}
     </span>
   )
-  const price = <span className="min-w-[52px] text-right font-mono tabular-nums">{fmt(row.close_brl)}</span>
-  const iv = (
-    <span className="flex min-w-[44px] items-center justify-end gap-[2px] font-mono tabular-nums">
-      {fmt(row.iv_pct, 1)}<IvForwardMark flags={row.flags} /><LiquidityMarker row={row} align={side === 'put' ? 'start' : 'end'} />
-    </span>
-  )
-  const delta = <span className="hidden min-w-[48px] text-right font-mono tabular-nums lg:inline">{fmt(row.delta)}</span>
-  return (
-    <span className={`flex min-w-0 items-center gap-[12px] ${side === 'put' ? 'justify-start' : 'justify-end'} ${itm ? 'bg-muted/40' : ''}`}>
-      {side === 'put' ? <>{code}{price}{iv}{delta}</> : <>{delta}{iv}{price}{code}</>}
-    </span>
-  )
+  const price = <span className={`min-w-0 text-right font-mono tabular-nums ${itmClass}`}>{fmt(row.close_brl)}</span>
+  const iv = <span className={`min-w-0 text-right font-mono tabular-nums ${itmClass}`}>{fmt(row.iv_pct, 1)}<IvForwardMark flags={row.flags} /></span>
+  const liquidity = <span className={`flex min-w-0 justify-center ${itmClass}`}><LiquidityMarker row={row} align={side === 'put' ? 'start' : 'end'} /></span>
+  const delta = <span className={`min-w-0 text-right font-mono tabular-nums ${itmClass}`}>{fmt(row.delta)}</span>
+  return side === 'put'
+    ? <>{code}{price}{iv}{liquidity}{delta}</>
+    : <>{delta}{liquidity}{iv}{price}{code}</>
 }
 
 function SpotLine({ spot }: { spot: number }) {
@@ -376,7 +385,7 @@ export function Chain({
   }
 
   return (
-    <div>
+    <div className="min-w-[860px]">
       {groups.map((groupRow) => {
         const spotIndex = spot != null ? groupRow.strikes.findIndex((pair) => pair.strike > spot) : -1
         return (
@@ -389,27 +398,20 @@ export function Chain({
                 </span>
               </header>
               <div
-                className="grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] gap-[8px] border-b border-border px-[12px] py-[8px] text-[calc(11px*var(--font-scale))] text-muted-foreground lg:text-label"
+                className={`${CHAIN_GRID} items-center border-b border-border px-[12px] py-[8px] text-[calc(11px*var(--font-scale))] leading-[1.2] text-muted-foreground lg:text-label`}
                 aria-hidden="true"
               >
-                <span className="flex min-w-0 items-center lg:gap-[12px]">
-                  <span className="lg:hidden">{p.copy('put').label}</span>
-                  <span className="hidden lg:inline lg:w-[92px] lg:shrink-0">{p.copy('put').label}</span>
-                  <span className="hidden min-w-[52px] text-right lg:inline">{p.copy('table', 'price').label}</span>
-                  <span className="hidden min-w-[44px] max-w-[96px] text-right leading-[1.2] lg:inline">{p.copy('iv_pct', 'column').label}</span>
-                  <span className="hidden min-w-[48px] max-w-[72px] text-right leading-[1.2] lg:inline">{p.copy('delta', 'column').label}</span>
-                </span>
-                <span className="text-center">
-                  <span className="lg:hidden">{p.copy('strike').label}</span>
-                  <span className="hidden lg:inline">{p.copy('strike', 'expanded').label}</span>
-                </span>
-                <span className="flex min-w-0 items-center justify-end lg:gap-[12px]">
-                  <span className="hidden min-w-[48px] max-w-[72px] text-right leading-[1.2] lg:inline">{p.copy('delta', 'column').label}</span>
-                  <span className="hidden min-w-[44px] max-w-[96px] text-right leading-[1.2] lg:inline">{p.copy('iv_pct', 'column').label}</span>
-                  <span className="hidden min-w-[52px] text-right lg:inline">{p.copy('table', 'price').label}</span>
-                  <span className="hidden lg:inline lg:w-[92px] lg:shrink-0 lg:text-right">{p.copy('call').label}</span>
-                  <span className="lg:hidden">{p.copy('call').label}</span>
-                </span>
+                <span className="min-w-0">{p.copy('put').label}</span>
+                <span className="min-w-0 text-right">{p.copy('table', 'price').label}</span>
+                <span className="min-w-0 text-right">{p.copy('iv_pct', 'column').label}</span>
+                <span />
+                <span className="min-w-0 text-right">{p.copy('delta', 'column').label}</span>
+                <span className="text-center">{p.copy('strike', 'expanded').label}</span>
+                <span className="min-w-0 text-right">{p.copy('delta', 'column').label}</span>
+                <span />
+                <span className="min-w-0 text-right">{p.copy('iv_pct', 'column').label}</span>
+                <span className="min-w-0 text-right">{p.copy('table', 'price').label}</span>
+                <span className="min-w-0 text-right">{p.copy('call').label}</span>
               </div>
             </div>
             {groupRow.strikes.length === 0 ? (
@@ -429,7 +431,7 @@ export function Chain({
                       <div data-chain-row data-strike={pair.strike} className="relative">
                         <button
                           type="button"
-                          className="grid min-h-[44px] w-full cursor-pointer grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] gap-[8px] border-b border-border bg-card px-[12px] py-[8px] text-left text-[calc(12px*var(--font-scale))] tabular-nums text-foreground transition-[background-color] duration-[120ms] ease-[ease] focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-primary aria-expanded:bg-muted lg:text-chain lg:leading-table"
+                          className={`${CHAIN_GRID} min-h-[44px] w-full cursor-pointer items-center border-b border-border bg-card px-[12px] py-[8px] text-left text-[calc(12px*var(--font-scale))] tabular-nums text-foreground transition-[background-color] duration-[120ms] ease-[ease] focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-primary aria-expanded:bg-muted lg:text-chain lg:leading-table`}
                           aria-expanded={expanded}
                           aria-controls={detailsId}
                           aria-label={p.copy('screen', expanded ? 'chain_collapse' : 'chain_expand', {

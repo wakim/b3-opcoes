@@ -1152,8 +1152,12 @@ export const PRESENTATION = {
         'Recolher detalhes das opções {series}, preço de exercício {strike}, vencimento {maturity}',
       ),
       chain_code_hint: v(
-        'Código abaixo da IV; abre a ficha da série. O restante da linha expande os detalhes.',
-        'O código aparece abaixo da volatilidade e abre o histórico. Toque no restante da linha para ver os detalhes.',
+        'Código nas extremidades da linha; abre a ficha da série. O restante da linha expande os detalhes.',
+        'O código da opção fica nas extremidades da linha e abre o histórico. Toque no restante da linha para ver os detalhes.',
+      ),
+      chain_legend_terms: v(
+        '{put} = opção de venda · {call} = opção de compra · {strike} = {expanded} · números em {iv} ao ano.',
+        '{put} = opção de venda · {call} = opção de compra · {strike} = {expanded} · a volatilidade é mostrada por ano.',
       ),
       term_open_chain: v(
         'Ver as opções com vencimento em {maturity}',

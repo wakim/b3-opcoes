@@ -90,7 +90,7 @@ function TickerPage() {
     if (!separator) return
     box.scrollTop = separator.offsetTop + separator.offsetHeight / 2 - box.clientHeight / 2
     box.scrollLeft = separator.offsetLeft + separator.offsetWidth / 2 - box.clientWidth / 2
-  }, [activeMaturity, nearOnly, chain.data])
+  }, [activeMaturity, nearOnly, liquidOnly, chain.data])
 
   if (overview.isError) return <ErrorState error={overview.error} />
   if (overview.isLoading || !overview.data) return <Loading />
@@ -344,9 +344,13 @@ function TickerPage() {
         </summary>
         <div className="pb-[8px]">
           <p className="my-[8px] text-[calc(11px*var(--font-scale))] leading-[1.45] text-muted-foreground lg:text-label lg:leading-body">
-            {p.copy('put').label} = opção de venda · {p.copy('call').label} = opção de compra ·{' '}
-            {p.copy('strike').label} = {p.copy('strike', 'expanded').label} · números em{' '}
-            {p.copy('iv_pct').label} ao ano.
+            {p.copy('screen', 'chain_legend_terms', {
+              put: p.copy('put').label,
+              call: p.copy('call').label,
+              strike: p.copy('strike').label,
+              expanded: p.copy('strike', 'expanded').label,
+              iv: p.copy('iv_pct').label,
+            }).label}
           </p>
           <p className="my-[8px] text-[calc(11px*var(--font-scale))] leading-[1.45] text-muted-foreground lg:text-label lg:leading-body">
             {p.copy('screen', 'chain_code_hint').label}

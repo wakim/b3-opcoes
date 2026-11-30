@@ -198,10 +198,14 @@ function SpotLine({ spot }: { spot: number }) {
       data-chain-spot
       role="separator"
       aria-label={p.copy('screen', 'chain_spot_line', { value: brl(spot) }).label}
-      className="relative flex h-[32px] items-center justify-center border-t border-dashed border-primary bg-card"
+      className="relative flex h-[32px] items-center justify-center bg-card"
     >
-      <span className="rounded-[3px] bg-primary px-[6px] font-mono text-[calc(10px*var(--font-scale))] tabular-nums text-primary-foreground lg:text-label">
-        {brl(spot)}
+      <span
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-x-0 top-1/2 border-t border-dashed border-primary"
+      />
+      <span className="relative z-[1] whitespace-nowrap rounded-[3px] bg-primary px-[6px] font-mono text-[calc(10px*var(--font-scale))] tabular-nums text-primary-foreground lg:text-label">
+        {p.copy('screen', 'chain_spot_line', { value: brl(spot) }).label}
       </span>
     </div>
   )
@@ -313,7 +317,7 @@ function SideDetail({
       {onAddLeg && (
         <div className="mt-[10px] flex flex-wrap items-center gap-[8px] border-t border-border pt-[10px]">
           <label className="inline-flex items-center gap-[6px] text-[calc(11px*var(--font-scale))] text-muted-foreground lg:text-label">
-            <span className="text-muted-foreground">ações</span>
+            <span className="text-muted-foreground">{p.copy('form', 'actions').label}</span>
             <Input
               type="number"
               inputMode="numeric"
@@ -322,7 +326,7 @@ function SideDetail({
               variant="builder"
               className="w-[96px] min-w-[96px] max-w-[96px]"
               value={quantity}
-              aria-label={`Quantidade de ações para ${row.ticker}`}
+              aria-label={p.copy('structure', 'quantity_aria', { ticker: row.ticker }).label}
               onChange={(event) => setQuantity(event.target.value)}
             />
           </label>
@@ -431,7 +435,7 @@ export function Chain({
                       <div data-chain-row data-strike={pair.strike} className="relative">
                         <button
                           type="button"
-                          className={`${CHAIN_GRID} min-h-[44px] w-full cursor-pointer items-center border-b border-border bg-card px-[12px] py-[8px] text-left text-[calc(12px*var(--font-scale))] tabular-nums text-foreground transition-[background-color] duration-[120ms] ease-[ease] focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-primary aria-expanded:bg-muted lg:text-chain lg:leading-table`}
+                          className={`${CHAIN_GRID} min-h-[44px] w-full cursor-pointer items-center border-b border-border bg-card px-[12px] py-[8px] text-left text-[calc(12px*var(--font-scale))] tabular-nums text-foreground transition-[background-color] duration-[120ms] ease-[ease] hover:bg-muted/50 focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-[-2px] focus-visible:outline-primary aria-expanded:bg-muted lg:text-chain lg:leading-table`}
                           aria-expanded={expanded}
                           aria-controls={detailsId}
                           aria-label={p.copy('screen', expanded ? 'chain_collapse' : 'chain_expand', {

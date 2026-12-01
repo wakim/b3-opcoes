@@ -1085,14 +1085,20 @@ def _metrics_lines(summary: Mapping[str, object]) -> list[str]:
 
 
 def _write_text_atomic(target: Path, text: str) -> None:
-    """Texto atômico: staging em `data_dir/tmp/` e `fsutil.replace_file`."""
-    root = target.parents[1]
-    tmp_dir = root / "tmp"
-    tmp_dir.mkdir(parents=True, exist_ok=True)
-    tmp = tmp_dir / f"{target.name}-{uuid.uuid4().hex[:12]}.part"
+    """Texto atômico: staging no MESMO diretório do alvo e `fsutil.replace_file`.
+
+    O staging em `data_dir/tmp/` morava no volume nomeado (`/data`) enquanto os
+    relatórios vão para `/data/out`, que é bind mount separado (ADR-072): o
+    `os.replace` entre os dois virava `EXDEV` (Invalid cross-device link) e
+    derrubava o `prepare` inteiro no estágio de liquidez — antes das métricas, o
+    que deixava a tela sem número. O temporário fica no diretório do alvo para
+    garantir o mesmo sistema de arquivos; no bind do Windows o replace sobre
+    arquivo existente ainda usa o fallback (unlink + rename) do `replace_file`.
+    """
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f"{target.name}-{uuid.uuid4().hex[:12]}.part")
     try:
         tmp.write_text(text, encoding="utf-8")
-        target.parent.mkdir(parents=True, exist_ok=True)
         replace_file(tmp, target)
     finally:
         tmp.unlink(missing_ok=True)

@@ -4,8 +4,8 @@ Roda **no container** (`podman compose run --rm test python scripts/mcp_smoke.py
 contra o servidor `app` no ar. O que ele prova, com saída colada:
 
 1. `tools/list` traz `health`, `screen`, `underlying`, `chain`, `series`, `events`,
-   `positions` e `structure_eval`, cada uma com "Use quando" e "Não use para" e sem
-   vocabulário preditivo;
+   `positions`, `structure_eval` e `context` (F15), cada uma com "Use quando" e
+   "Não use para" e sem vocabulário preditivo;
 2. `screen` de 19/11 devolve 289/163/126, IV mediana 31,404 e VRP −32,511
    (n=32, modelo 8 — EGIE3/ENEV3/HAPV3/TAEE11 perdem o forward do 2º vencimento
    pelo mínimo de pares, ADR-070; 31,112/−32,511 n=36 no modelo 7; n=34 no 6,
@@ -58,6 +58,7 @@ TOOLS = (
     "events",
     "positions",
     "structure_eval",
+    "context",
 )
 STRUCTURE = {
     "underlying": TICKER,
@@ -142,6 +143,38 @@ async def call(client: Client, name: str, arguments: dict[str, Any]) -> dict[str
 async def http_get(client: httpx.AsyncClient, path: str) -> dict[str, Any]:
     response = await client.get(path)
     return response.json()
+
+
+def verify_context(body: dict[str, Any]) -> None:
+    """Critério F15: contexto tem stock_version, seções e lista `events_ahead`."""
+    data = body.get("data") or {}
+    sections = ("price", "technical", "distribution", "market", "vol", "dividends",
+                "options_activity", "lending", "history_position", "changes")
+    check(
+        data.get("stock_version") == 1,
+        "context data.stock_version = 1",
+        str(data.get("stock_version")),
+    )
+    check(
+        all(name in data for name in sections),
+        "context traz as seções do contrato §6",
+        json.dumps([name for name in sections if name not in data]),
+    )
+    check(
+        isinstance(data.get("events_ahead"), list),
+        "context events_ahead é lista (list_key do envelope)",
+        str(type(data.get("events_ahead")).__name__),
+    )
+    check(
+        body.get("meta", {}).get("total") == len(data.get("events_ahead") or []),
+        "context meta.total = len(events_ahead)",
+        json.dumps(body.get("meta")),
+    )
+    check(
+        body.get("as_of_session") is not None and body.get("model_version") == 8,
+        "context envelope com as_of_session e model_version 8",
+        f"{body.get('as_of_session')}/{body.get('model_version')}",
+    )
 
 
 def verify_screen(body: dict[str, Any]) -> None:
@@ -360,7 +393,7 @@ async def main_async() -> int:
         names = [tool.name for tool in tools.tools]
         check(
             names == list(TOOLS),
-            "tools/list = as 8 tools (F3/F4 + positions)",
+            "tools/list = as 9 tools (F3/F4 + positions + context)",
             json.dumps(names),
         )
         for tool in tools.tools:
@@ -373,6 +406,7 @@ async def main_async() -> int:
         health = await call(client, "health", {})
         screen = await call(client, "screen", {"date": SESSION, "max_rows": 20})
         underlying = await call(client, "underlying", {"ticker": TICKER, "date": SESSION})
+        context = await call(client, "context", {"ticker": TICKER})
         chain = await call(client, "chain", {"ticker": TICKER, "date": SESSION})
         chain_all = await call(
             client,
@@ -428,6 +462,7 @@ async def main_async() -> int:
             http, f"/api/screen?date={SESSION}&max_rows=20"
         )
         http_underlying = await http_get(http, f"/api/t/{TICKER}?date={SESSION}")
+        http_context = await http_get(http, f"/api/t/{TICKER}/context")
         http_position_pages: list[dict[str, Any]] = []
         position_offset = 0
         for _ in range(1000):
@@ -456,6 +491,7 @@ async def main_async() -> int:
         )
         check(screen == http_screen, "MCP = HTTP em screen")
         check(underlying == http_underlying, "MCP = HTTP em underlying")
+        check(context == http_context, "MCP = HTTP em context")
         check(
             position_pages == http_position_pages,
             "MCP = HTTP em todas as páginas de positions",
@@ -464,6 +500,7 @@ async def main_async() -> int:
 
         verify_screen(screen)
         verify_underlying(underlying)
+        verify_context(context)
         verify_chain(chain)
         verify_events(events, health)
         positions = position_pages[0]
@@ -560,6 +597,7 @@ async def main_async() -> int:
 
         print("\nErros (MCP):")
         errors.append(await call(client, "underlying", {"ticker": "XXXX9"}))
+        errors.append(await call(client, "context", {"ticker": "XXXX9"}))
         errors.append(await call(client, "screen", {"date": "2026-11-21"}))
         verify_errors(errors)
 

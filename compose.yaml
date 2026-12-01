@@ -22,7 +22,7 @@ x-runtime: &runtime-base
     LOG_LEVEL: ${LOG_LEVEL:-INFO}
     # ADR-075: o padrão é HTTP local em 127.0.0.1. `http://localhost` é contexto
     # seguro (service worker/PWA funcionam) e não exige certificado nem tailnet.
-    # `B3_TLS=1` religa o TLS da ADR-074 (uvicorn --ssl-* na 8443).
+    # `B3_TLS=1` liga o lado TLS do multiplexador (ADR-076) no mesmo socket.
     B3_TLS: ${B3_TLS:-0}
     B3_TLS_DOMAIN: ${B3_TLS_DOMAIN:-}
   env_file:
@@ -63,21 +63,19 @@ services:
     environment:
       <<: *runtime-env
       DATABASE_URL: *database-url
-      # `http://app:8080` é como os smokes alcançam o MCP de dentro da rede do
-      # compose no modo HTTP; o Host chega como `app:8080` e precisa estar aqui.
+      # `http://app:8083` é como os smokes alcançam o MCP de dentro da rede do
+      # compose; o Host chega como `app:8083` e precisa estar aqui.
       B3_MCP_ALLOWED_HOSTS: "app,app:*,${B3_MCP_ALLOWED_HOSTS:-}"
     ports:
-      # ADR-075: HTTP local é o padrão do projeto. `http://localhost` é contexto
-      # seguro, então PWA e service worker funcionam sem certificado e sem tailnet.
-      - "127.0.0.1:${B3_APP_PORT:-8083}:8080"
-      # ADR-074 vira opt-in (`B3_TLS=1`, com `scripts/local-cert.ps1` ou o cert da
-      # tailnet). Sem TLS esta porta não tem listener: a conexão é recusada.
-      - "${B3_TLS_BIND:-127.0.0.1}:${B3_TLS_PORT:-8443}:8443"
+      # ADR-076: UM socket, dois protocolos. O `b3o.localserve` aceita HTTP e TLS
+      # na mesma porta; `http://localhost:8083` e `https://localhost:8083` são a
+      # mesma app. Não existe mais 8443.
+      - "127.0.0.1:${B3_APP_PORT:-8083}:8083"
     volumes:
       - b3o-lake:/data
       - ./data/out:/data/out
       - ./data/bench:/data/bench
-      # Usado só com `B3_TLS=1` (cert local via scripts/local-cert.ps1 ou tailnet).
+      # Certificado do TLS (local via scripts/local-cert.ps1 ou tailnet).
       - ./certs:/certs:ro
     command:
       - sh
@@ -85,22 +83,16 @@ services:
       - |
         set -eu
         alembic upgrade head
-        if [ "$${B3_TLS:-0}" = "1" ]; then
-          exec uvicorn b3o.api:app --host 0.0.0.0 --port 8443 \
-            --ssl-certfile "/certs/$${B3_TLS_CERT:-$${B3_TLS_DOMAIN}}.crt" \
-            --ssl-keyfile "/certs/$${B3_TLS_CERT:-$${B3_TLS_DOMAIN}}.key"
-        fi
-        exec uvicorn b3o.api:app --host 0.0.0.0 --port 8080
+        exec python -m b3o.localserve
     healthcheck:
       # /api/health tem cache; a 1ª chamada depois de subir monta o Health inteiro (~2 s).
-      # Com TLS o certificado é do nome local/tailnet, que não casa com 127.0.0.1:
-      # aí o contexto é sem verificação (é loopback do mesmo container, não a borda).
+      # Bate no multiplexador: HTTPS quando `B3_TLS=1`, HTTP quando desligado.
       test:
         - CMD-SHELL
         - >-
           python -c "import os, ssl, urllib.request;
           tls = os.environ.get('B3_TLS') == '1';
-          url = ('https://127.0.0.1:8443' if tls else 'http://127.0.0.1:8080') + '/api/health?probe=1';
+          url = ('https://127.0.0.1:8083' if tls else 'http://127.0.0.1:8083') + '/api/health?probe=1';
           urllib.request.urlopen(url, context=(ssl._create_unverified_context() if tls else None), timeout=10)"
       interval: 30s
       timeout: 15s
@@ -120,11 +112,10 @@ services:
     environment:
       <<: *runtime-env
       DATABASE_URL: *database-url
-      # ADR-075: no modo HTTP local os smokes falam `http://app:8080` (Host
-      # `app:8080`, na allowlist do app). Com `B3_TLS=1`, defina no `.env`
-      # B3_HTTP_URL/B3_MCP_URL para a URL https que o certificado cobre.
-      B3_HTTP_URL: ${B3_HTTP_URL:-http://app:8080}
-      B3_MCP_URL: ${B3_MCP_URL:-http://app:8080/mcp}
+      # ADR-076: os smokes usam HTTP em `http://app:8083` (o multiplexador aceita
+      # os dois protocolos; HTTP evita depender de CA no cliente de teste).
+      B3_HTTP_URL: ${B3_HTTP_URL:-http://app:8083}
+      B3_MCP_URL: ${B3_MCP_URL:-http://app:8083/mcp}
     volumes:
       - b3o-lake:/data
       - ./data/out:/data/out
@@ -155,8 +146,8 @@ services:
       <<: *runtime-env
       DATABASE_URL: *database-url
     ports:
-      - "127.0.0.1:${B3_APP_PORT:-8083}:8080"
-      - "${B3_TLS_BIND:-127.0.0.1}:${B3_TLS_PORT:-8443}:8443"
+      # ADR-076: o multiplexador ocupa a 8083; o uvicorn --reload fica em loopback.
+      - "127.0.0.1:${B3_APP_PORT:-8083}:8083"
     volumes:
       - b3o-lake:/data
       - ./data/out:/data/out
@@ -172,12 +163,8 @@ services:
       - |
         set -eu
         alembic upgrade head
-        if [ "$${B3_TLS:-0}" = "1" ]; then
-          exec uvicorn b3o.api:app --reload --host 0.0.0.0 --port 8443 \
-            --ssl-certfile "/certs/$${B3_TLS_CERT:-$${B3_TLS_DOMAIN}}.crt" \
-            --ssl-keyfile "/certs/$${B3_TLS_CERT:-$${B3_TLS_DOMAIN}}.key"
-        fi
-        exec uvicorn b3o.api:app --reload --host 0.0.0.0 --port 8080
+        python -m b3o.localserve --no-backend &
+        exec uvicorn b3o.api:app --reload --host 127.0.0.1 --port 8080
 
   # one-shot: baixa e deriva (b3o prepare)
   prepare:
@@ -251,8 +238,8 @@ services:
     ipc: host
     environment:
       TZ: America/Sao_Paulo
-      # ADR-075: modo HTTP local padrão; com `B3_TLS=1`, sobrescreva a URL no `.env`.
-      B3_HTTP_URL: ${B3_HTTP_URL:-http://app:8080}
+      # ADR-076: mesmo socket, dois protocolos; o bench usa o lado HTTP.
+      B3_HTTP_URL: ${B3_HTTP_URL:-http://app:8083}
     depends_on:
       app:
         condition: service_started

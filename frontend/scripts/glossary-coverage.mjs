@@ -70,7 +70,7 @@ for (const file of walk(srcDir)) {
 
 const missingSlug = [...used.entries()].filter(([field]) => !fieldToSlug.has(field))
 
-const base = (process.env.B3_HTTP_URL ?? 'http://host.containers.internal:8080').replace(/\/$/, '')
+const base = (process.env.B3_HTTP_URL ?? 'http://app:8083').replace(/\/$/, '')
 let glossaryKeys
 try {
   const response = await fetch(`${base}/api/glossary`, {
@@ -83,7 +83,7 @@ try {
   glossaryKeys = new Set(body.data.entries.map((entry) => entry.key))
 } catch (cause) {
   console.error(`coverage: não consegui ler ${base}/api/glossary — ${cause.message}`)
-  console.error('subiu o app? use B3_HTTP_URL=http://host.containers.internal:<porta>')
+  console.error('subiu o app? use B3_HTTP_URL=http://app:8083 (ou a URL publicada)')
   process.exit(1)
 }
 

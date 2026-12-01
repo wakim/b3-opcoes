@@ -6,6 +6,10 @@
 # store do usuário (ou `Cert:\LocalMachine\Root` com -Machine) para que curl,
 # Edge/Chrome e clientes MCP na interface confiem na URL sem --insecure.
 #
+# Instalar a CA em `Trusted Root` exige confirmação interactiva do Windows; o
+# script não mexe no store por padrão. Use -Install num terminal visível (e clique
+# em "Sim" no diálogo), ou aponte o cliente MCP para ca-bundle.pem / b3o-local-ca.crt.
+#
 # Arquivos gravados em certs/ (bind read-only em /certs dentro dos containers):
 #   <CertName>.crt   folha + CA (cadeia completa para o uvicorn)
 #   <CertName>.key   chave privada em PKCS#8 PEM
@@ -16,8 +20,8 @@
 #   pwsh scripts/local-cert.ps1                  # emite se faltar < 30 dias
 #   pwsh scripts/local-cert.ps1 -Force           # emite sempre
 #   pwsh scripts/local-cert.ps1 -Status          # validade, SAN e confiança
-#   pwsh scripts/local-cert.ps1 -NoTrust         # não instala a CA no store
-#   pwsh scripts/local-cert.ps1 -NoRestart       # não reinicia a app
+#   pwsh scripts/local-cert.ps1 -Install         # instala a CA (diálogo do Windows)
+#   pwsh scripts/local-cert.ps1 -NoRestart       # não sobe/recria a app
 #
 # O uvicorn lê o certificado no start: renovar sem reiniciar não troca o certificado
 # em memória. Para voltar ao certificado da tailnet, remova B3_TLS_CERT do .env e
@@ -30,7 +34,7 @@ param(
     [string[]] $DnsName = @(),
     [switch] $Force,
     [switch] $Machine,
-    [switch] $NoTrust,
+    [switch] $Install,
     [switch] $NoRestart,
     [switch] $Status,
     [int] $RenewDays = 30,
@@ -108,7 +112,9 @@ function Write-Bundle {
             try { $roots += $cert.ExportCertificatePem() } catch { }
         }
     }
-    Write-Pem (Join-Path $certDir 'ca-bundle.pem') (($roots + $CaPem) -join '')
+    # ExportCertificatePem() não termina com newline: sem o separador, o OpenSSL
+    # lê `-----END CERTIFICATE----------BEGIN CERTIFICATE-----` e falha em load_cert_chain.
+    Write-Pem (Join-Path $certDir 'ca-bundle.pem') (($roots + $CaPem) -join "`n")
 }
 
 function New-LocalCertificate {
@@ -134,6 +140,9 @@ function New-LocalCertificate {
     $caReq.CertificateExtensions.Add(
         [System.Security.Cryptography.X509Certificates.X509KeyUsageExtension]::new(
             $ku::KeyCertSign -bor $ku::CrlSign, $true))
+    $ski = [System.Security.Cryptography.X509Certificates.X509SubjectKeyIdentifierExtension]::new(
+        $caReq.PublicKey, $false)
+    $caReq.CertificateExtensions.Add($ski)
     $ca = $caReq.CreateSelfSigned($notBefore, [datetimeoffset]::UtcNow.AddYears($CaYears))
 
     $leafKey = [System.Security.Cryptography.RSA]::Create(2048)
@@ -144,6 +153,11 @@ function New-LocalCertificate {
     $san.AddIpAddress([System.Net.IPAddress]::Parse('127.0.0.1'))
     $san.AddIpAddress([System.Net.IPAddress]::Parse('::1'))
     $leafReq.CertificateExtensions.Add($san.Build())
+    # OpenSSL exige Authority Key Identifier quando a cadeia tem mais de um
+    # certificado: sem ele o httpx/certifi recusa com "Missing Authority Key Identifier".
+    $leafReq.CertificateExtensions.Add(
+        [System.Security.Cryptography.X509Certificates.X509AuthorityKeyIdentifierExtension]::CreateFromCertificate(
+            $ca, $true, $false))
     $leafReq.CertificateExtensions.Add(
         [System.Security.Cryptography.X509Certificates.X509BasicConstraintsExtension]::new($false, $false, 0, $true))
     $leafReq.CertificateExtensions.Add(
@@ -160,7 +174,7 @@ function New-LocalCertificate {
 
     $caPem = $ca.ExportCertificatePem()
     Write-Pem $CaPath $caPem
-    Write-Pem "$Base.crt" ($leaf.ExportCertificatePem() + $caPem)
+    Write-Pem "$Base.crt" (($leaf.ExportCertificatePem(), $caPem) -join "`n")
     Write-Pem "$Base.key" $leafKey.ExportPkcs8PrivateKeyPem()
     return $ca
 }
@@ -230,31 +244,20 @@ Write-Host "    $crt"
 Write-Bundle (Get-Content $caCrt -Raw)
 Write-Host "bundle para clientes Python: $(Join-Path $certDir 'ca-bundle.pem')"
 
-if ($NoTrust) {
-    Write-Host "CA não instalada (-NoTrust): $caCrt"
+if (-not $Install) {
+    Write-Host "CA não instalada no store (use -Install num terminal visível): $caCrt"
+    Write-Host "  clientes Python: SSL_CERT_FILE=$(Join-Path $certDir 'ca-bundle.pem')"
+    Write-Host "  clientes Node:   NODE_EXTRA_CA_CERTS=$caCrt"
+} elseif (Assert-CaTrusted $ca) {
+    Write-Host "CA já estava em $(Get-TrustStore)"
 } else {
-    $store = Get-TrustStore
-    if (-not (Assert-CaTrusted $ca)) {
-        # X509Store.Add não abre o prompt de confirmação do Import-Certificate.
-        $location = if ($Machine) {
-            [System.Security.Cryptography.X509Certificates.StoreLocation]::LocalMachine
-        } else {
-            [System.Security.Cryptography.X509Certificates.StoreLocation]::CurrentUser
-        }
-        $x509Store = [System.Security.Cryptography.X509Certificates.X509Store]::new(
-            [System.Security.Cryptography.X509Certificates.StoreName]::Root, $location)
-        try {
-            $x509Store.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
-            $x509Store.Add($ca)
-            Write-Host "CA instalada em $store"
-        } catch {
-            Write-Warning "não foi possível instalar a CA em ${store}: $($_.Exception.Message)"
-            Write-Warning "instale manualmente $caCrt ou use -NoTrust e SSL_CERT_FILE=$caCrt"
-        } finally {
-            $x509Store.Close()
-        }
-    } else {
-        Write-Host "CA já estava em $store"
+    # O Windows exige confirmação interactiva para gravar em Trusted Root;
+    # certutil também a pede, por isso -Install é explícito.
+    $flag = if ($Machine) { '-addstore' } else { '-user -addstore' }
+    Write-Host "instalando CA em $(Get-TrustStore) — confirme o diálogo do Windows"
+    & certutil $flag -f Root $caCrt 2>&1 | Out-Host
+    if ($LASTEXITCODE -ne 0) {
+        Write-Warning "certutil falhou (exit $LASTEXITCODE); instale $caCrt à mão"
     }
 }
 
@@ -272,4 +275,4 @@ if (-not $NoRestart) {
     }
 }
 
-Write-Host "MCP: https://localhost:8443/mcp"
+Write-Host "MCP: https://localhost:8083/mcp"

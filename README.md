@@ -88,56 +88,57 @@ podman compose run --rm test python scripts/positions_smoke.py       # schema Po
 podman compose run --rm test python scripts/journal_smoke.py         # schema PostgreSQL descartável
 ```
 
-### Acesso local (padrão, sem certificado)
+### Acesso local: `http://` e `https://` na MESMA porta (8083)
 
-`http://localhost` é **contexto seguro** no navegador: PWA, service worker e
-`localhost` funcionam sem TLS e sem tailnet. O `app` publica `127.0.0.1:8083` →
-HTTP `:8080`; o MCP fica em `http://localhost:8083/mcp` e os smokes usam
-`http://app:8080` dentro do compose.
+O `b3o.localserve` (ADR-076) aceita os dois protocolos no mesmo socket: olha o
+primeiro byte, termina o TLS quando é handshake e repassa HTTP em claro para o
+uvicorn em loopback. As duas URLs são a mesma app:
+
+- `http://localhost:8083` — sem certificado; `localhost` é contexto seguro
+  (PWA e service worker funcionam).
+- `https://localhost:8083` — TLS com o certificado de `certs/` (local ou tailnet).
 
 ```powershell
 podman compose up -d app
-# PWA/API: http://localhost:8083        MCP: http://localhost:8083/mcp
-podman compose run --rm test python scripts/mcp_smoke.py
+# PWA/API: http://localhost:8083  e  https://localhost:8083  (MCP em /mcp)
+podman compose run --rm test python scripts/mcp_smoke.py   # HTTP via app:8083
 ```
 
-No modo local o `.env` é opcional. A **8080 do host é do Funnel de outro projeto**
-(`realestate`): nunca publique o b3o nela. A 8443 só tem listener com `B3_TLS=1`.
+A **8080 do host é do Funnel de outro projeto** (`realestate`): nunca publique o
+b3o nela. Não existe mais a porta 8443.
 
-### HTTPS opcional (`B3_TLS=1`)
-
-Dois certificados possíveis para o mesmo processo (`uvicorn --ssl-*`, ADR-074):
-
-**Local, sem tailnet** — `scripts/local-cert.ps1` emite uma CA própria e um
-certificado com SAN para `localhost`, `127.0.0.1`, `::1`, `app` e
-`host.containers.internal`, grava em `certs/` e instala a CA no store do usuário:
+**Certificado local, sem tailnet** — `scripts/local-cert.ps1` emite uma CA própria
+e um certificado com SAN para `localhost`, `127.0.0.1`, `::1`, `app` e
+`host.containers.internal`, grava a cadeia em `certs/` e o bundle `ca-bundle.pem`.
+A CA **não** é instalada no store por padrão (o Windows exige confirmação visual):
 
 ```powershell
-pwsh scripts/local-cert.ps1
+pwsh scripts/local-cert.ps1            # emite/renova certs/localhost-local.*
+pwsh scripts/local-cert.ps1 -Install   # uma vez, num terminal visível: confia na CA
 # .env:
 #   B3_TLS=1
 #   B3_TLS_CERT=localhost-local
-#   B3_TLS_HOST=app
-#   B3_HTTP_URL=https://app:8443
-#   B3_MCP_URL=https://app:8443/mcp
 podman compose up -d app
-# URL: https://localhost:8443
+# URL: https://localhost:8083   (sem -Install o navegador avisa da CA própria)
 ```
 
-**Tailnet** — `scripts/https-cert.ps1` (certificado `tailscale cert`) e a Serve:
+Sem instalar a CA, o `https://` abre com o aviso do navegador e o `http://`
+continua normal. Clientes Python podem usar `SSL_CERT_FILE=certs/ca-bundle.pem`.
+
+**Tailnet (opcional)** — remova `B3_TLS_CERT` do `.env` para usar o certificado
+da tailnet (`scripts/https-cert.ps1`, `certs/<B3_TLS_DOMAIN>.crt|.key`) e aponte
+a Serve para o próprio multiplexador (ele fala TLS na 8083):
 
 ```dotenv
 B3_TLS=1
 B3_TLS_DOMAIN=desktop-vlp5tqv.tail5745cb.ts.net
-B3_TLS_PORT=8443
 B3_MCP_ALLOWED_HOSTS=desktop-vlp5tqv.tail5745cb.ts.net,desktop-vlp5tqv.tail5745cb.ts.net:*
 ```
 
 ```powershell
-pwsh scripts/https-cert.ps1                              # cert em certs/<domínio>.crt|.key
+pwsh scripts/https-cert.ps1
 podman compose up -d app
-tailscale serve --bg --https=8443 https+insecure://127.0.0.1:8443
-tailscale serve status
+tailscale serve --bg --https=8443 https+insecure://127.0.0.1:8083
 # URL: https://desktop-vlp5tqv.tail5745cb.ts.net:8443
 ```
 
@@ -181,9 +182,8 @@ Frontend: **Vite + React + TypeScript + TanStack Router/Query** (SPA pura), em `
 podman compose --profile build run --rm web
 # lint + checagem de tipos (também no container)
 podman compose --profile build run --rm --entrypoint sh web -c "npm run lint && npm run typecheck"
-# cobertura campo↔glossário (precisa do app no ar; default host.containers.internal:8080)
-podman compose --profile build run --rm -e B3_HTTP_URL=http://host.containers.internal:8081 `
-  --entrypoint sh web -c "npm run coverage"
+# cobertura campo↔glossário (precisa do app no ar; default http://app:8083)
+podman compose --profile build run --rm --entrypoint sh web -c "npm run coverage"
 # dev server opcional (não é o caminho oficial de build)
 podman compose --profile dev up web-dev
 ```

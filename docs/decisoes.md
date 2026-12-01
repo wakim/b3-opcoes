@@ -996,7 +996,7 @@ Em qualquer outro caso: adote o default, registre, siga.
 
 ## ADR-075 — HTTP local é o padrão; TLS vira opt-in (`B3_TLS=1`)
 
-- **Data:** 2026-12-01 · **Status:** aplicada (pedido do dono: "não quero usar o tailscale, a app tem que funcionar localmente") · **Custo de reverter:** baixo (voltar `ports`/`command`/`healthcheck` do compose e `B3_TLS=1`)
+- **Data:** 2026-12-01 · **Status:** aplicada e **alterada pela ADR-076** (as duas portas viraram uma: HTTP e HTTPS na 8083) · **Custo de reverter:** baixo (voltar `ports`/`command`/`healthcheck` do compose e `B3_TLS=1`)
 - **Contexto:** a ADR-074 trocou o HTTP por TLS na 8443 e removeu o listener de 8083. Na prática o uso local quebrou: o PWA/bookmark em `http://localhost:8083` continuava abrindo pelo **cache do service worker**, mas todo `/api` falhava `net::ERR_FAILED` (origem sem listener) e a tela repetia o hint de `VITE_API_BASE` — parecia API fora do ar, e a API respondia normalmente (`/api/s/BOVAM175/2027-01-15` → 200). Em paralelo existia trabalho não commitado para um certificado local (`scripts/local-cert.ps1`, CA própria com SAN para `localhost`/`app`), que exige instalar CA e manter certificado.
 - **Decisão:**
   1. O `app` volta a falar **HTTP** por padrão, em `127.0.0.1:${B3_APP_PORT:-8083}` → `:8080` no container. `http://localhost` é **contexto seguro**, então PWA, service worker e escrita funcionam sem certificado e sem tailnet.
@@ -1005,5 +1005,27 @@ Em qualquer outro caso: adote o default, registre, siga.
   4. Healthcheck condicional: HTTP em `127.0.0.1:8080` no padrão; HTTPS em `127.0.0.1:8443` com contexto sem verificação quando `B3_TLS=1`.
   5. Smokes (`test`/`bench`) usam `http://app:8080` por padrão; o `app` ganhou `app,app:*` na allowlist do MCP para aceitar esse Host. Com `B3_TLS=1`, `B3_HTTP_URL`/`B3_MCP_URL` sobrescrevem no `.env`.
 - **Prova (01/12/2026, sessão 2026-11-30, modelo 8):** `GET http://localhost:8083/api/health` → **200**; `/api/screen` → **271 papéis, ok 151** (era 0 antes da correção do EXDEV); a mesma URL `http://localhost:8083/s/BOVAM175/2027-01-15` que mostrava o hint de API passa a renderizar a série com **zero** erro de console, sessão `2026-11-30`, ainda com o service worker antigo controlando a página; `mcp_smoke` **62/62** por `http://app:8080/mcp`; healthcheck do container `healthy`.
+- **Prova do certificado local (01/12/2026, 11:09):** `scripts/local-cert.ps1` gerou CA `b3o-local-ca` (SKI) e folha `CN=localhost` (AKI, SAN `localhost`/`127.0.0.1`/`::1`/`app`/`host.containers.internal`/`host.docker.internal`/`*.ts.net`, válida até 2028-12-01) com cadeia em `certs/localhost-local.crt` e bundle `certs/ca-bundle.pem`. `curl --ssl-no-revoke --cacert certs/b3o-local-ca.crt https://localhost:8443/api/health?probe=1` → **200**, `ssl_verify_result=0`; sem a CA, schannel recusa por revogação desconhecida (CA própria não tem CRL). A CA foi instalada em `Cert:\CurrentUser\Root` (thumbprint `B5DF…`) e `-Status` passou a reportar `True`, mas o curl/schannel do Windows **ainda** devolve `CRYPT_E_NO_REVOCATION_CHECK` — só passa com `--ssl-no-revoke`; clientes Go/Node/Python não checam CRL por default. Com `SSL_CERT_FILE=/certs/ca-bundle.pem`, `httpx` de dentro do compose → **200** em `https://app:8443` e `mcp_smoke` → **62/62 critérios PASS**, sem `--insecure`.
 - **Consequência:** o uso diário é local e não depende de tailnet nem de certificado; a 8443 fica reservada ao TLS opt-in. No celular, fora de `localhost`, o service worker exige HTTPS — aí é preciso `B3_TLS=1` e um certificado que cubra o hostname usado (o cert local cobre `localhost`, `127.0.0.1`, `::1`, `app`, `host.containers.internal`; **não** cobre IP de LAN). A 8080 do host continua sendo o Funnel de outro projeto e nunca deve receber o b3o.
 - **Revisar em:** se o uso no celular voltar a ser requisito, decidir entre DNS+CA local cobrindo o IP da LAN, tailnet (ADR-074) ou um proxy com ACME.
+
+---
+
+## ADR-076 — HTTP e HTTPS na MESMA porta 8083 (multiplexador `b3o.localserve`)
+
+- **Data:** 2026-12-01 · **Status:** aplicada (pedido do dono: "quero o http e HTTPS funcionando na porta 8083") · **Custo de reverter:** baixo (voltar `command`/`ports`/`healthcheck` do compose e remover `b3o/localserve.py`)
+- **Contexto:** a ADR-075 deixou HTTP local na 8083 e TLS opt-in na 8443. O dono pediu HTTP **e** HTTPS na mesma porta 8083. Uvicorn (como qualquer servidor HTTP) escuta um protocolo por socket: TLS e HTTP no mesmo número de porta não coexistem sem inspeção do primeiro byte.
+- **Decisão:**
+  1. `b3o/localserve.py` é um multiplexador: escuta `0.0.0.0:8083` no container, lê 1 byte e:
+     - `0x16` (TLS ClientHello) → termina TLS via `ssl.SSLObject` + `MemoryBIO` com o certificado de `certs/` e repassa HTTP em claro;
+     - outro byte (método HTTP) → repassa em claro.
+     Nos dois casos o backend é o uvicorn em `127.0.0.1:8080` (loopback), que continua sendo a única instância da app.
+  2. No modo padrão o próprio `localserve` sobe o uvicorn no mesmo loop (uma imagem, um processo); o `dev` usa `--no-backend` e mantém `uvicorn --reload`.
+  3. `B3_TLS=1` liga o lado TLS com o certificado local (`B3_TLS_CERT=localhost-local`) ou o da tailnet (`B3_TLS_DOMAIN`); `B3_TLS=0` deixa o mesmo socket só HTTP.
+  4. A porta publicada é só `127.0.0.1:8083`; **8443 deixa de existir**. Healthcheck bate em `https://127.0.0.1:8083` (B3_TLS=1) ou `http://127.0.0.1:8083`; smokes usam `http://app:8083` e/ou `https://app:8083` (o SAN do certificado local cobre `app`).
+  5. O `Host` é preservado (não reescrevemos cabeçalhos): a allowlist do MCP continua valendo.
+- **Prova (01/12/2026, sessão 2026-11-30, modelo 8):**
+  - Probe isolado (`--listen-port 18083 --backend-port 18080`): HTTP **200** e HTTPS **200** com `ssl.create_default_context(cafile=b3o-local-ca.crt)` no mesmo socket; `mcp_smoke` **62/62** em `http://…/mcp` e **62/62** em `https://…/mcp` (sem `--insecure`).
+  - Compose final: `GET http://localhost:8083/api/health` → 200; `GET https://localhost:8083/api/health` → 200 **com verificação** (CA local confiável no Windows); `/s/BOVAM175/2027-01-15` abre nas duas origens com **zero** erro de console e sessão `2026-11-30`; `mcp_smoke` **62/62** por `http://app:8083/mcp`.
+- **Consequência:** o endereço é um só (`localhost:8083`) e aceita os dois esquemas; HTTP não exige certificado e não há porta extra para lembrar. HTTPS exige a CA local confiável para não avisar (o `scripts/local-cert.ps1 -Install` é interativo). O shim adiciona um processo/socket e um ponto de terminação TLS em Python — não é proxy de borda e escuta só onde o compose publica. WebSocket/SSE do MCP passam porque o encaminhamento é byte a byte; HTTP/2 não é anunciado.
+- **Revisar em:** se aparecer requisito de HTTP/2 ou de terminação TLS por SNI/host, trocar o shim por um roteador dedicado; ou se o custo de manter o multiplexador superar o ganho, voltar a duas portas (ADR-075).

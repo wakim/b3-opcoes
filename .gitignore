@@ -28,6 +28,8 @@ frontend/.vite/
 .env
 docker-compose.override.yaml
 compose.override.yaml
+# ADR-074: certificado TLS local (chave privada não entra no git)
+certs/
 
 # banco local
 *.db

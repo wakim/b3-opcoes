@@ -18,6 +18,8 @@ __pycache__/
 .env
 .pytest_cache/
 .ruff_cache/
+# ADR-074: certificado/chave privada nunca entram no contexto de build
+certs/
 
 # F5.2: o glossário é a fonte única de /api/glossary — precisa entrar na imagem.
 # `docs/*` re-exclui o conteúdo de docs (a linha antiga era `docs/`); a última

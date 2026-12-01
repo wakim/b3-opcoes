@@ -59,21 +59,31 @@ services:
       <<: *runtime-env
       DATABASE_URL: *database-url
     ports:
-      # host 8083 por padrão (a 8080 do host é do Funnel público de outro projeto — ADR-045);
-      # B3_APP_PORT permite provar noutra porta quando a 8083
-      # está ocupada (a app dentro do container é sempre :8080)
-      - "127.0.0.1:${B3_APP_PORT:-8083}:8080"
+      # ADR-074: o TLS é do próprio processo (uvicorn --ssl-*), não de um proxy.
+      # Continua publicado só em 127.0.0.1 (a 8080 do host é do Funnel público de
+      # outro projeto — ADR-045); quem expõe é o `tailscale serve`, que agora
+      # fala https:// com a app. A porta interna é sempre 8443.
+      - "127.0.0.1:${B3_TLS_PORT:-8443}:8443"
+    volumes:
+      - b3o-lake:/data
+      - ./data/out:/data/out
+      - ./data/bench:/data/bench
+      # ADR-074: certificado emitido por `scripts/https-cert.ps1` (tailscale cert).
+      # Faltando o arquivo, o uvicorn não sobe — falha explícita, nunca HTTP silencioso.
+      - ./certs:/certs:ro
     command:
       - sh
       - -c
-      - alembic upgrade head && exec uvicorn b3o.api:app --host 0.0.0.0 --port 8080
+      - "alembic upgrade head && exec uvicorn b3o.api:app --host 0.0.0.0 --port 8443 --ssl-certfile /certs/${B3_TLS_DOMAIN}.crt --ssl-keyfile /certs/${B3_TLS_DOMAIN}.key"
     healthcheck:
-      # /api/health tem cache; a 1ª chamada depois de subir monta o Health inteiro (~2 s)
+      # /api/health tem cache; a 1ª chamada depois de subir monta o Health inteiro (~2 s).
+      # O certificado é do nome *.ts.net: em 127.0.0.1 o hostname não casa, por isso
+      # o contexto sem verificação (é loopback do mesmo container, não é a borda).
       test:
         - CMD
         - python
         - -c
-        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/api/health?probe=1', timeout=10)"
+        - "import ssl, urllib.request; urllib.request.urlopen('https://127.0.0.1:8443/api/health?probe=1', context=ssl._create_unverified_context(), timeout=10)"
       interval: 30s
       timeout: 15s
       retries: 3
@@ -92,6 +102,11 @@ services:
     environment:
       <<: *runtime-env
       DATABASE_URL: *database-url
+      # ADR-074: a app fala TLS. O nome *.ts.net resolve e valida a cadeia de
+      # dentro do container (medido: TLS 1.3, certifi aceita), então os smokes
+      # usam o nome e a verificação normal — nada de `--insecure`.
+      B3_HTTP_URL: https://${B3_TLS_DOMAIN}:${B3_TLS_PORT:-8443}
+      B3_MCP_URL: https://${B3_TLS_DOMAIN}:${B3_TLS_PORT:-8443}/mcp
     volumes:
       - b3o-lake:/data
       - ./data/out:/data/out
@@ -120,11 +135,12 @@ services:
       <<: *runtime-env
       DATABASE_URL: *database-url
     ports:
-      - "127.0.0.1:${B3_APP_PORT:-8083}:8080"
+      - "127.0.0.1:${B3_TLS_PORT:-8443}:8443"
     volumes:
       - b3o-lake:/data
       - ./data/out:/data/out
       - ./data/bench:/data/bench
+      - ./certs:/certs:ro
       - ./backend/src:/app/src
       - ./backend/migrations:/app/migrations
       - ./backend/alembic.ini:/app/alembic.ini
@@ -132,7 +148,7 @@ services:
     command:
       - sh
       - -c
-      - alembic upgrade head && exec uvicorn b3o.api:app --reload --host 0.0.0.0 --port 8080
+      - "alembic upgrade head && exec uvicorn b3o.api:app --reload --host 0.0.0.0 --port 8443 --ssl-certfile /certs/${B3_TLS_DOMAIN}.crt --ssl-keyfile /certs/${B3_TLS_DOMAIN}.key"
 
   # one-shot: baixa e deriva (b3o prepare)
   prepare:
@@ -206,7 +222,8 @@ services:
     ipc: host
     environment:
       TZ: America/Sao_Paulo
-      B3_HTTP_URL: http://app:8080
+      # ADR-074: a app fala TLS na 8443; o nome *.ts.net valida de dentro da rede
+      B3_HTTP_URL: https://${B3_TLS_DOMAIN}:${B3_TLS_PORT:-8443}
     depends_on:
       app:
         condition: service_started

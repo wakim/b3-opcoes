@@ -79,33 +79,44 @@ podman compose run --rm test b3o metrics --date 2026-11-19
 podman compose run --rm test b3o evaluate --date 2026-11-23       # avalia previsões pendentes do Diário
 podman compose run --rm test b3o struct --date 2026-11-19 `
   --underlying PETR4 --leg "option:PETRL44:short:100" --leg "stock:PETR4:long:100" --capital 5000
-podman compose up -d app                                 # HTTP + MCP (/mcp) em 127.0.0.1:8080
-# se a 8080 do host estiver ocupada por outro projeto:
-$env:B3_APP_PORT="8081"; podman compose up -d app
-# prova do MCP/HTTP (container → app):
-podman compose run --rm -e B3_MCP_URL=http://host.containers.internal:8081/mcp `
-  -e B3_HTTP_URL=http://host.containers.internal:8081 test python scripts/mcp_smoke.py
-podman compose run --rm -e B3_MCP_URL=http://host.containers.internal:8081/mcp `
-  -e B3_HTTP_URL=http://host.containers.internal:8081 test python scripts/structure_smoke.py
-podman compose run --rm -e B3_HTTP_URL=http://host.containers.internal:8081 test python scripts/liquid_smoke.py
+pwsh scripts/https-cert.ps1                              # emite/renova o certificado e reinicia o app
+# o app fala TLS (ADR-074): sem certs/<domínio>.crt|.key o uvicorn não sobe
+podman compose up -d app                                 # HTTPS + MCP (/mcp) em 127.0.0.1:8443
+pwsh scripts/https-cert.ps1 -Status                      # validade e dias restantes
+# prova do MCP/HTTP (container → app); o compose injeta B3_MCP_URL/B3_HTTP_URL
+podman compose run --rm test python scripts/mcp_smoke.py
+podman compose run --rm test python scripts/structure_smoke.py
+podman compose run --rm test python scripts/liquid_smoke.py
 podman compose run --rm test python scripts/positions_smoke.py       # schema PostgreSQL descartável
 podman compose run --rm test python scripts/journal_smoke.py         # schema PostgreSQL descartável
 ```
 
-Neste host, o b3o roda na **8083** e é publicado **somente na tailnet** pela Serve na
-**8443**. A 443 já tem um Funnel público de outro projeto (`realestate`) e não deve ser
-sobrescrita. O `.env` local (ignorado pelo git) fica assim:
+Neste host, o b3o roda na **8443** (TLS no próprio processo, `uvicorn --ssl-*`) e é
+publicado **somente na tailnet** pela Serve. A 443 já tem um Funnel público de outro
+projeto (`realestate`) e não deve ser sobrescrita. O `.env` local (ignorado pelo git)
+fica assim:
 
 ```dotenv
-B3_APP_PORT=8083
+B3_TLS_DOMAIN=desktop-vlp5tqv.tail5745cb.ts.net
+B3_TLS_PORT=8443
 B3_MCP_ALLOWED_HOSTS=desktop-vlp5tqv.tail5745cb.ts.net,desktop-vlp5tqv.tail5745cb.ts.net:*
 ```
 
 ```powershell
+pwsh scripts/https-cert.ps1                              # cert em certs/<domínio>.crt|.key
 podman compose up -d app
-tailscale serve --bg --https=8443 http://127.0.0.1:8083
+tailscale serve --bg --https=8443 https+insecure://127.0.0.1:8443
 tailscale serve status
 # URL: https://desktop-vlp5tqv.tail5745cb.ts.net:8443
+```
+
+O certificado da tailnet vale **90 dias e não se renova sozinho**: agende o script
+(1×/dia) para não perder o PWA nem o MCP. Ele só reemite quando faltam menos de 21
+dias e reinicia o `app` (o uvicorn lê o arquivo no start):
+
+```powershell
+schtasks /Create /TN "b3o-cert" /SC DAILY /ST 09:00 /F `
+  /TR "pwsh -NoProfile -File C:\Users\wakim\Projects\b3-opcoes\scripts\https-cert.ps1"
 ```
 
 **Não use `tailscale funnel` para o b3o:** a leitura não tem autenticação e o Funnel

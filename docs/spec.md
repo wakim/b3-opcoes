@@ -81,7 +81,7 @@ intraday e qualquer preço vivo · OI com mais de 10 dias · fundamentos · not�
   4. CVM dados abertos           semanal: índice ITR/DFP (datas de entrega) + FCA (ticker ↔ empresa)
   → validate → reconstrói a partição do ano corrente (atômico) → derive → ingest_state
 
-[app] FastAPI long-lived, 127.0.0.1:8080
+[app] FastAPI long-lived (TLS), 127.0.0.1:8443
   /mcp    MCP Streamable HTTP            (agente, read-only)
   /api/*  JSON                            (PWA)
   /       estático de frontend/dist       (build Vite, gerado no estágio Node)
@@ -91,7 +91,7 @@ intraday e qualquer preço vivo · OI com mais de 10 dias · fundamentos · not�
 
 | Serviço | Profile | Imagem | Para quê |
 |---|---|---|---|
-| `app` | — | `target: runtime` | FastAPI + `/mcp`, `127.0.0.1:8080`, sem deps de dev |
+| `app` | — | `target: runtime` | FastAPI + `/mcp` com TLS (`uvicorn --ssl-*`), `127.0.0.1:8443`, sem deps de dev |
 | `test` | — | `target: dev` | container de ferramentas: `b3o …`, `python`, `ruff` (não há suíte de testes — ADR-019) |
 | `dev` | `dev` | `target: dev` | `uvicorn --reload` com `backend/src/` e `backend/config.yaml` montados |
 | `prepare` | `jobs` | `target: runtime` | one-shot `b3o prepare` |
@@ -103,7 +103,7 @@ Regras do ambiente:
 
 - O lake vive no volume nomeado `b3o-lake` em `/data` (`B3_DATA_DIR=/data`); só `./data/out` e `./data/bench` são bind (ADR-072). `.venv` e `node_modules` vivem em **volumes nomeados** — no bind mount do Windows eles não preservam modo e ficam lentos.
 - `TZ=America/Sao_Paulo` no container; a data de referência continua vindo do arquivo, nunca do relógio.
-- Porta publicada sempre em `127.0.0.1` no host: quem expõe é o `tailscale serve`.
+- Porta publicada sempre em `127.0.0.1` no host: quem expõe é o `tailscale serve`. Desde a ADR-074 o `app` fala **TLS** (8443) com certificado de `tailscale cert` em `certs/`.
 - `.env` opcional (`env_file` com `required: false`): `APP_TOKEN`, `B3_DATA_DIR`, `LOG_LEVEL`.
 - `app`, `prepare` e `prepare-watch` compartilham a **mesma** imagem: um `model_version` só, sem duas cópias do cálculo.
 - Limite do motor nesta máquina: 8 vCPU e ~3,7 GiB de RAM. Ingestão é streaming (nunca carregar o TXT inteiro em memória) e o pico de RSS entra no `health`.
@@ -115,14 +115,20 @@ O COTAHIST anual do ano corrente chega **inteiro** a cada dia. Por isso não há
 
 **Contexto seguro (bloqueante para o PWA):** service worker e instalação exigem HTTPS ou localhost. Em `http://192.168.x.x` **não instala e o cache offline não funciona**.
 
-Caminho escolhido: **`tailscale serve`** no host, apontando para a porta local da app:
+Caminho escolhido: **`tailscale serve`** no host, apontando para a porta local da app, que
+desde a ADR-074 fala **TLS** por conta própria (`uvicorn --ssl-*`, certificado de
+`tailscale cert` em `certs/`, script `scripts/https-cert.ps1`):
 
 ```bash
-tailscale serve --bg --https=443 http://127.0.0.1:8080
-# PWA em https://<host>.<tailnet>.ts.net  (certificado válido, contexto seguro)
+# neste host a 443 é o Funnel público de outro projeto (ADR-037): use a 8443
+tailscale serve --bg --https=8443 https+insecure://127.0.0.1:8443
+# PWA em https://<host>.<tailnet>.ts.net:8443  (certificado válido, contexto seguro)
 ```
 
-Sem Caddy, sem certificado manual, sem container extra. A app fica publicada em `127.0.0.1:8080` (dentro do compose, `ports: ["127.0.0.1:8080:8080"]`) e só a tailnet a alcança. Funciona nos dois aparelhos, em qualquer rede.
+Sem Caddy, sem container extra. A app fica publicada em `127.0.0.1:8443` (dentro do
+compose, `ports: ["127.0.0.1:8443:8443"]`) e só a tailnet a alcança. O certificado vale
+90 dias e é renovado pelo script (`-Status` mostra os dias restantes), não pelo serve.
+Funciona nos dois aparelhos, em qualquer rede.
 
 Autenticação: leitura liberada na tailnet; **escrita** (`POST /api/*`) exige `X-App-Token` **só quando `APP_TOKEN` está definido** (guardado no `localStorage` após a primeira digitação); com `APP_TOKEN` vazio as escritas ficam abertas e o acesso é controlado pela rede (ADR-045). Deploy público futuro = a mesma app atrás de Caddy/HTTPS, com Basic auth (padrão do projeto Imoveis).
 
@@ -356,7 +362,7 @@ position(id, date=None)                                 -> PositionDetail
 
 ## 8. MCP
 
-Streamable HTTP montado em `/mcp` no mesmo FastAPI (`127.0.0.1:8080/mcp`). Expõe as leituras **descritivas** da §7 (hoje: `health`, `screen`, `underlying`, `chain`, `series`, `events`, `structure_eval`; `positions` no F6), com os nomes canônicos (nomes antigos da doc de arquitetura — `option_chain`, `data_health`, `underlying_overview` — não existem). A tool `series` aceita `date: str | None`; o default continua sendo a última sessão e a data explícita é um corte histórico, nunca uma captura externa.
+Streamable HTTP montado em `/mcp` no mesmo FastAPI (`https://127.0.0.1:8443/mcp`; TLS desde a ADR-074). Expõe as leituras **descritivas** da §7 (hoje: `health`, `screen`, `underlying`, `chain`, `series`, `events`, `structure_eval`; `positions` no F6), com os nomes canônicos (nomes antigos da doc de arquitetura — `option_chain`, `data_health`, `underlying_overview` — não existem). A tool `series` aceita `date: str | None`; o default continua sendo a última sessão e a data explícita é um corte histórico, nunca uma captura externa.
 
 `positions` (F6) existe para o agente **conhecer a exposição que você já tem**. O produto não recomenda (ADR-024); a descrição de `screen` e de `structure_eval` instruirá o agente a chamar `positions` antes de **comentar** um papel; sem isso, ele sugeriria dobrar exposição em PETR4 sem saber que você já está vendido em vol.
 

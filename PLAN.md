@@ -829,6 +829,14 @@ Nenhuma fórmula gravada muda; `model_version` segue 5.
 - [x] **F13.4** Dropdown de vencimento: Leigo mostra data + IV no dinheiro, sem ticker; Expert preserva o ticker ATM como referência técnica. **Feito:** Leigo `15/01/2027 · IV no dinheiro 30,9%`; Expert `15/01/2027 · ATM VALEA601 · IV 30,9%`.
 - [x] **F13.5** `npm run lint` + `tsc --noEmit`, build no container, API/MCP e smokes existentes verdes; navegador em 412/1280/1440 × Expert/Leigo, zero erro de console e overflow do documento. **Feito:** build + cobertura do glossário (51 verbetes); smokes MCP 62/62, liquidez 24/24, estruturas 93/93, carteira 49/49, diário 43/43; seis combinações de viewport/perfil com zero erro e `scrollWidth == width`. Evidência: `data/out/f13-chain-20261129/ui-report.json` e capturas PNG.
 
+## F14 — HTTPS no próprio processo (pedido do dono, 30/11/2026)
+
+**Objetivo:** o projeto responder HTTPS sozinho, sem depender de um proxy para falar TLS,
+mantendo um processo e uma porta (D15) e sem tocar no Funnel da 443 de outro projeto.
+
+- [x] **F14.1** `app`/`dev` sobem `uvicorn --ssl-*` na 8443 com certificado de `tailscale cert` em `certs/` (bind read-only, fora do git); `scripts/https-cert.ps1` emite/renova (`-Status`, `-Force`, `-NoRestart`) e reinicia o app; `test`/`bench` recebem `B3_HTTP_URL`/`B3_MCP_URL` em `https://${B3_TLS_DOMAIN}:8443`; healthcheck em HTTPS sem verificação (loopback, certificado do nome da tailnet); `tailscale serve` passa a usar `https+insecure://127.0.0.1:8443` com a 443 do `realestate` intacta. **Feito (ADR-074):** `curl --resolve <domínio>:8443:127.0.0.1 https://<domínio>:8443/api/health` → **200** com `ssl_verify_result=0`; `http://127.0.0.1:8443` → **conexão vazia** (não há queda para HTTP); via serve → 200; `GET /` 200 `no-store` com carimbo `2026-11-27`; healthcheck `healthy`; **`mcp_smoke` 62/62, `structure_smoke` 93/93, `liquid_smoke` 24/24**; `-Status` → expira 2027-02-18 (79 dias) e `-Force` devolve `Public cert unchanged` do `tailscale cert`.
+- [ ] **F14.2** Renovação agendada do certificado (90 dias, não se renova sozinho): `schtasks` diário rodando `scripts/https-cert.ps1`. **Pendente:** o comando está no `README.md`; sem ele a data-limite é ~2027-02-18.
+
 ## Fontes (medidas em 26/11/2026)
 
 | Fonte | Acesso | O que entrega | Restrição |
@@ -1001,19 +1009,21 @@ podman compose run --rm test b3o health                     # saúde do lake (o 
 podman compose run --rm test ruff check src                  # lint
 podman compose run --rm prepare                          # baixa e deriva
 podman compose run --rm app b3o health                    # saúde do lake
-podman compose up -d app                                  # 127.0.0.1:8080 (HTTP + /mcp)
+podman compose up -d app                                  # 127.0.0.1:8443 (HTTPS + /mcp)
 podman compose up -d prepare-watch                         # serviço padrão: prepare ao iniciar e a cada hora (ADR-036)
 podman compose --profile dev up dev                        # backend com --reload
 ```
 
 | Variável | Uso |
 |---|---|
-| `B3_DATA_DIR` | raiz do lake no container (`/data`, bind de `./data`) |
-| `B3_APP_PORT` | porta publicada no host (default `8080`; a app no container é sempre `:8080`) |
+| `B3_DATA_DIR` | raiz do lake no container (`/data`, volume nomeado — ADR-072) |
+| `B3_TLS_DOMAIN` | nome da tailnet do certificado (ex.: `host.tailnet.ts.net`); **obrigatório** desde a ADR-074 |
+| `B3_TLS_PORT` | porta TLS publicada no host (default `8443`; a app no container é sempre `:8443`) |
 | `APP_TOKEN` | token das escritas |
 | `TZ` | `America/Sao_Paulo` no container (só log; a data vem do arquivo) |
 
-Porta: `8080` (app + `/mcp`), publicada em `127.0.0.1`, exposta só pela tailnet.
+Porta: `8443` (app + `/mcp`), **TLS no próprio processo** (`uvicorn --ssl-*`, certificado de
+`scripts/https-cert.ps1`), publicada em `127.0.0.1`, exposta só pela tailnet.
 
 **Diagnóstico rápido** (quando o container "não vê" um arquivo): `podman machine ssh` e conferir o mount; no Windows os arquivos do bind aparecem como `nobody:root`, o que é esperado.
 

@@ -523,6 +523,7 @@ def series_payload(
         "vega_brl": detail.vega_brl,
         "iv_fwd_sensitivity_pts": detail.iv_fwd_sensitivity_pts,
         "iv_site_pct": detail.iv_site_pct,
+        "roundtrip_vol_pts": detail.roundtrip_vol_pts,
         "last": jsonable(detail.last),
         "history": history,
         "counts": {"history": len(detail.history)},

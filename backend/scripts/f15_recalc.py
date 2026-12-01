@@ -129,12 +129,23 @@ def _adjust(rows, scale: dict[date, float], cash: dict[date, float], as_of: date
 
 
 def _wilder(values: np.ndarray, period: int) -> np.ndarray:
+    """Wilder com semente = média simples do primeiro bloco de `period` valores finitos.
+
+    O `nan` estrutural do início (o DX do ADX só existe depois de 2·period barras)
+    não pode envenenar a semente: é a mesma regra do módulo do projeto.
+    """
     result = np.full(len(values), np.nan)
+    finite = np.isfinite(values).astype(np.int64)
     if len(values) < period:
         return result
-    result[period - 1] = values[:period].mean()
+    counts = np.convolve(finite, np.ones(period, dtype=np.int64), mode="valid")
+    hits = np.flatnonzero(counts == period)
+    if hits.size == 0:
+        return result
+    start = int(hits[0])
+    result[start + period - 1] = values[start : start + period].mean()
     alpha = 1.0 / period
-    for index in range(period, len(values)):
+    for index in range(start + period, len(values)):
         result[index] = result[index - 1] + alpha * (values[index] - result[index - 1])
     return result
 
@@ -195,6 +206,10 @@ def _indicators(adj, bench_close: dict[date, float]):
     for index in range(1, len(close)):
         up = high[index] - high[index - 1]
         down = low[index - 1] - low[index]
+        # Empate de preço (diferença relativa <= 1e-12) vale 0 nos dois DMs: a
+        # comparação estrita decidiria o empate pelo último bit da escala.
+        if abs(up - down) <= 1e-12 * max(abs(up), abs(down)):
+            continue
         plus_dm[index] = up if (up > down and up > 0) else 0.0
         minus_dm[index] = down if (down > up and down > 0) else 0.0
     tr_s = _wilder(true_range, 14)
@@ -221,17 +236,17 @@ def _indicators(adj, bench_close: dict[date, float]):
     running = np.maximum.accumulate(window)
     out["max_drawdown_252_pct"] = float(100.0 * np.min(window / running - 1.0))
 
-    pairs = []
-    for index in range(1, len(dates)):
-        if dates[index] in bench_close and dates[index - 1] in bench_close:
-            pairs.append(
-                (
-                    math.log(close[index] / close[index - 1]),
-                    math.log(
-                        bench_close[dates[index]] / bench_close[dates[index - 1]]
-                    ),
-                )
-            )
+    # §4.4: primeiro a INTERSEÇÃO de datas, depois os retornos (o IBOV11 é esparso;
+    # parear retornos prontos de cada lado daria outro número).
+    common = [day for day in dates if day in bench_close]
+    close_by_date = dict(zip(dates, close, strict=True))
+    pairs = [
+        (
+            math.log(close_by_date[common[index]] / close_by_date[common[index - 1]]),
+            math.log(bench_close[common[index]] / bench_close[common[index - 1]]),
+        )
+        for index in range(1, len(common))
+    ]
     pairs = pairs[-252:]
     stock = np.array([pair[0] for pair in pairs])
     market = np.array([pair[1] for pair in pairs])
@@ -265,14 +280,18 @@ def main() -> int:
     bench_rows = _raw(con, BENCH, start, last)
     bench_close = {row[0]: row[4] / 100.0 for row in bench_rows}
 
-    metrics = con.execute(
+    cursor = con.execute(
         "SELECT * FROM read_parquet(?) WHERE refdate=?",
         [
             [str(p) for p in sorted((DATA_DIR / "metrics_stock").glob("year=*/part-0.parquet"))],
             last,
         ],
-    ).fetchdf()
-    ours = {row["ticker"]: row for _, row in metrics.iterrows()}
+    )
+    names = [item[0] for item in cursor.description]
+    ours = {
+        row[names.index("ticker")]: dict(zip(names, row, strict=True))
+        for row in cursor.fetchall()
+    }
 
     results = []
     for ticker in TICKERS:

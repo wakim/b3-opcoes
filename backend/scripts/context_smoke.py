@@ -67,15 +67,16 @@ def banned(body: Any) -> list[str]:
     return sorted(set(BANNED.findall(text)))
 
 
-def universe_tickers(http: httpx.Client) -> list[str]:
+async def universe_tickers(http: httpx.AsyncClient) -> list[str]:
+    """Universo da sessão: `/api/screen` paginado (a linha sem métrica também é papel)."""
     tickers: list[str] = []
     offset = 0
     while True:
-        response = http.get("/api/screen", params={"max_rows": 60, "offset": offset})
+        response = await http.get("/api/screen", params={"max_rows": 60, "offset": offset})
         response.raise_for_status()
         body = response.json()
         rows = body.get("data", {}).get("rows") or []
-        tickers.extend(str(row["ticker"]) for row in rows if row.get("in_universe"))
+        tickers.extend(str(row["underlying"]) for row in rows if row.get("underlying"))
         next_offset = (body.get("meta") or {}).get("next_offset")
         if next_offset is None or next_offset <= offset:
             break
@@ -88,9 +89,7 @@ def iv_window_check(ticker: str, as_of: date) -> tuple[int, int, int]:
     con = duckdb.connect()
     metrics = [
         str(path)
-        for path in sorted(
-            Path(DATA_DIR, "metrics_underlying").glob("year=*/part-0.parquet")
-        )
+        for path in sorted(Path(DATA_DIR, "metrics_underlying").glob("year=*/part-0.parquet"))
     ]
     rows = con.execute(
         "SELECT refdate, iv_atm_30d FROM read_parquet(?) "
@@ -121,13 +120,14 @@ def _lake_bars_after(session: date, as_of: date) -> int:
         con = duckdb.connect()
         paths = [
             str(path)
-            for path in sorted(
-                Path(DATA_DIR, "raw_cotahist").glob("year=*/part-0.parquet")
-            )
+            for path in sorted(Path(DATA_DIR, "raw_cotahist").glob("year=*/part-0.parquet"))
         ]
-        _LAKE = [row[0] for row in con.execute(
-            "SELECT DISTINCT refdate FROM read_parquet(?) ORDER BY 1", [paths]
-        ).fetchall()]
+        _LAKE = [
+            row[0]
+            for row in con.execute(
+                "SELECT DISTINCT refdate FROM read_parquet(?) ORDER BY 1", [paths]
+            ).fetchall()
+        ]
         con.close()
     return len([day for day in _LAKE if session < day <= as_of])
 
@@ -138,8 +138,12 @@ async def main_async() -> int:
         Client(MCP_URL) as client,
     ):
         health = (await http.get("/api/health")).json()
-        last = date.fromisoformat(health["last_session"])
-        tickers = universe_tickers(http)
+        health_data = health.get("data") or {}
+        last = date.fromisoformat(health_data["last_session"])
+        expected_stock_version = ((health_data.get("f15") or {}).get("stock_metrics") or {}).get(
+            "stock_version"
+        )
+        tickers = await universe_tickers(http)
         print(f"sessão {last} · {len(tickers)} papel(is) no universo")
         check(len(tickers) > 0, "universo não vazio", str(len(tickers)))
 
@@ -161,7 +165,10 @@ async def main_async() -> int:
                 print(f"  {ticker}: HTTP {response.status_code} {body.get('error')}")
                 continue
             data = body.get("data") or {}
-            if body.get("as_of_session") is None or data.get("stock_version") != 1:
+            envelope_ok = body.get("as_of_session") is not None and (
+                data.get("stock_version") == expected_stock_version
+            )
+            if not envelope_ok:
                 failures += 1
                 print(f"  {ticker}: envelope/stock_version inválido")
             hits = banned(body)

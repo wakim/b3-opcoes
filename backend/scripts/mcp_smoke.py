@@ -8,8 +8,9 @@ contra o servidor `app` no ar. O que ele prova, com saída colada:
    vocabulário preditivo;
 2. `screen` de 19/11 devolve 289/163/126, IV mediana 31,404 e VRP −32,511
    (n=32, modelo 8 — EGIE3/ENEV3/HAPV3/TAEE11 perdem o forward do 2º vencimento
-   pelo mínimo de pares, ADR-070; 31,112/−32,511 n=36 no modelo 7; n=34 no 6, 31,146/−32,477 n=36 no modelo 5 e 31,43/−30,66
-   n=35 no modelo 2 — conferidas no Parquet em 29/11/2026), com no máximo 60
+   pelo mínimo de pares, ADR-070; 31,112/−32,511 n=36 no modelo 7; n=34 no 6,
+   31,146/−32,477 n=36 no modelo 5 e 31,43/−30,66 n=35 no modelo 2 — conferidas
+   no Parquet em 29/11/2026), com no máximo 60
    linhas e `truncated` coerente;
 3. `underlying PETR4` traz spot 42,67, IV 31,40 (modelo 6 em diante; 31,43 até o 5),
    88/782 séries, 25 vencimentos;

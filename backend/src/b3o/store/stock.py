@@ -25,8 +25,14 @@ import pyarrow.parquet as pq
 from b3o.fsutil import replace_file
 from b3o.ingest.errors import SourceError, SourceFailure
 
-STOCK_VERSION = 1
-"""Versão das métricas da F15 (contrato §3, ADR-077); `metrics/stock.py` reexporta."""
+STOCK_VERSION = 2
+"""Versão das métricas da F15 (contrato §3, ADR-077); `metrics/stock.py` reexporta.
+
+Histórico: **1** = primeira versão (01/12/2026); **2** = invariância à escala do
+`adx14`/`±DI` e do `open_gaps_60` (empates de preço resolvidos por tolerância
+relativa — ver `derive/technical.py`) + caminho lento do `adjust_late_publication`
+(`metrics/stock.py`). Subir a versão exige `b3o stock-metrics --backfill`.
+"""
 
 METRICS_STOCK_TABLE = "metrics_stock"
 FX_TABLE = "fx"
@@ -409,7 +415,11 @@ def _publish(
     new = pa.Table.from_pylist(rows, schema=schema)
     if merge_days and target.is_file():
         _check_schema(target, schema)
-        existing = pq.read_table(target)
+        # `schema=` explícito: sem ele o pyarrow entrega o campo filho da lista de
+        # `flags` com o nome que o arquivo tem (`element`) e o concat herda esse
+        # nome — a partição saía com bytes diferentes do backfill sem nenhum valor
+        # diferente (armadilha registrada no AGENTS: sha256 não prova valor).
+        existing = pq.read_table(target, schema=schema)
         keep = pc.invert(pc.is_in(existing["refdate"], value_set=pa.array(sorted(merge_days))))
         table = pa.concat_tables([existing.filter(keep), new])
     else:

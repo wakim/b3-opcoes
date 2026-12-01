@@ -3,9 +3,16 @@
 Por papel, **uma vez** por execução: carrega as barras desde a 1ª sessão do lake,
 monta a série final ajustada (§4.1.5), calcula os vetores de §4.2–§4.4 e lê a
 posição de cada sessão pedida. Os campos `_brl` são divididos por `K_d` (§4.1.6)
-— o atalho provado em `scripts/f15_recalc.py`; os invariantes a escala (retornos,
-`_pct`, RSI, ADX, %B, beta, skew, drawdown) não mudam. §4.6.1, §4.7 e §4.8 são
-calculados por sessão.
+— o atalho provado em `scripts/f15_slow_path.py`; os invariantes a escala
+(retornos, `_pct`, RSI, ADX, %B, beta, skew, drawdown) não mudam. §4.6.1, §4.7 e
+§4.8 são calculados por sessão.
+
+**Exceção ao atalho** (§4.1.6): provento com `published_on > ex_date` (aprovado
+depois da data ex, dado torto) faz o `K_d` incluir na sessão `d` um evento que em
+`d` ainda não era público. As sessões `d` com `ex_date <= d < published_on` são
+recalculadas pelo caminho lento — `adjust_bars(as_of=d)` de novo, vetores de novo,
+leitura na posição de `d` e **nenhuma** divisão por `K_d` —, e a linha leva a flag
+`adjust_late_publication`. Fora dessas sessões o atalho vale.
 
 Versão própria: `STOCK_VERSION` (não mexe em `model_version`). Mudou fórmula da
 F15 → sobe a versão → `b3o stock-metrics --backfill`.
@@ -44,6 +51,7 @@ FLAG_INSUFFICIENT_HISTORY = "insufficient_history"
 FLAG_BENCHMARK_MISSING = "benchmark_missing"
 FLAG_FX_MISSING = "fx_missing"
 FLAG_LENDING_UNAVAILABLE = "lending_unavailable"
+FLAG_LATE_PUBLICATION = "adjust_late_publication"
 
 #: Colunas `_brl` que a escala divide por `K_d` (tudo o que é nível de preço).
 _PRICE_LEVEL_COLUMNS = (
@@ -139,18 +147,29 @@ def run_stock_metrics(
         raw_qty = {bar.refdate: float(bar.qty) for bar in bars}
         position = {day: index for index, day in enumerate(adj.dates)}
         lend_rows = lending.get(ticker, [])
+        slow_days = _late_publication_days(wanted, cash_events)
+        slow_cache: dict[date, tuple[Any, dict[str, Any], int]] = {}
 
         for day in wanted:
             index = position.get(day)
             if index is None:
                 continue
+            if day in slow_days:
+                if day not in slow_cache:
+                    slow_cache[day] = _slow_vectors(
+                        bars, scale_events, cash_events, day, bench=bench, fx=fx
+                    )
+                row_adj, row_tech, row_index = slow_cache[day]
+                row_dist: dict[str, Any] = {}
+            else:
+                row_adj, row_tech, row_index, row_dist = adj, tech, index, dist
             row, flags = _row_for(
                 ticker=ticker,
                 day=day,
-                index=index,
-                adj=adj,
-                tech=tech,
-                dist=dist,
+                index=row_index,
+                adj=row_adj,
+                tech=row_tech,
+                dist=row_dist,
                 raw_close=raw_close,
                 raw_qty=raw_qty,
                 bench=bench,
@@ -162,6 +181,7 @@ def run_stock_metrics(
                 declared=declared,
                 scale_events=scale_events,
                 cash_events=cash_events,
+                slow_path=day in slow_days,
             )
             rows.append(row)
             for name in flags:
@@ -191,6 +211,42 @@ def run_stock_metrics(
     )
 
 
+def _late_publication_days(days: list[date], cash_events: list[CashEvent]) -> set[date]:
+    """Sessões que o atalho `K_d` não alcança (§4.1.6): `ex_date <= d < published_on`.
+
+    Provento publicado **depois** da data ex entra no `K_d` da série final mas não
+    era público em `d`; entre a data ex e a publicação, a série como se via em `d`
+    não tem esse fator, então essas sessões são recalculadas pelo caminho lento.
+    """
+    result: set[date] = set()
+    for event in cash_events:
+        if event.published_on > event.ex_date:
+            result.update(day for day in days if event.ex_date <= day < event.published_on)
+    return result
+
+
+def _slow_vectors(
+    bars: list,
+    scale_events: list[ScaleEvent],
+    cash_events: list[CashEvent],
+    day: date,
+    *,
+    bench: dict[date, float],
+    fx: dict[date, float],
+) -> tuple[Any, dict[str, Any], int]:
+    """Caminho lento da §4.1.6: série como se via em `day`, vetores e posição de `day`.
+
+    `adjust_bars` não trunca as barras em `as_of` (ele só filtra eventos), então a
+    leitura é na posição de `day` — a última barra não serve. O `K_d` dessa série é
+    1 por construção (nenhum evento posterior é visível em `day`), logo não há
+    divisão de `_brl` a fazer.
+    """
+    adj = adjust_bars(bars, scale_events, cash_events, as_of=day)
+    vectors = technical_vectors(adj)
+    vectors.update(distribution_vectors(adj, bench_closes_by_date=bench, fx_by_date=fx))
+    return adj, vectors, adj.dates.index(day)
+
+
 def _row_for(
     *,
     ticker: str,
@@ -210,9 +266,12 @@ def _row_for(
     declared: list,
     scale_events: list[ScaleEvent],
     cash_events: list[CashEvent],
+    slow_path: bool = False,
 ) -> tuple[dict[str, object], list[str]]:
     k = adj.k_by_date.get(day, 1.0) or 1.0
     flags: list[str] = list(adj.flags_by_date.get(day, []))
+    if slow_path:
+        flags.append(FLAG_LATE_PUBLICATION)
     close_brl = raw_close.get(day)
     close_adj = adj.close[index] / k if k else None
 
@@ -303,9 +362,7 @@ def _row_for(
     else:
         rows_today = options_volume.get(day, {}).get("_rows", {}).get(ticker, [])
         totals = _previous_totals(options_volume, lake, lake_index, day, ticker)
-        activity = options_activity(
-            rows_today, totals, underlying=ticker, refdate=day
-        )
+        activity = options_activity(rows_today, totals, underlying=ticker, refdate=day)
         row["opt_volume_brl"] = activity.opt_volume_brl
         row["call_volume_brl"] = activity.call_volume_brl
         row["put_volume_brl"] = activity.put_volume_brl
@@ -327,9 +384,7 @@ def _row_for(
         qty = lent.get("lent_qty")
         row["lent_qty"] = qty
         row["lend_rate_pct"] = lent.get("lend_rate_pct")
-        row["lent_days_to_cover"] = _days_to_cover(
-            qty, raw_qty, lake, lake_index.get(day)
-        )
+        row["lent_days_to_cover"] = _days_to_cover(qty, raw_qty, lake, lake_index.get(day))
         row["lent_chg_5d_pct"] = _lending_change(lend_rows, day, 5)
         row["lent_chg_20d_pct"] = _lending_change(lend_rows, day, 20)
 
@@ -393,8 +448,7 @@ def _events_for(
     declared: list,
 ) -> tuple[list[ScaleEvent], list[CashEvent]]:
     scale: list[ScaleEvent] = [
-        ScaleEvent(day, factor, "strike_events")
-        for day, factor in b2_scale.get(ticker, {}).items()
+        ScaleEvent(day, factor, "strike_events") for day, factor in b2_scale.get(ticker, {}).items()
     ]
     scale_days = {event.date for event in scale}
     cash: list[CashEvent] = list(b2_cash.get(ticker, []))

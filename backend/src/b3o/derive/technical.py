@@ -14,6 +14,10 @@ Convenções que este módulo respeita (contrato §4.2):
 - **Donchian exclui** a barra de hoje; **52 semanas inclui**.
 - **Janelas contam barras** — sessão em que o papel não negociou não gera barra (§4), e a série
   que chega aqui já passou pelo ajuste de escala/provento do F15.4.
+- **Duas tolerâncias de empate** (`DM_TIE_RTOL`, `GAP_TIE_RTOL`): preço quantizado em centavo
+  empatado (``H_t−H_{t−1}`` igual a ``L_{t−1}−L_t``, ``L_t`` tocando ``H_{t−1}``) é empate, não
+  vitória do último bit — é o que faz o ADX e o ``open_gaps_60`` serem os mesmos na série final
+  e na série como se via em ``d`` (atalho ``K_d``, §4.1.6).
 - **Nunca ``0.0`` por falta de história.** Ausência é ``nan``; ``0`` só quando é o valor medido
   (RSI de janela só com perdas, contagem de gaps abertos, dias desde a máxima). O pipeline
   converte ``nan`` → ``None`` e aplica a flag correspondente — ``insufficient_history``,
@@ -56,6 +60,28 @@ ATR_PERIOD = 14
 
 ADX_PERIOD = 14
 """Período de ``adx14``/``plus_di14``/``minus_di14`` (contrato §4.2)."""
+
+DM_TIE_RTOL = 1e-12
+"""Empate ``+DM`` × ``−DM`` abaixo desta diferença **relativa** vale zero nos dois.
+
+O preço do lake é centavo inteiro multiplicado por fator de ajuste, então
+``H_t − H_{t−1}`` empatar com ``L_{t−1} − L_t`` é comum (3 empates em ~500 barras
+de PETR4). A comparação estrita ``>`` decidia esse empate pelo último bit da
+multiplicação: a mesma sessão dava ``adx14`` diferente conforme o ``K_d``
+acumulado — medido 1,1668746570521193e-3 em PETR4 2025-06-13, quando a tolerância
+de prova do atalho é 1e-9. Diferença relativa abaixo disto é empate de verdade
+(dois preços distintos distam pelo menos um tick, ~1e-4 relativo), e a regra do
+contrato já manda os dois ``DM`` valerem 0 nesse caso.
+"""
+
+GAP_TIE_RTOL = 1e-12
+"""Empate ``L_t == H_{t−1}`` (ou ``H_t == L_{t−1}``) abaixo desta diferença relativa.
+
+Mesma causa do ``DM_TIE_RTOL``, no ``open_gaps_60``: gap de exatamente zero
+(``L_t = H_{t−1}``, preço tocando a máxima do dia anterior) não é gap, mas com a
+comparação estrita o último bit da escala decidia — medido 1 a mais em ITUB4
+2025-02-03 entre a série final e a série como se via em ``d``.
+"""
 
 MACD_FAST = 12
 """EMA rápida do MACD (contrato §4.2)."""
@@ -294,6 +320,13 @@ def directional_index(
 
     TR suavizado igual a zero (janela sem amplitude nenhuma) deixa ``±DI`` em ``nan`` — 0/0 não
     tem valor — e ``DX = 0`` pela convenção do contrato, então o ADX segue definido.
+
+    **Invariância à escala** (o atalho ``K_d`` do §4.1.6 depende disto): ``H/L/C`` são divididos
+    pelo primeiro fechamento finito positivo (constante positiva, sem unidade) — DM, TR, DI e DX
+    são razões, então o resultado não muda, mas o cálculo passa a ser feito em torno de 1 em vez
+    de no preço em reais ou nos pontos do índice. E o empate ``+DM`` × ``−DM`` usa
+    ``DM_TIE_RTOL``: sem isso o último bit da multiplicação pelo fator de ajuste escolhia o lado
+    e o ADX da mesma sessão mudava ~1e-3 entre a série final e a série como se via em ``d``.
     """
     highs = _array(high)
     lows = _array(low)
@@ -306,13 +339,18 @@ def directional_index(
     if size < 2 * period:
         return adx, plus_di, minus_di
 
+    highs, lows, closes = _dimensionless(highs, lows, closes)
+
     up_move = np.full(size, np.nan)
     down_move = np.full(size, np.nan)
     up_move[1:] = highs[1:] - highs[:-1]
     down_move[1:] = lows[:-1] - lows[1:]
     both = np.isfinite(up_move) & np.isfinite(down_move)
-    plus_up = (up_move > down_move) & (up_move > 0.0)
-    down_up = (down_move > up_move) & (down_move > 0.0)
+    tied = both & (
+        np.abs(up_move - down_move) <= DM_TIE_RTOL * np.maximum(np.abs(up_move), np.abs(down_move))
+    )
+    plus_up = (up_move > down_move) & (up_move > 0.0) & ~tied
+    down_up = (down_move > up_move) & (down_move > 0.0) & ~tied
     plus_dm = np.where(both, np.where(plus_up, up_move, 0.0), np.nan)
     minus_dm = np.where(both, np.where(down_up, down_move, 0.0), np.nan)
 
@@ -437,6 +475,10 @@ def open_gaps(high: Sequence[float], low: Sequence[float], window: int = GAPS_WI
     fecha o de alta e ``H ≥ L_{t−1}`` fecha o de baixa. Conta os dois tipos num número só (é o
     que o contrato pede). Mínimo de 61 barras; preço não finito em qualquer barra da janela →
     ``nan``. Contagem ``0`` é valor medido (nenhum gap aberto), não ausência de história.
+
+    As comparações usam ``GAP_TIE_RTOL``: preço que **toca** o extremo do dia anterior
+    (``L_t = H_{t−1}``) não é gap, e sem a tolerância o último bit da escala de ajuste decidia
+    (o mesmo papel contava 1 gap a mais numa das séries).
     """
     highs = _array(high)
     lows = _array(low)
@@ -457,8 +499,12 @@ def open_gaps(high: Sequence[float], low: Sequence[float], window: int = GAPS_WI
         today_low = block_low[1:]
         later_min_low = np.append(np.minimum.accumulate(block_low[::-1])[::-1][2:], np.inf)
         later_max_high = np.append(np.maximum.accumulate(block_high[::-1])[::-1][2:], -np.inf)
-        up_open = (today_low > previous_high) & (later_min_low > previous_high)
-        down_open = (today_high < previous_low) & (later_max_high < previous_low)
+        up_open = _strictly_above(today_low, previous_high) & _strictly_above(
+            later_min_low, previous_high
+        )
+        down_open = _strictly_above(previous_low, today_high) & _strictly_above(
+            previous_low, later_max_high
+        )
         out[index] = float(up_open.sum() + down_open.sum())
     return out
 
@@ -737,3 +783,26 @@ def _ratio_pct(numerator: np.ndarray, denominator: np.ndarray) -> np.ndarray:
     ok = np.isfinite(numerator) & np.isfinite(denominator) & (denominator > 0.0)
     out[ok] = 100.0 * numerator[ok] / denominator[ok]
     return out
+
+
+def _dimensionless(
+    highs: np.ndarray, lows: np.ndarray, closes: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Divide ``H/L/C`` pelo primeiro fechamento finito positivo (constante, sem unidade).
+
+    DM, TR, DI e DX são razões entre grandezas de mesma unidade; dividir as três séries pela
+    mesma constante positiva não muda nenhum resultado e deixa o cálculo em torno de 1 — o
+    mesmo código serve para ação em reais e para índice em pontos. Série sem fechamento
+    positivo (só ``nan``) volta intacta: não existe divisor legítimo e a função seguinte já
+    devolve ``nan``.
+    """
+    finite = closes[np.isfinite(closes) & (closes > 0.0)]
+    if finite.size == 0:
+        return highs, lows, closes
+    scale = float(finite[0])
+    return highs / scale, lows / scale, closes / scale
+
+
+def _strictly_above(left: np.ndarray, right: np.ndarray) -> np.ndarray:
+    """``left > right`` com ``GAP_TIE_RTOL``: empate de preço conta como "não acima"."""
+    return left - right > GAP_TIE_RTOL * np.abs(right)

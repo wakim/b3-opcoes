@@ -879,9 +879,16 @@ caminho do lake (fonte b) segue para F15.2/4/5/6/7/8/9/10/13–17.
 | F15.16 | Spec §15, verbetes, ADR-077…082, `AGENTS.md` | todas | 2 h |
 | F15.17 | Revisão independente (outro agente, read-only) contra o contrato | F15.16 | 1 h |
 
+**Estado em 01/12/2026 (relatório `docs/relatorios/2026-12-01-f15.md`):** F15.0–F15.15
+implementados; backfill `metrics_stock` = 177.004 linhas / 728 sessões / 271 papéis /
+116,8 s; `metrics_*` com sha256 idêntico antes/depois; `--date` idempotente. **Bloqueio:**
+a prova do atalho `K_d` (F15.10.3) falhou em `adx14` (1,17e-3 contra 1e-9) por
+sensibilidade numérica do ADX à escala — correção e próximos passos em
+`docs/prompts/f15-continuacao.md`. F15.16/F15.17 pendentes.
+
 **Aceitação F15** (marcar só quando o critério passar no dado real):
-- [ ] F15.0 gravou `data/out/f15-fontes-AAAA-MM-DD.json` com status, formato, janela histórica e colunas de cada fonte; fonte que falhou está marcada `cut` no contrato com o motivo
-- [ ] `b3o stock-metrics --backfill` termina com exit 0 no lake inteiro; toda linha tem `stock_version = 1`; `model_version` de `metrics_*` segue 8 e nenhuma linha dessas tabelas mudou (contagem e hash do parquet antes/depois)
+- [x] F15.0 gravou `data/out/f15ctx-fontes-2026-12-01.json` com status, formato, janela histórica e colunas de cada fonte; nenhuma fonte `fail` (macro `partial`, registrada no contrato §3.6)
+- [x] `b3o stock-metrics --backfill` termina com exit 0 no lake inteiro; toda linha tem `stock_version = 1`; `model_version` de `metrics_*` segue 8 e nenhuma linha dessas tabelas mudou (sha256 de `metrics_series/underlying/term` idêntico antes/depois; 177.004 linhas em 728 sessões)
 - [ ] o `prepare` (e o `prepare-watch`) grava `metrics_stock` da sessão nova sem rodar backfill; fonte externa fora do ar vira falha de estágio no `health`, não derruba o ciclo
 - [ ] série ajustada conferida em 3 papéis com provento conhecido (um deles VALE3): o fator de cada data ex bate com `1 − D/C_prev` calculado à mão; nenhum ajuste usa provento publicado depois da sessão (prova: recalcular uma sessão antiga e comparar com a gravada no backfill)
 - [ ] `f15_recalc.py` (sem importar `b3o`) reproduz, para PETR4, VALE3 e ITUB4 na última sessão, `rsi14`, `atr14_pct`, `adx14`, `bb_pct_b`, `beta_252`, `skew_252`, `max_drawdown_252_pct` e `div_yield_ttm_pct` com diferença ≤ 1e-6

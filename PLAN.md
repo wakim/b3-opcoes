@@ -837,6 +837,54 @@ mantendo um processo e uma porta (D15) e sem tocar no Funnel da 443 de outro pro
 - [x] **F14.1** `app`/`dev` sobem `uvicorn --ssl-*` na 8443 com certificado de `tailscale cert` em `certs/` (bind read-only, fora do git); `scripts/https-cert.ps1` emite/renova (`-Status`, `-Force`, `-NoRestart`) e reinicia o app; `test`/`bench` recebem `B3_HTTP_URL`/`B3_MCP_URL` em `https://${B3_TLS_DOMAIN}:8443`; healthcheck em HTTPS sem verificação (loopback, certificado do nome da tailnet); `tailscale serve` passa a usar `https+insecure://127.0.0.1:8443` com a 443 do `realestate` intacta. **Feito (ADR-074):** `curl --resolve <domínio>:8443:127.0.0.1 https://<domínio>:8443/api/health` → **200** com `ssl_verify_result=0`; `http://127.0.0.1:8443` → **conexão vazia** (não há queda para HTTP); via serve → 200; `GET /` 200 `no-store` com carimbo `2026-11-27`; healthcheck `healthy`; **`mcp_smoke` 62/62, `structure_smoke` 93/93, `liquid_smoke` 24/24**; `-Status` → expira 2027-02-18 (79 dias) e `-Force` devolve `Public cert unchanged` do `tailscale cert`.
 - [ ] **F14.2** Renovação agendada do certificado (90 dias, não se renova sozinho): `schtasks` diário rodando `scripts/https-cert.ps1`. **Pendente:** o comando está no `README.md`; sem ele a data-limite é ~2027-02-18.
 
+## F15 — contexto do papel para o agente (pedido do dono, 01/12/2026)
+
+**Objetivo:** dar ao agente, para **qualquer papel do universo**, o contexto que falta para ler uma
+opção com honestidade: série de preço ajustada por proventos, indicadores gráficos, distribuição dos
+retornos, beta, vol implícita passada × realizada depois, movimento no resultado, proventos, eventos
+datados à frente, custo de liquidez em pontos de vol, atividade em opções e aluguel — tudo
+**descritivo** (ADR-023/034), EOD, calculado em Python e exposto numa tool MCP nova `context`.
+Nenhuma fórmula de opções muda: `model_version` continua **8**; as tabelas novas têm `stock_version`
+próprio (ADR-077). Sem UI nesta fase.
+
+**Fonte da verdade:** `docs/contratos/f15.md` (fórmulas, schemas, donos de arquivo, flags).
+**Como executar:** `docs/prompts/f15.md` (passo a passo por pacote, para agentes executores).
+
+| ID | Tarefa | Depende de | Est. |
+|---|---|---|---|
+| F15.0 | Sondagem das fontes externas no container (`probe_sources.py`) | — | 1 h 30 |
+| F15.1 | Revisar o contrato com o resultado da sondagem; cortar o que a fonte não sustenta | F15.0 | 30 min |
+| F15.2 | `QueryService.stock_bars_many` (OHLC + `avg` + `qty` + `volume`, `010`→`020`) | — | 45 min |
+| F15.3 | Ingestão de proventos declarados → `corporate_actions` | F15.0, F15.1 | 2 h |
+| F15.4 | `derive/adjust.py`: série ajustada por escala + provento, sem look-ahead | F15.2 | 2 h |
+| F15.5 | `derive/technical.py`: indicadores gráficos | F15.4 | 2 h |
+| F15.6 | `derive/distribution.py`: distribuição, beta, câmbio | F15.4 | 1 h 30 |
+| F15.7 | `derive/vol_context.py`: IV passada × RV depois, movimentos no resultado | F15.4 | 2 h |
+| F15.8 | `derive/dividends.py`: TTM, declarados, projetados | F15.3 ou `strike_events` | 1 h |
+| F15.9 | `derive/options_activity.py`: volume de calls/puts | — | 45 min |
+| F15.10 | `store/stock.py` + `metrics/stock.py` + estágio 9d do `prepare` + `b3o stock-metrics` + backfill | F15.4–F15.6, F15.8, F15.9 | 3 h |
+| F15.11 | Aluguel pelo BDI → `lending` + campos em `metrics_stock` | F15.0, F15.10 | 2 h |
+| F15.12 | PTAX (SGS) → `fx`; `macro_calendar.yaml` com fonte oficial por linha | F15.0 | 1 h 30 |
+| F15.13 | `QueryService.context`, `roundtrip_vol_pts` em `chain`/`series`, bloco `f15` do `health` | F15.7, F15.10 | 3 h |
+| F15.14 | `context_payload`, rota `/api/t/{ticker}/context`, tool MCP `context` | F15.13 | 1 h |
+| F15.15 | `context_smoke.py`, `f15_recalc.py` (independente), `mcp_smoke` com 9 tools | F15.14 | 2 h |
+| F15.16 | Spec §15, verbetes, ADR-077…082, `AGENTS.md` | todas | 2 h |
+| F15.17 | Revisão independente (outro agente, read-only) contra o contrato | F15.16 | 1 h |
+
+**Aceitação F15** (marcar só quando o critério passar no dado real):
+- [ ] F15.0 gravou `data/out/f15-fontes-AAAA-MM-DD.json` com status, formato, janela histórica e colunas de cada fonte; fonte que falhou está marcada `cut` no contrato com o motivo
+- [ ] `b3o stock-metrics --backfill` termina com exit 0 no lake inteiro; toda linha tem `stock_version = 1`; `model_version` de `metrics_*` segue 8 e nenhuma linha dessas tabelas mudou (contagem e hash do parquet antes/depois)
+- [ ] o `prepare` (e o `prepare-watch`) grava `metrics_stock` da sessão nova sem rodar backfill; fonte externa fora do ar vira falha de estágio no `health`, não derruba o ciclo
+- [ ] série ajustada conferida em 3 papéis com provento conhecido (um deles VALE3): o fator de cada data ex bate com `1 − D/C_prev` calculado à mão; nenhum ajuste usa provento publicado depois da sessão (prova: recalcular uma sessão antiga e comparar com a gravada no backfill)
+- [ ] `f15_recalc.py` (sem importar `b3o`) reproduz, para PETR4, VALE3 e ITUB4 na última sessão, `rsi14`, `atr14_pct`, `adx14`, `bb_pct_b`, `beta_252`, `skew_252`, `max_drawdown_252_pct` e `div_yield_ttm_pct` com diferença ≤ 1e-6
+- [ ] `context` responde para todos os papéis do universo da última sessão em < 3 s cada (medido no `context_smoke`), com envelope, `stock_version` e teto de 200 KB; ticker inexistente → `ticker_not_found`
+- [ ] `iv_vs_rv_fwd` não usa janela aberta: para uma sessão `d`, nenhuma `s` com menos de 30 barras até `d` entra (verificado no smoke)
+- [ ] `roundtrip_vol_pts` aparece em `chain` e `series`; conferido à mão em 3 séries (`spread/vega`)
+- [ ] `mcp_smoke` verde com 9 tools; `structure_smoke`, `liquid_smoke`, `positions_smoke` e `journal_smoke` seguem verdes
+- [ ] nenhum texto de tool, campo ou verbete usa vocabulário preditivo (grep por "sinal", "compra", "venda", "alvo", "probabilidade", "caro", "barato" no diff, exceto em avisos que negam)
+- [ ] todo campo novo tem verbete no glossário; spec §15 e ADR-077…082 escritas; descobertas sobre o dado no `AGENTS.md`
+- [ ] revisão independente (F15.17) sem achado aberto de severidade alta
+
 ## Fontes (medidas em 26/11/2026)
 
 | Fonte | Acesso | O que entrega | Restrição |

@@ -744,6 +744,30 @@ class SpotBar:
 
 
 @dataclass(frozen=True, slots=True)
+class StockBar:
+    """Barra do papel para a série ajustada da F15 (§4.1), em **centavos**.
+
+    Mesmo recorte do `SpotBar` (`010` → `020` por `(ticker, refdate)`), com `avg`
+    e `isin_underlying` a mais: o `avg` entra em `close_vs_avg_pct` (§4.2) e o
+    ISIN é a chave para proventos declarados (contrato §1.9 — nunca por prefixo
+    de ticker). `volume` é o financeiro em centavos (não reconstituir por
+    `qty × avg`); `qty` é a contagem de ações.
+    """
+
+    refdate: date
+    open: int
+    high: int
+    low: int
+    avg: int
+    close: int
+    market: str
+    qty: int
+    volume: int
+    isin: str
+    """`isin_underlying` da linha à vista — o ISIN do próprio papel."""
+
+
+@dataclass(frozen=True, slots=True)
 class RateNode:
     """Um nó da curva da sessão: `rate_annual` em **% a.a.**, base 252."""
 
@@ -1737,6 +1761,55 @@ class QueryService:
                     qty=int(row[7]),
                     volume=int(row[8]),
                     trades=int(row[9]),
+                )
+            )
+        return result
+
+    def stock_bars_many(
+        self, tickers: Sequence[str], start: date, end: date
+    ) -> dict[str, list[StockBar]]:
+        """OHLCV + `avg` + ISIN de vários papéis, numa consulta só (F15.2).
+
+        Copia a SQL de `spot_bars_many`: mesma precedência `010` → `020` por
+        `(ticker, refdate)`, mesma ordem (`ticker, refdate`) e o mesmo recorte de
+        datas. `avg` e `isin_underlying` são as duas colunas a mais. Papel sem
+        linha no intervalo volta com lista vazia; `spot_bars_many` não é tocado.
+        """
+        wanted = sorted({str(ticker) for ticker in tickers})
+        result: dict[str, list[StockBar]] = {ticker: [] for ticker in wanted}
+        if not wanted:
+            return result
+        years = range(start.year, end.year + 1)
+        paths = [path for year in years for path in self._partitions(year)]
+        if not paths:
+            return result
+        sql = (
+            "SELECT ticker, refdate, open, high, low, avg, close, tpmerc, qty, volume, "
+            "isin_underlying FROM ("
+            "  SELECT ticker, refdate, open, high, low, avg, close, tpmerc, qty, volume,"
+            "         isin_underlying,"
+            "         row_number() OVER ("
+            "           PARTITION BY ticker, refdate"
+            "           ORDER BY CASE WHEN tpmerc = '010' THEN 0 ELSE 1 END"
+            "         ) AS rn"
+            "  FROM read_parquet(?)"
+            "  WHERE ticker IN (SELECT unnest(?::VARCHAR[])) AND tpmerc IN ('010', '020')"
+            "    AND refdate BETWEEN ? AND ?"
+            ") WHERE rn = 1 ORDER BY ticker, refdate"
+        )
+        for row in self._fetch(sql, paths, wanted, start, end):
+            result[str(row[0])].append(
+                StockBar(
+                    refdate=row[1],
+                    open=int(row[2]),
+                    high=int(row[3]),
+                    low=int(row[4]),
+                    avg=int(row[5]),
+                    close=int(row[6]),
+                    market=str(row[7]),
+                    qty=int(row[8]),
+                    volume=int(row[9]),
+                    isin=str(row[10]),
                 )
             )
         return result

@@ -850,6 +850,14 @@ próprio (ADR-077). Sem UI nesta fase.
 **Fonte da verdade:** `docs/contratos/f15.md` (fórmulas, schemas, donos de arquivo, flags).
 **Como executar:** `docs/prompts/f15.md` (passo a passo por pacote, para agentes executores).
 
+**F15.0/F15.1 — fontes medidas em 01/12/2026** (`data/out/f15ctx-fontes-2026-12-01.json`):
+PTAX/SGS 1 **ok** (19 pontos em nov/2026, 30/11 = 5,5501; sem datas ou > 10 anos → HTTP 406);
+proventos B3 **ok** (JSON em lista de 1 objeto, labels reais, `DESDOBRAMENTO` 400 → preço ×0,2,
+units ausentes, JCP bruto); aluguel BDI **ok** (`BTBLendingOpenPosition`/`BTBLoanBalance`, janela
+D-21, taxa tomador em %); setor CVM **ok mas fora da F15**; agenda macro **partial** (só URLs
+oficiais — datas entram no YAML do F15.12 apenas se lidas na página). Nenhuma fonte `fail`: o
+caminho do lake (fonte b) segue para F15.2/4/5/6/7/8/9/10/13–17.
+
 | ID | Tarefa | Depende de | Est. |
 |---|---|---|---|
 | F15.0 | Sondagem das fontes externas no container (`probe_sources.py`) | — | 1 h 30 |

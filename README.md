@@ -69,7 +69,7 @@ Duas portas, **uma** camada de consulta. Se as duas divergirem, a ferramenta per
 
 ## Como vai rodar
 
-Tudo em container. O host precisa de **Podman com `podman compose`** (aqui) ou Docker (`docker compose` funciona igual, o `compose.yaml` é padrão) e `git`. Para publicar o PWA por HTTPS na tailnet, precisa também do **Tailscale**. Nada de Python/Node instalados no host no caminho oficial.
+Tudo em container. O host precisa de **Podman com `podman compose`** (aqui) ou Docker (`docker compose` funciona igual, o `compose.yaml` é padrão) e `git`. Nada de Python/Node instalados no host no caminho oficial. O acesso padrão é **local, HTTP, sem certificado**: `http://localhost:8083` (ADR-075). TLS e Tailscale são opcionais.
 
 ```powershell
 podman compose run --rm prepare                          # baixa e deriva (1×/dia)
@@ -79,10 +79,7 @@ podman compose run --rm test b3o metrics --date 2026-11-19
 podman compose run --rm test b3o evaluate --date 2026-11-23       # avalia previsões pendentes do Diário
 podman compose run --rm test b3o struct --date 2026-11-19 `
   --underlying PETR4 --leg "option:PETRL44:short:100" --leg "stock:PETR4:long:100" --capital 5000
-pwsh scripts/https-cert.ps1                              # emite/renova o certificado e reinicia o app
-# o app fala TLS (ADR-074): sem certs/<domínio>.crt|.key o uvicorn não sobe
-podman compose up -d app                                 # HTTPS + MCP (/mcp) em 127.0.0.1:8443
-pwsh scripts/https-cert.ps1 -Status                      # validade e dias restantes
+podman compose up -d app                                 # app + MCP (/mcp) em http://localhost:8083
 # prova do MCP/HTTP (container → app); o compose injeta B3_MCP_URL/B3_HTTP_URL
 podman compose run --rm test python scripts/mcp_smoke.py
 podman compose run --rm test python scripts/structure_smoke.py
@@ -91,12 +88,46 @@ podman compose run --rm test python scripts/positions_smoke.py       # schema Po
 podman compose run --rm test python scripts/journal_smoke.py         # schema PostgreSQL descartável
 ```
 
-Neste host, o b3o roda na **8443** (TLS no próprio processo, `uvicorn --ssl-*`) e é
-publicado **somente na tailnet** pela Serve. A 443 já tem um Funnel público de outro
-projeto (`realestate`) e não deve ser sobrescrita. O `.env` local (ignorado pelo git)
-fica assim:
+### Acesso local (padrão, sem certificado)
+
+`http://localhost` é **contexto seguro** no navegador: PWA, service worker e
+`localhost` funcionam sem TLS e sem tailnet. O `app` publica `127.0.0.1:8083` →
+HTTP `:8080`; o MCP fica em `http://localhost:8083/mcp` e os smokes usam
+`http://app:8080` dentro do compose.
+
+```powershell
+podman compose up -d app
+# PWA/API: http://localhost:8083        MCP: http://localhost:8083/mcp
+podman compose run --rm test python scripts/mcp_smoke.py
+```
+
+No modo local o `.env` é opcional. A **8080 do host é do Funnel de outro projeto**
+(`realestate`): nunca publique o b3o nela. A 8443 só tem listener com `B3_TLS=1`.
+
+### HTTPS opcional (`B3_TLS=1`)
+
+Dois certificados possíveis para o mesmo processo (`uvicorn --ssl-*`, ADR-074):
+
+**Local, sem tailnet** — `scripts/local-cert.ps1` emite uma CA própria e um
+certificado com SAN para `localhost`, `127.0.0.1`, `::1`, `app` e
+`host.containers.internal`, grava em `certs/` e instala a CA no store do usuário:
+
+```powershell
+pwsh scripts/local-cert.ps1
+# .env:
+#   B3_TLS=1
+#   B3_TLS_CERT=localhost-local
+#   B3_TLS_HOST=app
+#   B3_HTTP_URL=https://app:8443
+#   B3_MCP_URL=https://app:8443/mcp
+podman compose up -d app
+# URL: https://localhost:8443
+```
+
+**Tailnet** — `scripts/https-cert.ps1` (certificado `tailscale cert`) e a Serve:
 
 ```dotenv
+B3_TLS=1
 B3_TLS_DOMAIN=desktop-vlp5tqv.tail5745cb.ts.net
 B3_TLS_PORT=8443
 B3_MCP_ALLOWED_HOSTS=desktop-vlp5tqv.tail5745cb.ts.net,desktop-vlp5tqv.tail5745cb.ts.net:*
@@ -120,13 +151,13 @@ schtasks /Create /TN "b3o-cert" /SC DAILY /ST 09:00 /F `
 ```
 
 **Não use `tailscale funnel` para o b3o:** a leitura não tem autenticação e o Funnel
-abriria o painel para a internet. No celular, ligue o Tailscale e abra a URL acima.
+abriria o painel para a internet. No celular, o acesso exige HTTPS: ligue o
+Tailscale e abra a URL da tailnet, ou use o certificado local numa rede de confiança.
 No iPhone (Safari), use Compartilhar → “Adicionar à Tela de Início”; no Android
 (Chrome), use o menu → “Instalar app”/“Adicionar à tela inicial”. Abra pelo ícone,
 confira o carimbo da sessão e repita o teste offline: ative o modo avião, feche e
 reabra o app pelo ícone; o shell deve abrir com “sem rede — última sessão …” e o
-carimbo `offline`, sem `D-n`. Desligue o Tailscale do celular para confirmar que a
-URL não abre fora da tailnet.
+carimbo `offline`, sem `D-n`.
 
 O header tem o seletor **Expert / Leigo**. O padrão é Expert; a escolha fica salva apenas
 naquele navegador (`b3o:language`) e sobrevive a reload, atualização e uso offline. No Leigo,

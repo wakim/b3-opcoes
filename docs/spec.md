@@ -1,6 +1,6 @@
 # Spec — Opções B3 (dados + MCP + API + PWA)
 
-**Status:** rascunho para revisão · **Versão:** 0.7 · **Fonte de dados:** B3 (COTAHIST + regulatórios), EOD, gratuita
+**Status:** rascunho para revisão · **Versão:** 0.8 · **Fonte de dados:** B3 (COTAHIST + regulatórios), EOD, gratuita
 **Consumo primário:** celular (PWA instalável) · **Secundário:** desktop responsivo e agente via MCP
 
 ## Changelog
@@ -14,6 +14,7 @@
 | 0.6 | **Alinhamento com as decisões de 22–23/11 (ADR-017…035)** — o produto é **descritivo** (ADR-023/024): classes de sinal continuam gravadas mas **fora do produto**; `signal_backtest`, `/api/backtest` e `/api/briefing` não são expostos (ADR-027); Hoje sem filtro por classe; `inconsistent` é informativa e sai só do skew/butterfly (ADR-020); preço de inversão é o fechamento (ADR-017); estilo medido corrigido (calls ~57/42); ticker com espaço à **direita**; `strike_adj_ind` sempre `0` em 2026; sem suíte de testes (ADR-019); descasamento de prazo do portão registrado (§6.13); aviso `rv_shock_day` (ADR-035). |
 | 0.5 | **Stack inteira em container** (§4.1): `compose.yaml` + imagem multi-stage (Python runtime / dev, Node para o build), `podman compose` como runner oficial no host (compose padrão, compatível com `docker compose`), `./data:/data` como único bind mount, `.venv`/`node_modules` em volumes nomeados, `prepare-watch` como serviço. Nenhum comando oficial usa Python ou Node do host. |
 | 0.7 | **F11/F12 (29/11/2026, ADR-060…067)** — §6.0: `DF = (1+r)^(−T)` com a taxa DI **efetiva** (era `exp(−r·T)`; modelo 6) e teto de carry do forward +6% a.a. (modelo 7); campos de leitura novos na API e no PWA (§9/§10): `iv_fwd_sensitivity_pts` + `iv_forward_sensitive`, `implied_div_pv_brl`/`implied_div_yield_pct` por vencimento, `iv_site_pct` (convenção spot+juros dos sites) e `iv_atm_30cd` (30 dias corridos, comparação); ficha de métrica com bloco "Convenção" e atalho para a comparação com outros sites. |
+| 0.8 | **F15 (01/12/2026, ADR-077…083)** — §15: contexto do papel (série ajustada por escala e provento, indicadores gráficos, distribuição/beta, IV passada × RV futura, proventos, eventos à frente, atividade em opções, aluguel, custo de ida e volta em pontos de vol e posição no próprio histórico) em tabelas novas com `STOCK_VERSION` própria (1, hoje 2) sem mexer em `model_version` (8); tool MCP `context` + `GET /api/t/{ticker}/context`; empates de preço com tolerância relativa no ADX/`open_gaps_60` e caminho lento do `adjust_late_publication`; `roundtrip_vol_pts` em `chain`/`series`; bloco `f15` do `health`. |
 
 ---
 
@@ -546,3 +547,103 @@ Detalhe: payoff atual e no vencimento, tabela por perna com marcação do dia.
 ### 14.5 Uso pelo agente
 
 `positions()` é tool do MCP (posições + agregados), e as descrições de `screen` e `structure_eval` mandam o agente consultá-la antes de recomendar. Sem isso o agente sugere dobrar exposição que você já tem — o erro mais caro e mais fácil de cometer.
+
+---
+
+## 15. Contexto do papel (F15)
+
+O funil e a tool de opção respondem "o que a grade diz"; o `context` responde "o que o papel fez, o que está datado à frente e quanto custa entrar e sair" — para o agente situar uma opção antes de comentá-la. **Descritivo**: nenhum campo é alvo, probabilidade, nota, ranking ou taxa de acerto (ADR-024). Indicador gráfico entra como descrição ("IFR 28", "6% abaixo da média de 200"), nunca como gatilho; reabrir previsão exige ADR nova e portão pré-registrado fora da amostra (ADR-023).
+
+### 15.1 Tabelas e versão (ADR-077)
+
+`metrics_stock` (uma linha por `(refdate, ticker)`), `corporate_actions`, `lending` e `fx`, todas em `<tabela>/year=AAAA/part-0.parquet` com merge por `refdate` e escrita atômica no diretório de destino.
+
+**Versão própria:** `STOCK_VERSION` (constante em `store/stock.py`, reexportada por `metrics/stock.py`) gravada em cada linha como `stock_version`. O `model_version` das opções **não** sobe por causa da F15. Histórico: **1** = primeira versão (01/12/2026); **2** = invariância à escala do `adx14`/`±DI` e do `open_gaps_60` + caminho lento do `adjust_late_publication` (ADR-083). Mudou fórmula → sobe a versão → `b3o stock-metrics --backfill` com o `prepare-watch` parado.
+
+**Universo:** `prepare_state.universe` **atual** ∪ {`IBOV11`}, aplicado a todas as sessões em que o papel tem barra. Viés de sobrevivência registrado: papel que saiu do universo não tem histórico; leitura de data passada leva `universe_is_current`.
+
+### 15.2 Série ajustada (ADR-078)
+
+Barras brutas do papel desde a 1ª sessão do lake. Fontes de escala: (a) `strike_events` `kind = scale` (fator do B2); (b) `corporate_actions` `split`/`reverse_split`/`bonus` com `price_factor` e `ex_date` que o B2 não tem. Fontes de provento em dinheiro: (a) `corporate_actions` `dividend`/`jcp`/`income` **somados por `(ticker, ex_date)`**; (b) `strike_events` `dividend` com `amount = delta_strike / 100` (**magnitude** em centavos). Na mesma data a soma declarada vence; `|declarada − B2| > R$ 0,01` marca `dividend_source_mismatch`.
+
+Algoritmo (a ordem importa): `f_e = 1 − D_e / C_raw_prev(e)` para **todos** os eventos antes de aplicar qualquer fator (com o fator de escala do mesmo dia, se houver) → razão acima de 30% não é ajustada (`dividend_suspicious`) → visibilidade `ex_date <= d` **e** `published_on <= d` (`published_on` = `approved_on`, senão `last_date_prior`; para o B2, a própria data) → produto por sufixo, a barra do evento já na escala nova → `adjust_source` ∈ {`declared`, `strike_events`, `mixed`, `none`} → `unexplained_gap` em `|ln(O_t/C_{t−1})| > ln(1,5)` sem evento na data (a janela que contém a barra sai `null`) → `qty` ajustado só por escala (`Q · 1/fator`), `volume` não muda.
+
+`K_d = escala_após(d) · Π{f_e : d < e <= L}` é **constante** para as barras até `d`: a série como se via em `d` é a final dividida por `K_d`, e todo campo invariante a escala (retornos, `_pct`, RSI, ADX, %B, beta, skew, drawdown) é idêntico nas duas. **Exceção:** provento com `published_on > ex_date` — a sessão `d` com `ex_date <= d < published_on` é recalculada pelo caminho lento (`adjust_bars(as_of=d)`, vetores novos, leitura na posição de `d`, sem dividir por `K_d`) e leva `adjust_late_publication` (ADR-083).
+
+### 15.3 Indicadores gráficos (ADR-083)
+
+Wilder = `α = 1/n` com semente = média simples do primeiro bloco de `n` valores finitos; EMA = `α = 2/(n+1)` com semente SMA. Tudo vetorizado sobre a série inteira, lido na posição de `d`.
+
+| Campo | Fórmula | Mín. barras |
+|---|---|---|
+| `ret_Nd_pct` | `100·(C_t/C_{t−N} − 1)`, N ∈ {5, 20, 60, 252} | N+1 |
+| `dist_smaN_pct` | `100·(C_t/SMA_N(t) − 1)`, N ∈ {20, 50, 200} | N |
+| `smaN_slope_pct` | `100·(SMA_N(t)/SMA_N(t−5) − 1)`, N ∈ {50, 200} | N+5 |
+| `rsi14` | Wilder(14) de ganho/perda; `P=0,G>0` → 100; `G=P=0` → 50 | 15 |
+| `macd_pct`, `macd_signal_pct`, `macd_hist_pct` | `100·(EMA12−EMA26)/C`; EMA9 do nível; nível − EMA9 | 26 / 34 / 34 |
+| `atr14_pct` | `100·ATR/C`, `TR = max(H−L, |H−C_{t−1}|, |L−C_{t−1}|)`, Wilder(14) | 15 |
+| `adx14`, `plus_di14`, `minus_di14` | `±DM` (0 no empate), Wilder(14) de TR/±DM, `±DI = 100·DM_s/TR_s`, `DX`, ADX = Wilder(14) de DX | 28 |
+| `bb_pct_b`, `bb_width_pct` | `s` populacional (ddof=0); `%B = (C−(m−2s))/(4s)`; largura `100·4s/m`; `s=0` → `null` + `flat_window` | 20 |
+| `high_252_brl`, `low_252_brl`, `dist_*_252_pct`, `sessions_since_high_252` | máx/mín das últimas 252 barras **incluindo hoje** | 252 (menos: `window_short`) |
+| `donchianN_high/low_brl` | máx/mín das N barras **anteriores** (exclui hoje) | N+1 |
+| `open_gaps_60` | gaps abertos nas últimas 60 barras (`L_t > H_{t−1}` / `H_t < L_{t−1}`), nenhum retorno ao nível | 61 |
+| `vol_rel_20`, `up_volume_share_20_pct` | `V_t/média(V_{t−20..t−1})`; `100·ΣV↑/ΣV` | 21 |
+| `close_vs_avg_pct` | `100·(C_t/AVG_t − 1)` | 1 |
+
+**Empates de preço (medido 01/12/2026):** `H/L/C` entram em `directional_index` divididos pelo primeiro fechamento finito positivo, e as decisões de empate usam tolerância **relativa** de `1e-12`: `|+DM − −DM| ≤ 1e-12·max(|+DM|,|−DM|)` vale empate (os dois 0) e `L_t > H_{t−1}` exige diferença acima de `1e-12·|H_{t−1}|`. Sem isso a mesma sessão mudava `adx14` em **1,17e-3** (PETR4 2025-06-13) e `open_gaps_60` em **1** (ITUB4 2025-02-03) entre a série final e a série como se via em `d` — o preço é centavo inteiro vezes fator de ajuste e o empate exato é comum.
+
+### 15.4 Distribuição e mercado
+
+`r_t = ln(C_t/C_{t−1})` da série ajustada, janela de 252 retornos, mínimo 120: `skew_252`, `exkurt_252`, `freq_2sd_252_pct`/`freq_3sd_252_pct` (`σ` ddof=1; normal ≈ 4,55% / 0,27%), `max_drawdown_252_pct` (sobre 253 barras, ≤ 0), `worst_day_252_pct`/`best_day_252_pct`, `overnight_var_share_60_pct` (`100·Σg²/Σr²`, `g = ln(O_t/C_{t−1})`, mín. 40), `rv_cc_30` (`100·√252·std(r, ddof=1)`, 30 retornos, mín. 20 — **não** é o Yang-Zhang do `rv30`) e `rv_cc_ex1_30` (sem o maior `|r|`).
+
+Benchmark `IBOV11` (escala; índice não tem provento) — **primeiro a interseção de datas, depois os retornos**: `beta_252`/`corr_252`/`idio_vol_252` (252 pares, mín. 120), `beta_60` (mín. 40), `rs_N_pp` (excesso contra o IBOV no mesmo intervalo de datas), `beta_fx_252`/`corr_fx_252` com `x = ln(PTAX_t/PTAX_{t−1})`. Sem barra do IBOV na sessão → `benchmark_missing`; o `IBOV11` é esparso no histórico (12 barras em 2024, 65 em 2025, 221 em 2026), então beta antigo é `null` com razão.
+
+### 15.5 Vol em contexto (na leitura, nunca gravado)
+
+`iv_vs_rv_fwd`: para cada sessão das últimas 252 com `iv_atm_30d` e **30 barras depois de `s` até `d`**, `rv_fwd(s)` dos 30 primeiros retornos após `s`; devolve `n`, mediana, p25, p75 de `iv − rv`. **Nunca** fração de positivos (seria taxa de acerto). Rótulo: "descritivo: janelas já fechadas; o mesmo teste como sinal não passou (ADR-023)". `earnings_moves`: `100·(C_{E+1}/C_{E−1} − 1)` dos últimos 8 resultados já entregues + mediana do módulo. `earnings_implied`: dois vencimentos do termo em volta do resultado futuro, `var_evento = (σ2² − σ1²)·t2` e movimento absoluto `100·√(2/π)·√var_evento` (rótulo "não é previsão"). Resultado futuro visto de `d` é sempre `estimated` (`earnings_estimated`).
+
+### 15.6 Proventos
+
+`div_ttm_brl` = soma, na escala de `d`, dos proventos visíveis com `ex_date` nas últimas 252 barras (cada `D_e` multiplicado pelos fatores de escala de `(e, d]`); `div_yield_ttm_pct = 100·div_ttm/close_brl`. Declarados à frente (`published_on <= d`, `ex_date` nula ou `> d`) vêm como `declared`; projetados repetem o calendário do ano anterior (mesmo dia da semana na mesma semana ISO; `estimated`, rótulo "repetição do calendário do ano anterior; não é anúncio"), só se a data estimada cai em `(d, d+120 dias]` e não há declarado a menos de 30 dias.
+
+### 15.7 Atividade em opções e aluguel
+
+Opções: linhas `070`/`080` da sessão com o papel resolvido **pelo ISIN**, deduplicadas por `(ticker, refdate)` ficando a de maior `volume`; `IBOV11` fica fora (opções de índice resolvem para ela). `call_volume_brl`/`put_volume_brl`/`opt_volume_brl`, `put_call_volume_ratio` (`call = 0` → `null` + `no_call_volume`), `opt_volume_rel_20` (média das 20 sessões anteriores do lake, sessão sem negócio = 0 no divisor). `trades` **nunca** é usado (trunca acima de 99.999).
+
+Aluguel (ADR-080): `lent_qty` = ações em aberto na fonte, `lend_rate_pct` = taxa tomador média ponderada, `lent_days_to_cover = lent_qty / média de qty das 20 sessões do lake` (divisor 20), `lent_chg_5d_pct`/`lent_chg_20d_pct` em datas **da fonte**. Fora da janela D-21 do BDI: `null` + `lending_unavailable`.
+
+### 15.8 Custo de ida e volta, posição no histórico e mudanças (leitura)
+
+`roundtrip_vol_pts = spread_brl / vega_brl` (pontos de vol); `spread` nulo, `vega <= 0,0001` → `null` + `roundtrip_unavailable`. Aparece em `chain` e em `series` (nesta, o bid/ask vêm do `raw_cotahist` da data da última linha, preço por ação = valor ÷ `quote_factor`, lado `<= 0` → `None`).
+`history_position`: `pct_252(x) = 100·#{x_s <= x_d}/n` nas últimas 252 sessões com `x` não nulo (mín. 60) para `rsi14`, `atr14_pct`, `vol_rel_20`, `rv_cc_30` (de `metrics_stock`) e `rv30`, `vrp`, `rr25` (de `metrics_underlying`). Comparação **entre papéis** é ranking e fica fora (ADR-024 item 3).
+`changes`: diferença entre `d` e a sessão anterior do lake com linha do papel para `close_brl` (%), `iv_atm_30d`, `rr25`, `rv20` (pts) e `vol_rel_20` (x), mais eventos novos (`corporate_actions` com `sessão anterior < approved_on <= d`, `strike_events` com `date = d`).
+
+### 15.9 Pipeline e prova do atalho
+
+Estágio **9d** do `prepare` (depois do 9b) e comando `b3o stock-metrics` (`--date`, `--backfill`). Falha das fontes novas (`corporate_actions` 7b, `fx` 8b, `lending` 8c) vai para `prepare_state.f15_failures` e **não** para `failures` (o watch não reconstrói o ano por fonte nova fora do ar); falha do 9d vai para `failures`. `_up_to_date` exige `metrics_stock` com linha em `state.last_session`; tabela vazia → `stock_metrics_missing`, versão diferente → `stock_version_mismatch`.
+
+**Prova obrigatória do atalho** (`scripts/f15_slow_path.py`): 3 papéis com provento (PETR4, VALE3, ITUB4) e 1 com escala (SBSP3), 2 sessões antigas cada (mais `--all`), recalculando pelo caminho lento. Medido em 01/12/2026: **46 casos, pior 3,801403636316536e-13** contra tolerância 1e-9, `close_brl` idêntico em todas. Recálculo independente (`scripts/f15_recalc.py`, sem importar `b3o`): `rsi14`, `atr14_pct`, `adx14`, `bb_pct_b`, `beta_252`, `skew_252`, `max_drawdown_252_pct` e `div_yield_ttm_pct` de PETR4/VALE3/ITUB4 na última sessão com **pior 2,49e-14** (tolerância 1e-6).
+
+### 15.10 Consulta, HTTP e MCP
+
+`QueryService.context(ticker, date=None, sections=ALL_CONTEXT_SECTIONS, horizon_days=45)`; `ALL_CONTEXT_SECTIONS = (price, technical, distribution, market, vol, dividends, events_ahead, options_activity, lending, history_position, changes)`. HTTP `GET /api/t/{ticker}/context?date=&sections=&horizon_days=` (registrada **antes** do catch-all) e tool MCP `context` chamam o mesmo `context_payload`; `stock_version` vai **dentro de `data`** (o `envelope()` não muda). Listas: `earnings_moves` ≤ 8, proventos ≤ 12, `events_ahead` ≤ 60 (é a `list_key` do truncamento), teto de 200 KB. Ticker inexistente → `ticker_not_found`; seção desconhecida ou `horizon_days ∉ [1, 365]` → `bad_request`; `metrics_stock` sem a sessão → seções `null` + `stock_metrics_missing` (nunca 500). Texto da tool: "Não use para prever preço nem para escolher operação: nenhum campo é alvo ou probabilidade".
+
+`health.f15`: `stock_metrics {last_refdate, rows_last, stock_version, mismatch}`, `corporate_actions {rows, last_seen_at, unmapped}`, `lending {last_refdate} | {error}`, `fx {last_refdate} | {error}`, `macro_calendar {valid_until, next_event, stale} | {error}`, `f15_failures`. O `stat` das partições novas e do YAML entra na chave do cache do `/api/health`; `macro_calendar.stale` (depende do relógio) é calculado fora do cache.
+
+### 15.11 Flags
+
+`insufficient_history`, `warmup_short`, `window_short`, `flat_window`, `benchmark_missing`, `fx_missing`, `dividend_suspicious`, `dividend_source_mismatch`, `adjust_late_publication`, `unexplained_gap`, `no_event_variance`, `no_event_bracket`, `earnings_estimated`, `no_call_volume`, `roundtrip_unavailable`, `lending_unavailable`, `macro_calendar_stale`, `macro_calendar_missing`, `stock_version_mismatch`, `stock_metrics_missing`, `universe_is_current`.
+
+### 15.12 Fontes e limites medidos
+
+| Fonte | O que entrega | Limitação registrada |
+|---|---|---|
+| PTAX (SGS 1) | `ptax_sell` diário | exige `dataInicial`/`dataFinal` e ≤ ~10 anos (fora disso HTTP 406); ponto decimal |
+| Proventos B3 (`listedCompaniesProxy`) | declarados com `approvedOn` e `factor` | endpoint não oficial; units ausentes; JCP **bruto** |
+| Aluguel (BDI) | posições em aberto e taxa tomador | janela **D-21**; linha "Total" dobra a quantidade; sem backfill |
+| CVM (ITR/DFP/FCA) | calendário de resultados (já existente) | fora da F15 para fundamentos |
+| Agenda macro (YAML) | FOMC, Copom, IPCA | só data lida em página oficial; payroll fora (BLS 403) |
+
+### 15.13 Números de referência (sessão 2026-11-30, `STOCK_VERSION` 2)
+
+PETR4: `rsi14` 34,217978255121366 · `atr14_pct` 4,293650270262283 · `adx14` 41,676000475840546 · `bb_pct_b` 0,2745405674970411 · `beta_252` 0,47134729677129483 · `skew_252` −0,38306345097282224 · `max_drawdown_252_pct` −32,05428954423593 · `div_yield_ttm_pct` 7,152343007410949. VALE3: `rsi14` 38,12651497060501 · `beta_252` 0,3722727708275046 · `div_ttm_brl` 5,6124929550000004 · `div_yield_ttm_pct` 9,743911380208333. ITUB4: `rsi14` 59,37058720877259 · `beta_252` 1,0641812494165037 · `div_yield_ttm_pct` 7,081181519276184. Tabela: 177.004 linhas, 728 sessões, 271 papéis, 271 linhas na última sessão, `stock_version` 2.

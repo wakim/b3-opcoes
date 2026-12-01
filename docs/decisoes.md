@@ -1029,3 +1029,78 @@ Em qualquer outro caso: adote o default, registre, siga.
   - Compose final: `GET http://localhost:8083/api/health` → 200; `GET https://localhost:8083/api/health` → 200 **com verificação** (CA local confiável no Windows); `/s/BOVAM175/2027-01-15` abre nas duas origens com **zero** erro de console e sessão `2026-11-30`; `mcp_smoke` **62/62** por `http://app:8083/mcp`.
 - **Consequência:** o endereço é um só (`localhost:8083`) e aceita os dois esquemas; HTTP não exige certificado e não há porta extra para lembrar. HTTPS exige a CA local confiável para não avisar (o `scripts/local-cert.ps1 -Install` é interativo). O shim adiciona um processo/socket e um ponto de terminação TLS em Python — não é proxy de borda e escuta só onde o compose publica. WebSocket/SSE do MCP passam porque o encaminhamento é byte a byte; HTTP/2 não é anunciado.
 - **Revisar em:** se aparecer requisito de HTTP/2 ou de terminação TLS por SNI/host, trocar o shim por um roteador dedicado; ou se o custo de manter o multiplexador superar o ganho, voltar a duas portas (ADR-075).
+
+## ADR-077 — métricas de papel em tabela própria, com `stock_version` (o `model_version` das opções não sobe)
+
+- **Data:** 2026-12-01 · **Status:** aplicada · **Custo de reverter:** baixo (apagar `metrics_stock`/`corporate_actions`/`lending`/`fx` e o estágio 9d; nada de opção depende delas)
+- **Contexto:** a F15 precisa de ~60 colunas por `(sessão, papel)` — série ajustada, indicadores, distribuição, beta, proventos, aluguel, atividade em opções — que não existem em `metrics_series`/`metrics_underlying`/`metrics_term`. Gravá-las nas tabelas existentes obrigaria a mexer em `model_version` (8) e a refazer o backfill de opções por um dado que não é de opção.
+- **Decisão:**
+  1. Tabelas novas `metrics_stock`, `corporate_actions`, `lending`, `fx`, com o mesmo layout das métricas (`<tabela>/year=AAAA/part-0.parquet`), merge por `refdate` e escrita atômica no diretório de destino.
+  2. `STOCK_VERSION` é a versão da F15, constante em `store/stock.py` (reexportada por `metrics/stock.py` para não criar ciclo de import com `query/service.py`). Começou em **1**; hoje **2** (ADR-083). Mudou fórmula → sobe a versão → `b3o stock-metrics --backfill` com o `prepare-watch` parado.
+  3. Universo = `prepare_state.universe` **atual** ∪ {`IBOV11`}, aplicado a todas as sessões em que o papel tem barra; leitura de data passada leva `universe_is_current`.
+- **Por quê:** menor escopo e mais reversível; o histórico de opções fica intocado (medido: sha256 de `metrics_series`/`underlying`/`term` idêntico antes/depois do backfill).
+- **Consequência:** viés de sobrevivência — papel que saiu do universo atual não tem histórico em `metrics_stock` (fica `stock_metrics_missing`, nunca zero). Backfill completo custa ~110 s (177.004 linhas, 728 sessões, 271 papéis). `health.f15.stock_metrics.mismatch` acusa versão trocada e o incremental recusa gravar mistura de versões.
+- **Revisar em:** quando o produto precisar de universo por sessão (hoje `prepare_state` é um retrato só) ou de métricas de papel fora do universo atual.
+
+## ADR-078 — série ajustada por escala e provento, sem look-ahead; provento é evento de preço, não fundamento
+
+- **Data:** 2026-12-01 · **Status:** aplicada · **Custo de reverter:** médio (recalcular `metrics_stock` inteiro ao mudar qualquer regra do ajuste)
+- **Contexto:** indicadores gráficos e beta exigem série contínua. Há duas fontes de escala (fator do B2 em `strike_events`; `corporate_actions` declarado) e duas de provento em dinheiro (declarado da B3; `delta_strike` do B2, que é **magnitude** em centavos). As duas discordam em alguns papéis.
+- **Decisão:**
+  1. Ordem do algoritmo do contrato §4.1: barras brutas → `f_e = 1 − D_e / C_raw_prev(e)` (com o fator de escala do mesmo dia, se houver) calculado para **todos** os eventos antes de aplicar qualquer fator → provento acima de 30% do preço não é ajustado (`dividend_suspicious`) → visibilidade (`ex_date <= d` **e** `published_on <= d`) → produto por sufixo (a barra do evento já está na escala nova) → `K_d`.
+  2. Provento declarado vence o do B2 na mesma data (soma dos declarados); divergência acima de R$ 0,01 marca `dividend_source_mismatch` e **não** é "consertada".
+  3. `K_d` = produto dos eventos posteriores à sessão; a série como se via em `d` é a final dividida por `K_d` (campos invariantes idênticos, `_brl` divididos). Exceção: `published_on > ex_date` → caminho lento (ADR-083).
+  4. `unexplained_gap` em `|ln(O_t/C_{t−1})| > ln(1,5)` sem evento na data; a janela que contém a barra sai `null`.
+  5. Provento entra como **evento de ajuste de preço e de calendário** — nada de fundamento (P/L, dividend yield como tese): o yield TTM é descritivo, na escala da sessão.
+- **Por quê:** a spec §6.6/§4.1 já fixava a precedência declarada > B2 e a magnitude do `delta_strike` (AGENTS); a ordem "todos os `f_e` antes de aplicar" é a única que não depende da ordem de iteração.
+- **Consequência:** o JCP declarado é **bruto** e responde pela maior parte dos 12.481 `dividend_source_mismatch` do backfill; a soma bruta torna `div_ttm_brl` ~0,4% acima do B2 (VALE3 2026-08: R$ 1,7954 líquido contra R$ 1,76 do B2, R$ 0,04 não explicados).
+- **Revisar em:** quando o dono decidir usar JCP líquido (muda `STOCK_VERSION`), ou se a B3 passar a publicar quantidade por ação que feche com o B2.
+
+## ADR-079 — proventos declarados pelo endpoint não oficial da B3, com o que foi medido
+
+- **Data:** 2026-12-01 · **Status:** aplicada · **Custo de reverter:** baixo (parar o estágio 7b; `strike_events` continua cobrindo provento)
+- **Contexto:** a F15 precisa de data de publicação (para não usar dado futuro) e de eventos de escala de papéis sem opção — o B2 só datava o que tinha série líquida e nunca dava `published_on`.
+- **Decisão:** `ingest/corporate_actions.py` lê `…/listedCompaniesProxy/CompanyCall/GetListedSupplementCompany/{b64}`, que devolve **JSON puro, lista com 1 objeto**, chaves `cashDividends`/`stockDividends`/`subscriptions`. Datas `DD/MM/AAAA`, números com vírgula. Tabela `corporate_actions` com chave natural `(isin, kind, last_date_prior, amount_brl, factor)` e merge que nunca apaga (série histórica reprodutível). `price_factor = 100/(100+factor)` para `DESDOBRAMENTO`/`BONIFICACAO`; `GRUPAMENTO` fica `null` + `unknown_factor_convention` (convenção não medida); rótulo fora da tabela → `other` + `unknown_labels`, guardando `label_raw`.
+- **Por quê:** é a única fonte pública com `approvedOn` (publicação) e com `factor` de evento de ação; medido: 7 chamadas seguidas devolveram 200, sem 403/429.
+- **Consequência:** units (TAEE11/KLBN11) **não aparecem** — só ISIN de ON/PN; `ticker` é resolvido por ISIN no `raw_cotahist` e 286 linhas ficam com `ticker` nulo (`unmapped` no `health`). `totalNumberShares` existe e **não é free float** (não usar). O endpoint não é oficial: pode sumir, e aí o provento volta a depender do B2.
+- **Revisar em:** se o endpoint mudar/quebrar, ou se a CVM/B3 publicar um arquivo estável de proventos com publicação.
+
+## ADR-080 — aluguel pelo BDI: `BTBLendingOpenPosition` + `BTBLoanBalance`, janela D-21, sem backfill
+
+- **Data:** 2026-12-01 · **Status:** aplicada · **Custo de reverter:** baixo (parar o estágio 8c; `lent_*` fica `null` + `lending_unavailable`)
+- **Contexto:** "quanto do papel está alugado" não existe no COTAHIST. O BDI publica posições em aberto e empréstimos registrados, mas só nos últimos 21 dias e **sem** nome de tabela no `open_interest.py`.
+- **Decisão:** nomes vindos de `GET /bdi/table/classifications` (`BTBLendingOpenPosition`, `BTBLoanBalance`), export CSV pelo mesmo POST do OI. `lent_qty` = `Saldo em quantidade do ativo` (ações, não contratos) de `BTBLendingOpenPosition`; `lend_rate_pct` = `Taxa tomador — Média ponderada` de `BTBLoanBalance` (já em %, `4,29%`). A linha **"Total"** de `BTBLendingOpenPosition` (a palavra está na coluna `Mercado`, índice 5) é descartada — somar todas as linhas **dobra** a quantidade (PETR4 236.201.388 → 472.402.776). `lent_days_to_cover` usa a média de `qty` das 20 sessões do lake, divisor 20 (convenção do F0.11); `lent_chg_*` usa datas da **fonte**.
+- **Por quê:** é a única fonte pública com posição por série; somar por modalidade sem a linha Total é a leitura correta do arquivo (medido em 4.250 linhas).
+- **Consequência:** fora da janela D-21 a fonte não existe: `lend_*` fica `null` + `lending_unavailable` (168.331 linhas do backfill — ausência honesta, não erro). Sem backfill além da janela.
+- **Revisar em:** se o BDI ampliar a janela ou publicar histórico; enquanto isso, o `lent_chg_20d_pct` só existe quando a fonte tem as duas datas.
+
+## ADR-081 — PTAX pelo SGS 1 em janelas curtas; agenda macro em YAML com fonte oficial por linha
+
+- **Data:** 2026-12-01 · **Status:** aplicada · **Custo de reverter:** baixo
+- **Contexto:** o beta cambial precisa de dólar diário; o calendário macro não tem API única e as páginas oficiais divergem em formato.
+- **Decisão:** `ingest/fx.py` lê `api.bcb.gov.br/dados/serie/bcdata.sgs.1/dados` **sempre com `dataInicial` e `dataFinal`** e janelas ≤ ~10 anos (sem datas ou intervalo maior devolve **HTTP 406**); ponto decimal (`5.5501`), nunca `replace(".", "")`; sessão sem ponto usa o último valor anterior (convenção da Selic). `data/macro_calendar.yaml` (dentro de `src/`) só recebe data **lida em página oficial**, com `source` por evento e `valid_until` = a maior data que **todos** os tipos cobrem; `stale` é calculado fora do cache do `health` (depende do relógio).
+- **Por quê:** 406 é falha explícita que o contrato exige (`SourceFailure` com dica), não zero; e data de calendário não pode ser inferida.
+- **Consequência:** o YAML de hoje cobre FOMC 2026/2027, Copom 2027, IPCA 11/12/2026 e 14/01/2027 — **payroll fora** (BLS responde 403 ao `httpx`) e `valid_until: 2027-01-14` deixa `macro_calendar.stale = true` (é a verdade). `fx` tem 728 sessões / 732 pontos do SGS.
+- **Revisar em:** quando o BLS/IBGE aceitarem requisição automatizada, ou quando o YAML precisar de 2027 H2.
+
+## ADR-082 — tool `context`: seções, limites e o que ficou fora por decisão (ADR-024)
+
+- **Data:** 2026-12-01 · **Status:** aplicada · **Custo de reverter:** baixo (remover a tool e a rota)
+- **Contexto:** o agente precisa situar um papel antes de comentar uma opção. O risco é a leitura virar previsão — o portão do F1b já mostrou que esse uso como regra de decisão não passa (ADR-023).
+- **Decisão:** `QueryService.context(ticker, date=None, sections=ALL_CONTEXT_SECTIONS, horizon_days=45)` com 11 seções (`price`, `technical`, `distribution`, `market`, `vol`, `dividends`, `events_ahead`, `options_activity`, `lending`, `history_position`, `changes`); HTTP `GET /api/t/{ticker}/context` e tool MCP `context` chamam o mesmo `context_payload`. Listas ≤ 8 (`earnings_moves`), ≤ 12 (proventos) e ≤ 60 (`events_ahead`, a `list_key` do truncamento); teto de 200 KB; `stock_version` **dentro de `data`** (o `envelope()` não muda). `iv_vs_rv_fwd` devolve `n`, mediana, p25 e p75 — **nunca** fração de positivos (seria taxa de acerto), com o rótulo "descritivo: janelas já fechadas; o mesmo teste como sinal não passou (ADR-023)". `history_position` compara o papel **com ele mesmo** (252 sessões); comparação entre papéis ficou **fora** (é ranking, ADR-024 item 3). `earnings_implied` devolve movimento absoluto implícito, com o rótulo "não é previsão".
+- **Por quê:** uma camada de consulta só (HTTP == MCP, provado no `context_smoke`), nenhum campo novo é alvo/probabilidade, e o texto da tool diz explicitamente "não use para prever preço nem para escolher operação".
+- **Consequência:** `events_ahead` é a única lista que pode truncar (flag no meta); papel sem `metrics_stock` na sessão responde `null` + `stock_metrics_missing`, não 500; `macro_calendar.stale` aparece na seção `events_ahead` como contexto, não como aviso de operação.
+- **Revisar em:** se o dono pedir comparação entre papéis (exige revogar o item 3 da ADR-024 explicitamente) ou uma seção nova (cada uma precisa de verbete e de campo no smoke).
+
+## ADR-083 — invariância à escala dos indicadores: empates de preço com tolerância relativa e caminho lento do `adjust_late_publication`
+
+- **Data:** 2026-12-01 · **Status:** aplicada (sobe `STOCK_VERSION` para 2) · **Custo de reverter:** médio (volta a `STOCK_VERSION` 1 e o backfill; a prova do `K_d` volta a falhar)
+- **Contexto:** a prova do atalho `K_d` (contrato §4.12) falhou em `adx14` com **1,1668746570521193e-3** (PETR4 2025-06-13) e em `open_gaps_60` com **1** (ITUB4 2025-02-03). Diagnóstico: o preço do lake é centavo inteiro vezes fator de ajuste, então `H_t−H_{t−1}` empatar exatamente com `L_{t−1}−L_t` e `L_t` tocar `H_{t−1}` são eventos **comuns** (3 empates em ~500 barras de PETR4); a comparação estrita decidia o empate pelo último bit da multiplicação pelo fator, e o Wilder de DX propagava o degrau (1,2e-3 depois de ~100 barras). Normalizar a série por uma constante positiva — feito dentro de `directional_index` — **não** resolve sozinho: o empate continua existindo nas duas escalas.
+- **Decisão:**
+  1. `directional_index` divide `H/L/C` pelo primeiro fechamento finito positivo (constante, sem unidade) antes de TR/DM/DX/ADX; os campos `_brl` continuam na unidade da série.
+  2. Empate de DM com diferença **relativa** ≤ `1e-12` (`DM_TIE_RTOL`) vale 0 nos dois lados — é a regra "senão 0" do contrato §4.2, agora decidida sem depender do último bit. O mesmo no `open_gaps_60` (`GAP_TIE_RTOL`): tocar o extremo do dia anterior não é gap.
+  3. Caminho lento do §4.1.6 implementado em `metrics/stock.py`: sessão `d` com `ex_date <= d < published_on` recalcula `adjust_bars(as_of=d)` + vetores, lê a posição de `d` (nunca a última barra) e **não** divide por `K_d`; a linha leva `adjust_late_publication`.
+- **Por quê:** a tolerância só muda o caso em que os dois preços são iguais até 1e-12 relativo — dois preços distintos distam pelo menos um tick (~1e-4 relativo), então nenhum empate real muda de lado; e o caminho lento é a definição do contrato para o dado torto, não uma escolha.
+- **Prova (01/12/2026):** `scripts/f15_slow_path.py --all` com PETR4, VALE3, ITUB4 (provento) e SBSP3 (escala), 46 sessões: pior diferença **3,801403636316536e-13** contra tolerância 1e-9, `close_brl` idêntico em todas; antes da correção o mesmo conjunto dava 1,17e-3. Caminho lento exercitado com um provento real republicado 8 dias depois em memória: `div_ttm_brl` cai exatamente os R$ 0,29642144 do provento e a razão dos `ret_20d` (lento/atalho) = `f_total/f_outros` = 0,9902663331013041 (diff 0). Backfill: 177.004 linhas, 728 sessões, 107,7 s, `metrics_*` com sha256 idêntico; `--date` 2× reproduz o byte do backfill.
+- **Consequência:** `adx14`/`±DI` e `open_gaps_60` mudam em ~1e-3 e ±1 unidade nas sessões com empate — por isso a versão sobe e a tabela inteira é recalculada. O merge da partição passou a ler com `schema=` explícito: sem isso o filho da lista `flags` saía `element` no `--date` e `item` no backfill (bytes diferentes, valores iguais) — **sha256 de partição não prova valor**; a prova de valor é `EXCEPT ALL` nos dois sentidos ou o `f15_slow_path`.
+- **Revisar em:** se aparecer outro indicador com comparação de preço quantizado (a tolerância vale só onde foi medida), ou se a B3 publicar de fato `published_on > ex_date` e o caminho lento começar a rodar no incremental.

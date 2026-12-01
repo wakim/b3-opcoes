@@ -879,25 +879,30 @@ caminho do lake (fonte b) segue para F15.2/4/5/6/7/8/9/10/13–17.
 | F15.16 | Spec §15, verbetes, ADR-077…082, `AGENTS.md` | todas | 2 h |
 | F15.17 | Revisão independente (outro agente, read-only) contra o contrato | F15.16 | 1 h |
 
-**Estado em 01/12/2026 (relatório `docs/relatorios/2026-12-01-f15.md`):** F15.0–F15.15
-implementados; backfill `metrics_stock` = 177.004 linhas / 728 sessões / 271 papéis /
-116,8 s; `metrics_*` com sha256 idêntico antes/depois; `--date` idempotente. **Bloqueio:**
-a prova do atalho `K_d` (F15.10.3) falhou em `adx14` (1,17e-3 contra 1e-9) por
-sensibilidade numérica do ADX à escala — correção e próximos passos em
-`docs/prompts/f15-continuacao.md`. F15.16/F15.17 pendentes.
+**Estado em 01/12/2026 (relatórios `docs/relatorios/2026-12-01-f15.md`):** F15.0–F15.15
+implementados e **medidos**. O bloqueio da prova do atalho `K_d` foi resolvido: a causa do
+`adx14` era **empate exato de preço** (não arredondamento acumulado) e a correção é tolerância
+relativa de `1e-12` nas comparações de DM e de gap (`ADR-083`), com normalização em
+`directional_index`. `scripts/f15_slow_path.py` (novo) prova o atalho em **46 casos, pior
+3,80e-13** contra 1e-9; o caminho lento do `adjust_late_publication` está implementado e provado
+com um provento republicado em memória. `STOCK_VERSION` subiu para **2** (fórmula mudou) e o
+backfill refez **177.004 linhas / 728 sessões / 271 papéis em 107,7 s**, com `metrics_series`,
+`metrics_underlying` e `metrics_term` de sha256 **idêntico**; `--date` 2× e o incremental do
+`prepare` reproduzem o **mesmo byte** do backfill. `f15_recalc.py` fecha em **2,49e-14**.
+`model_version` continua **8**.
 
 **Aceitação F15** (marcar só quando o critério passar no dado real):
 - [x] F15.0 gravou `data/out/f15ctx-fontes-2026-12-01.json` com status, formato, janela histórica e colunas de cada fonte; nenhuma fonte `fail` (macro `partial`, registrada no contrato §3.6)
-- [x] `b3o stock-metrics --backfill` termina com exit 0 no lake inteiro; toda linha tem `stock_version = 1`; `model_version` de `metrics_*` segue 8 e nenhuma linha dessas tabelas mudou (sha256 de `metrics_series/underlying/term` idêntico antes/depois; 177.004 linhas em 728 sessões)
-- [ ] o `prepare` (e o `prepare-watch`) grava `metrics_stock` da sessão nova sem rodar backfill; fonte externa fora do ar vira falha de estágio no `health`, não derruba o ciclo
-- [ ] série ajustada conferida em 3 papéis com provento conhecido (um deles VALE3): o fator de cada data ex bate com `1 − D/C_prev` calculado à mão; nenhum ajuste usa provento publicado depois da sessão (prova: recalcular uma sessão antiga e comparar com a gravada no backfill)
-- [ ] `f15_recalc.py` (sem importar `b3o`) reproduz, para PETR4, VALE3 e ITUB4 na última sessão, `rsi14`, `atr14_pct`, `adx14`, `bb_pct_b`, `beta_252`, `skew_252`, `max_drawdown_252_pct` e `div_yield_ttm_pct` com diferença ≤ 1e-6
+- [x] `b3o stock-metrics --backfill` termina com exit 0 no lake inteiro; toda linha tem `stock_version` = versão do código (**2** desde ADR-083; era 1 na primeira rodada); `model_version` de `metrics_*` segue 8 e nenhuma linha dessas tabelas mudou (sha256 de `metrics_series/underlying/term` idêntico antes/depois; 177.004 linhas em 728 sessões)
+- [x] o `prepare` (e o `prepare-watch`) grava `metrics_stock` da sessão nova sem rodar backfill; fonte externa fora do ar vira falha de estágio no `health`, não derruba o ciclo (prova: 269 linhas apagadas de 2026-11-30, `b3o prepare` gravou **269 linhas em 11,7 s** com o mesmo sha do backfill; estágios 7b/8b/8c/9d exercitados em `b3o prepare`)
+- [x] série ajustada conferida em 3 papéis com provento conhecido (um deles VALE3): o fator de cada data ex bate com `1 − D/C_prev` calculado à mão; nenhum ajuste usa provento publicado depois da sessão (prova: `scripts/f15_slow_path.py --all`, 46 casos, pior **3,80e-13**; caminho lento do `adjust_late_publication` provado com evento republicado em memória — `div_ttm` cai exatamente R$ 0,29642144 e a razão dos `ret_20d` = `f_total/f_outros` = 0,9902663331013041)
+- [x] `f15_recalc.py` (sem importar `b3o`) reproduz, para PETR4, VALE3 e ITUB4 na última sessão, `rsi14`, `atr14_pct`, `adx14`, `bb_pct_b`, `beta_252`, `skew_252`, `max_drawdown_252_pct` e `div_yield_ttm_pct` com diferença ≤ 1e-6 (medido: pior **2,49e-14**)
 - [ ] `context` responde para todos os papéis do universo da última sessão em < 3 s cada (medido no `context_smoke`), com envelope, `stock_version` e teto de 200 KB; ticker inexistente → `ticker_not_found`
 - [ ] `iv_vs_rv_fwd` não usa janela aberta: para uma sessão `d`, nenhuma `s` com menos de 30 barras até `d` entra (verificado no smoke)
-- [ ] `roundtrip_vol_pts` aparece em `chain` e `series`; conferido à mão em 3 séries (`spread/vega`)
+- [x] `roundtrip_vol_pts` aparece em `chain` e `series`; conferido à mão em 3 séries (`spread/vega`): PETRX419 **0,61374**, PETRL44 **0,804865**, PETRM427 **1,11971** (mão 0,613741676 / 0,804872159 / 1,119716339 — a diferença é o `vega_brl` de 6 casas no JSON). Era **bug**: o `SeriesDetail` calculava e o `series_payload` não serializava
 - [ ] `mcp_smoke` verde com 9 tools; `structure_smoke`, `liquid_smoke`, `positions_smoke` e `journal_smoke` seguem verdes
-- [ ] nenhum texto de tool, campo ou verbete usa vocabulário preditivo (grep por "sinal", "compra", "venda", "alvo", "probabilidade", "caro", "barato" no diff, exceto em avisos que negam)
-- [ ] todo campo novo tem verbete no glossário; spec §15 e ADR-077…082 escritas; descobertas sobre o dado no `AGENTS.md`
+- [x] nenhum texto de tool, campo ou verbete usa vocabulário preditivo (grep por "sinal", "compra", "venda", "alvo", "probabilidade", "caro", "barato" no diff: as 8 ocorrências são avisos que **negam** — “nenhum campo é alvo, probabilidade, nota, ranking ou taxa de acerto”, “sem fração de positivos”, “comparação entre papéis é ranking e fica fora” — mais o “spread de compra e venda” do bid/ask)
+- [x] todo campo novo tem verbete no glossário (37 verbetes no `# Nível 4`); spec §15 e ADR-077…083 escritas; descobertas sobre o dado no `AGENTS.md`
 - [ ] revisão independente (F15.17) sem achado aberto de severidade alta
 
 ## Fontes (medidas em 26/11/2026)

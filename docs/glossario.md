@@ -519,3 +519,317 @@ O gráfico "Fechamento do papel" mostra esse número pregão a pregão. Desdobra
 3. **IV alta não é direção.** É expectativa de movimento, para os dois lados.
 4. **IV rank não é sinal.** Compara com o passado do papel, que pode ter mudado de regime.
 5. **Vender prêmio funciona na média e quebra na cauda.** O VRP positivo é a regra; o tamanho da posição é o que decide se você sobrevive a uma exceção.
+
+---
+
+# Nível 4 — o papel por dentro (F15)
+
+Esta parte descreve o que o **contexto do papel** (`context`, §15 da spec) devolve: como o preço se comportou, o que está datado à frente e quanto custa entrar e sair. As seções do payload são `price`, `technical`, `distribution`, `market`, `vol`, `dividends`, `events_ahead`, `options_activity`, `lending`, `history_position` e `changes`, com o `meta` comum a todas (`returned`, `rows`, `status`, `in_universe`, `truncated`). Nada aqui é previsão: indicador gráfico entra como **descrição** do que já aconteceu, nunca como gatilho.
+
+Os campos `_pct` são porcento (0–100, não fração), `_brl` são reais por ação, `_pp` pontos percentuais e `_pts` pontos de volatilidade.
+
+## Preço ajustado e origem do ajuste
+
+**O que é** — `close_brl` é o fechamento **como o arquivo traz**; `close_adj_brl` é o fechamento da série ajustada **como se via na sessão** (provento e escala aplicados para trás). `adjust_source` diz de onde veio o ajuste: `declared` (proventos declarados pela B3), `strike_events` (o ajuste que o B2 deduziu do strike), `mixed` (os dois) ou `none`.
+
+**Erro comum** — comparar `close_brl` de duas datas separadas por um provento e concluir que o papel caiu. O degrau é real, mas não é desempenho. Use `close_adj_brl` para comparar e `close_brl` para conferir contra o arquivo.
+
+**No painel** — PETR4 em 30/11/2026: `close_brl` 30,31 e `close_adj_brl` 30,31 (nenhum evento posterior visível). `adjust_source` é `mixed` quando o papel tem dividendo declarado **e** provento deduzido do strike na mesma série.
+
+**Garantia** — a série é construída sem olhar o futuro: um provento só entra na sessão `d` se `ex_date <= d` **e** a publicação era conhecida em `d`. A prova é recalcular uma sessão antiga pelo caminho lento e comparar com o gravado (pior diferença medida: 3,8e-13).
+
+## Retornos: 5, 20, 60 e 252 sessões (`ret_5d_pct` a `ret_252d_pct`)
+
+**O que é** — variação percentual do fechamento ajustado contra o fechamento de N **sessões** atrás (`100 × (C_t/C_t−N − 1)`). Sessão é pregão: não é dia corrido.
+
+**Erro comum** — ler "252 sessões" como "12 meses" exatos. É o ano de 252 pregões da convenção do projeto; feriado e fim de semana não existem no dado.
+
+**No painel** — `ret_20d_pct` de PETR4 em 30/11/2026: −3,166%. Os quatro campos são `ret_5d_pct`, `ret_20d_pct`, `ret_60d_pct` e `ret_252d_pct`; sem as sessões de história o campo sai `null` (nunca zero).
+
+## Distância da média (`dist_sma20_pct`, `dist_sma50_pct`, `dist_sma200_pct`)
+
+**O que é** — quanto o fechamento está acima (+) ou abaixo (−) da média simples de 20, 50 ou 200 sessões.
+
+**Erro comum** — tratar "6% abaixo da média de 200" como reversão provável. É descrição de distância, não de retorno esperado.
+
+**No painel** — PETR4 em 30/11/2026: `dist_sma50_pct` = 6,585%.
+
+## Inclinação da média (`sma50_slope_pct`, `sma200_slope_pct`)
+
+**O que é** — variação percentual da própria média entre hoje e 5 sessões atrás.
+
+**Erro comum** — comparar inclinações de papéis com volatilidades muito diferentes: a inclinação bruta não é normalizada por vol.
+
+**No painel** — PETR4 em 30/11/2026: `sma200_slope_pct` = −0,2487%.
+
+## Máxima e mínima de 52 semanas (`high_252_brl`, `low_252_brl`, `dist_high_252_pct`, `dist_low_252_pct`, `sessions_since_high_252`)
+
+**O que é** — maior `high` e menor `low` das últimas 252 sessões **incluindo hoje**, a distância percentual do fechamento a eles e quantas sessões passaram desde a máxima (0 = a máxima é hoje).
+
+**Erro comum** — usar a máxima da janela como "resistência". É o extremo **realizado**, e a série muda quando o extremo sai da janela.
+
+**No painel** — PETR4 em 30/11/2026: `dist_high_252_pct` = −13,154%.
+
+## Canal de Donchian (`donchian20_high_brl`, `donchian20_low_brl`, `donchian55_high_brl`, `donchian55_low_brl`)
+
+**O que é** — máxima e mínima das 20 (ou 55) sessões **anteriores**, sem incluir hoje. É o canal que o preço de hoje pode romper.
+
+**Erro comum** — confundir com a máxima de 52 semanas: o Donchian exclui hoje e tem janela curta.
+
+**No painel** — PETR4 em 30/11/2026: os dois campos saem na escala da sessão (o `_brl` já vem dividido pelo fator acumulado).
+
+## IFR — índice de força relativa (`rsi14`)
+
+**O que é** — 0 a 100, média exponencial de Wilder (14 sessões) dos ganhos contra a das perdas. Acima de 70 é "muito ganho recente", abaixo de 30 "muita perda recente" — descrição, não regra.
+
+**Erro comum** — ler IFR 80 como "vai cair". Em tendência, o IFR fica alto por meses; o número mede a proporção de ganhos na janela, não o esgotamento.
+
+**No painel** — PETR4 em 30/11/2026: **34,217978255121366** (conferido por Wilder(14) independente, diferença 0).
+
+## MACD (`macd_pct`, `macd_signal_pct`, `macd_hist_pct`)
+
+**O que é** — diferença entre a média exponencial de 12 e a de 26 sessões, em **% do fechamento**; `macd_signal_pct` é a média exponencial de 9 dessa diferença e `macd_hist_pct` é a diferença entre as duas.
+
+**Erro comum** — comparar o MACD em reais de papéis com preços diferentes: por isso o campo é percentual.
+
+**No painel** — mínimo de 26 sessões para o nível e 34 para a média de 9 e o histograma; antes disso `null`.
+
+## ATR — amplitude média (`atr14_pct`)
+
+**O que é** — média de Wilder (14) do true range — `max(H−L, |H−C_anterior|, |L−C_anterior|)` — em **% do fechamento**. É a amplitude típica de um pregão.
+
+**Erro comum** — usar ATR como "risco máximo": ele descreve a amplitude média, não o pior caso.
+
+**No painel** — PETR4 em 30/11/2026: 4,293650270262283%.
+
+## ADX, +DI e −DI (`adx14`, `plus_di14`, `minus_di14`)
+
+**O que é** — os movimentos direcionais (+DM/−DM) suavizados por Wilder(14), transformados em +DI/−DI (0–100) e no ADX, que mede a **força** da tendência (não a direção). ADX alto = tendência definida; baixo = lateral.
+
+**Erro comum** — ler ADX alto como "vai subir". Ele não indica direção: mede consistência dos movimentos.
+
+**No painel** — PETR4 em 30/11/2026: `adx14` 41,676000475840546. **Empate de preço conta como empate**: quando `H_t−H_t−1` e `L_t−1−L_t` são iguais (comum porque o preço é centavo inteiro), os dois DM valem 0 — a comparação usa tolerância relativa de 1e-12 em vez do último bit da multiplicação pelo fator de ajuste.
+
+## Bandas de Bollinger (`bb_pct_b`, `bb_width_pct`)
+
+**O que é** — `%B` posiciona o fechamento entre as bandas de 20 sessões a 2 desvios populacionais (0 = banda inferior, 1 = superior); a largura é `4 × desvio / média`, em %.
+
+**Erro comum** — "tocou a banda, volta". A banda é uma medida de dispersão, não um ímã. Janela sem variação (desvio 0) não tem %B: fica `null` com a flag `flat_window`.
+
+**No painel** — PETR4 em 30/11/2026: `bb_pct_b` = 0,2745405674970411.
+
+## Gaps de abertura ainda abertos (`open_gaps_60`)
+
+**O que é** — quantos gaps de abertura das últimas 60 sessões seguem abertos. Gap de alta é `L_t > H_t−1`; fica aberto enquanto nenhum pregão posterior voltou ao nível do dia anterior. Conta os dois tipos num número só.
+
+**Erro comum** — ler como "60 gaps": é o número de gaps **que não foram fechados**. Preço que apenas **toca** o extremo do dia anterior não é gap (tolerância relativa de 1e-12).
+
+**No painel** — `0` é valor medido (nenhum gap aberto), não ausência: só falta de história dá `null`.
+
+## Razão de volume e volume de alta (`vol_rel_20`, `up_volume_share_20_pct`)
+
+**O que é** — `vol_rel_20` é o volume financeiro de hoje dividido pela média das 20 sessões **anteriores** (1 = volume normal); `up_volume_share_20_pct` é o percentual do volume das últimas 20 sessões que ocorreu em dias de alta.
+
+**Erro comum** — usar o volume de hoje na própria média (a razão se auto-limita). É o volume das 20 anteriores que entra no divisor.
+
+**No painel** — média zero (papel sem negócio) dá `null`, nunca `inf`.
+
+## Fechamento sobre o preço médio do dia (`close_vs_avg_pct`)
+
+**O que é** — `100 × (C/AVG − 1)`: quanto o fechamento está acima (+) ou abaixo (−) do preço médio negociado na sessão.
+
+**Erro comum** — confundir `AVG` com fechamento anterior; é a média **do dia**.
+
+**No painel** — o `AVG` é ajustado pelo mesmo fator do fechamento.
+
+## Assimetria e curtose (`skew_252`, `exkurt_252`)
+
+**O que é** — terceiro e quarto momentos centrais dos 252 últimos retornos diários (log). Assimetria negativa = cauda de queda mais longa; curtose em excesso > 0 = mais eventos extremos que a normal.
+
+**Erro comum** — tratar curtose alta como aviso de queda brusca: é descrição do passado da janela.
+
+**No painel** — PETR4 em 30/11/2026: `skew_252` = −0,3831 (8,9e-16 do recálculo independente).
+
+## Frequência de 2 e 3 desvios (`freq_2sd_252_pct`, `freq_3sd_252_pct`)
+
+**O que é** — percentual dos 252 retornos que ficaram a mais de 2 (ou 3) desvios-padrão (ddof=1) da média. Referência de uma normal: ~4,55% e ~0,27%.
+
+**Erro comum** — comparar com a normal sem olhar o tamanho da amostra: em 252 pontos, 1 evento já muda 0,4 ponto percentual.
+
+**No painel** — mínimo de 120 retornos.
+
+## Queda máxima em 52 semanas (`max_drawdown_252_pct`)
+
+**O que é** — a maior queda percentual do fechamento contra a máxima anterior dentro das últimas 253 barras. Sempre ≤ 0.
+
+**Erro comum** — ler "queda máxima" como "quanto ainda pode cair". É o que já aconteceu na janela.
+
+**No painel** — PETR4 em 30/11/2026: −32,05428954423593%.
+
+## Pior e melhor dia (`worst_day_252_pct`, `best_day_252_pct`)
+
+**O que é** — o menor e o maior retorno diário (log) dos últimos 252, convertidos para % (`100 × (e^r − 1)`).
+
+**Erro comum** — supor que o pior dia da janela seja o pior possível; a janela desliza.
+
+**No painel** — é o mesmo par que o `rv_cc_ex1_30` usa para tirar o maior dia da volatilidade.
+
+## Participação da variação overnight (`overnight_var_share_60_pct`)
+
+**O que é** — `100 × soma(g²)/soma(r²)` nas últimas 60 barras, com `g = ln(O_t/C_t−1)`: quanto da variação ao quadrado acontece **entre o fechamento e a abertura**, e não dentro do pregão.
+
+**Erro comum** — achar que 100% significa "só abre com gap": a razão usa quadrados, então um único gap grande domina.
+
+**No painel** — mínimo de 40 barras.
+
+## Vol realizada de fechamento a fechamento (`rv_cc_30`, `rv_cc_ex1_30`)
+
+**O que é** — `100 × raiz(252) × desvio-padrão` dos 30 últimos retornos log de fechamento (ddof=1), anualizada; `rv_cc_ex1_30` repete sem o retorno de maior módulo da janela.
+
+**Erro comum** — confundir com o `rv20` da tela do papel: aquele é **Yang-Zhang** (usa abertura, máxima e mínima) e por isso é maior quando há gaps; `rv_cc_30` é só fechamento a fechamento. Papel com gap de 50% num dia tem `rv_cc_30` muito abaixo do `rv20`.
+
+**No painel** — mínimo de 20 retornos; sem isso `null`.
+
+## Beta, correlação e vol idiossincrática (`beta_252`, `corr_252`, `idio_vol_252`, `beta_60`)
+
+**O que é** — regressão dos retornos do papel contra os do Ibovespa (`IBOV11`), nos últimos 252 pares (ou 60), **calculados a partir dos preços nas datas em que os dois existem**. `beta` é a sensibilidade, `corr` a correlação e `idio_vol_252` a volatilidade anualizada do resíduo.
+
+**Erro comum** — ler beta como risco: beta 0,47 (PETR4 em 30/11/2026) não quer dizer "metade do risco", quer dizer "metade da sensibilidade ao Ibovespa na janela". O `IBOV11` do lake é esparso no histórico (12 barras em 2024, 65 em 2025), então beta antigo pode sair `null` com `benchmark_missing`.
+
+**No painel** — PETR4 0,47134729677129483 · VALE3 0,3722727708275046 · ITUB4 1,0641812494165037 (30/11/2026).
+
+## Força relativa contra o Ibovespa (`rs_20_pp`, `rs_60_pp`, `rs_252_pp`)
+
+**O que é** — retorno do papel menos o retorno do Ibovespa **no mesmo intervalo de datas**, em pontos percentuais. Positivo = o papel andou mais que o índice.
+
+**Erro comum** — comparar com o índice usando outra data de início; aqui o início é a mesma data do retorno do papel, e se o `IBOV11` não tem barra nela o campo sai `null`.
+
+**No painel** — mínimo de N+1 barras.
+
+## Beta e correlação com o dólar (`beta_fx_252`, `corr_fx_252`)
+
+**O que é** — a mesma regressão, agora contra a variação do PTAX (`x = ln(PTAX_t/PTAX_t−1)`) nas datas com câmbio.
+
+**Erro comum** — ler como "exposição cambial contábil"; é a sensibilidade **histórica** do preço da ação ao dólar, na janela.
+
+**No painel** — sem a série de câmbio o campo sai `null` com `fx_missing`.
+
+## Provento dos últimos 12 meses (`div_ttm_brl`, `div_yield_ttm_pct`)
+
+**O que é** — soma dos proventos em dinheiro com data ex nas últimas 252 sessões, **na escala da sessão**, e o rendimento `100 × div_ttm / close_brl`.
+
+**Erro comum** — ler como "o que vai pagar". É o que **já pagou** na janela, incluindo JCP declarado bruto (por isso pode ficar ~0,4% acima do que o B2 deduziu do strike). O JCP declarado é **bruto**: a diferença contra o B2 aparece na flag `dividend_source_mismatch`.
+
+**No painel** — VALE3 em 30/11/2026: R$ 5,6124929550000004 e 9,743911380208333% (2 proventos: R$ 3,35 em 12/12/2025 e R$ 1,76 em 12/08/2026).
+
+## Proventos declarados e projetados
+
+**O que é** — `declared`: evento já anunciado com data ex nula ou futura (publicado até a sessão). `estimated`: repetição do calendário do ano anterior (mesmo dia da semana na mesma semana ISO), com o rótulo "repetição do calendário do ano anterior; não é anúncio". Os projetados só entram se caem nos próximos 120 dias e não há declarado a menos de 30 dias.
+
+**Erro comum** — tratar o projetado como anúncio. Ele existe para o agente não confundir "a empresa não anunciou" com "não vai pagar".
+
+**No painel** — até 12 itens por papel na seção `dividends`; cada item traz `kind`, `kind_status`, `label`/`label_raw`, `date` com `date_kind` (data ex, data-com ou `ex_estimated`), `basis_ex_date`/`basis_source` quando é repetição, e o valor em `amount_brl` (declarado) **ou** `amount_estimated_brl` (projetado) **ou** `price_factor` (evento de ação). O campo `projected` é a lista só dos estimados.
+
+## Volume de opções e razão put/call (`call_volume_brl`, `put_volume_brl`, `opt_volume_brl`, `put_call_volume_ratio`)
+
+**O que é** — volume financeiro do dia somado por lado (call/put), resolvendo a série **pelo ISIN do papel** e deduplicando por ticker (fica a linha de maior volume). A razão é `put/call`.
+
+**Erro comum** — somar por prefixo do ticker de opção: opções de PETR3 e de PETR4 usam o mesmo prefixo (o ISIN é que separa). `trades` nunca é usado: o campo do COTAHIST trunca acima de 99.999.
+
+**No painel** — PETR4 em 30/11/2026: call R$ 56.321.470 + put R$ 45.465.700 = R$ 101.787.170 (conferido por SQL direto), razão 0,807253. `call = 0` → `null` com `no_call_volume`.
+
+## Volume de opções relativo (`opt_volume_rel_20`)
+
+**O que é** — volume de opções do papel hoje dividido pela média das 20 sessões anteriores do lake (sessão sem negócio conta 0 no divisor).
+
+**Erro comum** — usar 20 dias com negócio: a convenção é o calendário do lake, com zero nos dias parados.
+
+**No painel** — média zero → `null`, nunca `inf`.
+
+## Aluguel (`lent_qty`, `lent_days_to_cover`, `lent_chg_5d_pct`, `lent_chg_20d_pct`, `lend_rate_pct`)
+
+**O que é** — ações alugadas em aberto na sessão, quantos dias de negociação médio elas representam (`lent_qty / média de qty das 20 sessões`), a variação em 5 e 20 datas **da fonte** e a taxa do tomador (média ponderada, em %).
+
+**Erro comum** — somar as modalidades com a linha "Total" do arquivo do BDI: a quantidade dobra (PETR4 236.201.388 vira 472.402.776). Percentual do free float não existe aqui (a fonte não dá free float).
+
+**No painel** — PETR4 em 30/11/2026: 236.201.388 ações, taxa tomador 0,39%. Fora da janela de 21 sessões do BDI o campo é `null` com `lending_unavailable` — ausência, não zero.
+
+## IV passada contra RV realizada depois (`iv_vs_rv_fwd`)
+
+**O que é** — para cada uma das últimas 252 sessões com IV ATM de 30 dias, compara a IV daquela sessão com a volatilidade realizada nos **30 primeiros retornos depois dela**, e resume em `n`, mediana, p25 e p75 dos pontos de diferença. Rótulo obrigatório: descritivo, janelas já fechadas.
+
+**Erro comum** — ler a mediana positiva como "vender vol funciona". O mesmo teste como regra de decisão não passou o portão pré-registrado (ADR-023); o campo **não** devolve fração de positivos justamente para não virar medida de êxito por sessão (ADR-024).
+
+**No painel** — VALE3 em 30/11/2026: n 213, `median_pts` −0,88371, `p25_pts` −5,86015, `p75_pts` 1,32944 (recalculado, diferença ≤ 1e-13). Sessão com menos de 30 barras até a data fica fora; `n < 60` sai só o `n` com `insufficient_history`.
+
+## Movimento em volta do resultado (`earnings_moves`)
+
+**O que é** — para cada resultado já divulgado, `100 × (C_depois/C_antes − 1)` usando a última barra antes da data e a primeira depois — cobre divulgação antes da abertura e depois do fechamento. Até 8 eventos + mediana do módulo.
+
+**Erro comum** — usar a data do documento como se fosse o dia do movimento: o resultado pode sair depois do fechamento e o preço só reagir no pregão seguinte.
+
+**No painel** — cada item tem `date` e `move_2s_pct`; a mediana do módulo é `median_abs_2s_pct`. Barra faltando (papel sem negócio) deixa aquele item `null`, sem inventar preço.
+
+## Variância implícita do evento (`earnings_implied`)
+
+**O que é** — com dois vencimentos do termo em volta do próximo resultado (um antes, um depois, ambos com IV ATM), `var_evento = (σ2² − σ1²) × t2`; devolve `implied_event_move_pct` e `implied_2s_move_pct` (`100 × raiz(2/π) × raiz(var_evento + 2σ1²/252)`), em % e em R$ por ação.
+
+**Erro comum** — ler como previsão de movimento. É o que o **preço das opções** implica, com o mesmo intervalo do histórico; rótulo: "movimento absoluto implícito nos preços das opções, não previsão". `var_evento <= 0` → `null` com `no_event_variance`; sem par de vencimentos → `no_event_bracket`.
+
+**No painel** — resultado futuro visto de uma sessão passada é sempre tratado como `estimated` (`earnings_estimated`), mesmo que o lake hoje o tenha como entregue.
+
+## Custo de ida e volta em pontos de vol (`roundtrip_vol_pts`)
+
+**O que é** — `spread / vega` na série: quantos pontos de volatilidade implícita o spread de compra e venda custa. Aparece na cadeia e no detalhe da série.
+
+**Erro comum** — comparar com o spread em % do prêmio: em prêmio pequeno o % é grande e o custo em pontos de vol pode ser baixo. Sem book dos dois lados, `spread` nulo e o campo `null` com `roundtrip_unavailable`; `vega <= 0,0001` também.
+
+**No painel** — PETRX419 em 30/11/2026: spread 0,02 / vega 0,0325870803 = 0,6137401637 pontos.
+
+## Posição no próprio histórico (`history_position`)
+
+**O que é** — para `rsi14`, `atr14_pct`, `vol_rel_20`, `rv_cc_30`, `rv30`, `vrp` e `rr25`: em que percentil o valor de hoje está entre os valores **do próprio papel** nas últimas 252 sessões com dado (mínimo 60). Os campos saem com o sufixo `_pct_252` (`rsi14_pct_252`, `atr14_pct_pct_252`, `vol_rel_20_pct_252`, `rv_cc_30_pct_252`, `rv30_pct_252`, `vrp_pct_252`, `rr25_pct_252`).
+
+**Erro comum** — comparar esse percentil com o de outro papel (isso seria comparação entre papéis, fora do produto). É uma leitura contra o passado do próprio papel.
+
+**No painel** — mínimo de 60 pontos; sem isso `null`.
+
+## O que mudou desde a sessão anterior (`changes`)
+
+**O que é** — a diferença entre a sessão (`previous_session` diz qual é a anterior **com linha do papel**) para `close_pct`, `iv_atm_30d_pts`, `rr25_pts`, `rv20_pts` e `vol_rel_20_x`, mais os eventos **novos**: `new_corporate_actions` (provento publicado entre as duas sessões) e `new_strike_events` (evento de strike na data).
+
+**Erro comum** — ler como "o mercado mudou de ideia": é a diferença de dois fechamentos.
+
+**No painel** — a sessão anterior é a do **calendário do lake** com linha do papel (feriado não entra).
+
+## Eventos à frente (`events_ahead`)
+
+**O que é** — o que está datado em `(d, d + horizonte]` (padrão 45 dias): resultado (com o tipo), provento declarado ou projetado, evento macro do calendário e vencimentos de opção do papel, ordenados por data e truncados em 60 itens.
+
+**Erro comum** — tratar o vencimento de opção como evento de preço do papel (não é) ou o provento projetado como anúncio (não é).
+
+**No painel** — é a lista que pode truncar; o `meta` diz se truncou, e `events_horizon_days` registra o horizonte usado. Calendário macro desatualizado aparece como `macro_calendar_stale`, e o `health` mostra `valid_until`.
+
+## Flags de história e de janela
+
+**O que é** — `insufficient_history` (faltam barras para o campo), `warmup_short` (menos de 100 barras, indicador ainda aquecendo), `window_short` (a janela de 52 semanas encolheu), `flat_window` (janela sem variação: %B e largura de Bollinger não existem), `unexplained_gap` (salto de abertura acima de ln 1,5 sem evento na data; a janela que contém a barra sai `null`).
+
+**Erro comum** — tratar `null` como zero. Ausência de dado nunca vira número.
+
+**No painel** — `open_gaps_60 = 0` é valor medido; `max_drawdown_252_pct = 0` seria papel sem queda na janela.
+
+## Flags de fonte e de versão
+
+**O que é** — `benchmark_missing` (sem barra do `IBOV11` na sessão), `fx_missing` (sem série de câmbio), `lending_unavailable` (fora da janela de 21 sessões do BDI), `macro_calendar_stale` / `macro_calendar_missing` (YAML vencido ou ausente), `stock_version_mismatch` (tabela de outra versão), `stock_metrics_missing` (tabela vazia ou sem a sessão), `universe_is_current` (o universo é o retrato do último processamento).
+
+**Erro comum** — ler `lending_unavailable` como "ninguém alugou". É "a fonte não publica mais esse dia".
+
+**No painel** — o bloco `f15` do `health` mostra a última sessão de cada tabela e as falhas de coleta.
+
+## Flags de ajuste e de leitura
+
+**O que é** — `dividend_suspicious` (provento acima de 30% do preço: não ajustado), `dividend_source_mismatch` (declarado e B2 discordam em mais de R$ 0,01 na mesma data), `adjust_late_publication` (provento publicado depois da data ex: a sessão foi recalculada pelo caminho lento), `earnings_estimated` (resultado futuro visto de uma sessão passada), `no_call_volume` (sem volume de call para a razão), `no_event_variance` / `no_event_bracket` (variância implícita do evento não positiva / sem par de vencimentos), `roundtrip_unavailable` (sem spread ou sem vega utilizável).
+
+**Erro comum** — "consertar" o dado: o mismatch é informação de auditoria, não erro de cálculo. O ajuste usa a soma declarada (§4.1 da spec) e a divergência fica registrada.
+
+**No painel** — o backfill de 01/12/2026 tem 12.481 `dividend_source_mismatch`, 2 `dividend_suspicious`, 68 `unexplained_gap` e 168.331 `lending_unavailable` (janela), com zero `adjust_late_publication` — nenhum provento do lake foi publicado depois da data ex até hoje.

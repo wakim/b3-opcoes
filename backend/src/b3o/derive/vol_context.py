@@ -501,8 +501,7 @@ def earnings_implied(
             implied_event_move_pct=None,
             implied_2s_move_pct=None,
             **fields,
-            flags=(EARNINGS_ESTIMATED, NO_EVENT_BRACKET),
-            **skeleton,
+            **{**skeleton, "flags": (EARNINGS_ESTIMATED, NO_EVENT_BRACKET)},
         )
 
     sigma1 = iv1 / 100.0
@@ -514,8 +513,7 @@ def earnings_implied(
             implied_event_move_pct=None,
             implied_2s_move_pct=None,
             **fields,
-            flags=(EARNINGS_ESTIMATED, NO_EVENT_VARIANCE),
-            **skeleton,
+            **{**skeleton, "flags": (EARNINGS_ESTIMATED, NO_EVENT_VARIANCE)},
         )
 
     two_sessions = event_variance + 2.0 * sigma1 * sigma1 / SESSIONS_PER_YEAR

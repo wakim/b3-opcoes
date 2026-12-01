@@ -90,6 +90,16 @@ TOOL_STRUCTURE = (
     "Para ver strikes e vencimentos antes de montar as pernas, use `chain`. Antes de "
     "comentar exposição já existente, consulte `positions`."
 )
+TOOL_CONTEXT = (
+    "Contexto descritivo de um papel numa sessão EOD: preço ajustado por proventos, "
+    "indicadores gráficos, distribuição dos retornos, beta e correlação com o Ibovespa, "
+    "vol implícita passada contra a realizada depois, movimento em volta do resultado, "
+    "proventos, eventos datados à frente, atividade em opções, aluguel e posição no "
+    "próprio histórico. Use quando precisar situar um papel antes de comentar uma opção "
+    "ou estrutura. Não use para prever preço nem para escolher operação: nenhum campo é "
+    "alvo ou probabilidade. Para a cadeia use `chain`; para IV, skew e termo use "
+    "`underlying`."
+)
 TOOL_POSITIONS = (
     "Posições abertas do diário, com marcação EOD, P&L, capital, gregas líquidas, "
     "breakevens, dias para vencimento e flags. Use quando precisar saber o que o dono "
@@ -241,8 +251,28 @@ def structure_eval(
     return _safe(lambda: payloads.structure_payload(get_service(), body))
 
 
+@mcp.tool(description=TOOL_CONTEXT)
+def context(
+    ticker: str,
+    date: str | None = None,
+    sections: str | None = None,
+    horizon_days: int = 45,
+) -> dict[str, Any]:
+    """Contexto descritivo do papel (preço, técnicos, distribuição, vol, proventos)."""
+    return _safe(
+        lambda: payloads.context_payload(
+            get_service(),
+            ticker,
+            date=date,
+            sections=sections,
+            horizon_days=horizon_days,
+        )
+    )
+
+
 __all__ = [
     "TOOL_CHAIN",
+    "TOOL_CONTEXT",
     "TOOL_EVENTS",
     "TOOL_HEALTH",
     "TOOL_POSITIONS",

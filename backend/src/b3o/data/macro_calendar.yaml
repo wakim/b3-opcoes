@@ -1,0 +1,47 @@
+# Agenda macro da F15 (contrato §3.5) — só datas conferidas em página OFICIAL.
+#
+# Tipos: copom (2º dia da reunião = decisão), fomc (2º dia = decisão), ipca, payroll.
+# `valid_until` é o último dia em que TODOS os tipos presentes estão publicados.
+# Nesta versão o BLS (payroll) responde 403 ao container e o IBGE só publica o
+# calendário mês a mês; por isso `valid_until` é 2027-01-14 (última data do IPCA
+# conferida) e os eventos de FOMC/Copom além dela continuam listados porque estão
+# conferidos na fonte oficial de cada um. O bloco `notes` é lido pelo health.
+#
+# Fontes conferidas em 01/12/2026:
+# - FOMC: https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm
+#   (2026: 27-28/01, 17-18/03, 28-29/04, 16-17/06, 28-29/07, 15-16/09, 27-28/10,
+#    08-09/12; 2027: 26-27/01, 16-17/03, 27-28/04, 08-09/06, 27-28/07, 14-15/09,
+#    26-27/10, 16-17/11)
+# - Copom: https://www.bcb.gov.br/estabilidadefinanceira/copom
+#   (calendário 2027 divulgado pelo BCB em 23/06/2026: 26-27/01, 16-17/03,
+#    27-28/04, 15-16/06, 03-04/08, 21-22/09, 26-27/10, 07-08/12)
+# - IPCA: https://www.ibge.gov.br/calendario-indicadores-novoportal.html
+#   (11/12/2026 e 14/01/2027 conferidos; os meses seguintes de 2027 ainda não
+#    estavam publicados)
+# - Payroll: https://www.bls.gov/schedule/news_release/empsit.htm (HTTP 403 no
+#   container em 01/12/2026; nenhuma data entra sem leitura da página oficial)
+valid_until: 2027-01-14
+notes:
+  - "payroll fora: bls.gov respondeu 403 ao container em 01/12/2026"
+  - "IPCA 2027 H1 ainda não publicado pelo IBGE em 01/12/2026"
+events:
+  - {date: 2026-12-09, kind: copom, label: "Copom — decisão", source: "https://www.bcb.gov.br/estabilidadefinanceira/copom"}
+  - {date: 2026-12-09, kind: fomc, label: "Fomc — decisão", source: "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"}
+  - {date: 2026-12-11, kind: ipca, label: "IPCA — divulgação", source: "https://www.ibge.gov.br/calendario-indicadores-novoportal.html"}
+  - {date: 2027-01-14, kind: ipca, label: "IPCA — divulgação", source: "https://www.ibge.gov.br/calendario-indicadores-novoportal.html"}
+  - {date: 2027-01-27, kind: copom, label: "Copom — decisão", source: "https://www.bcb.gov.br/estabilidadefinanceira/copom"}
+  - {date: 2027-01-27, kind: fomc, label: "Fomc — decisão", source: "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"}
+  - {date: 2027-03-17, kind: copom, label: "Copom — decisão", source: "https://www.bcb.gov.br/estabilidadefinanceira/copom"}
+  - {date: 2027-03-17, kind: fomc, label: "Fomc — decisão", source: "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"}
+  - {date: 2027-04-28, kind: copom, label: "Copom — decisão", source: "https://www.bcb.gov.br/estabilidadefinanceira/copom"}
+  - {date: 2027-04-28, kind: fomc, label: "Fomc — decisão", source: "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"}
+  - {date: 2027-06-09, kind: fomc, label: "Fomc — decisão", source: "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"}
+  - {date: 2027-06-16, kind: copom, label: "Copom — decisão", source: "https://www.bcb.gov.br/estabilidadefinanceira/copom"}
+  - {date: 2027-07-28, kind: fomc, label: "Fomc — decisão", source: "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"}
+  - {date: 2027-08-04, kind: copom, label: "Copom — decisão", source: "https://www.bcb.gov.br/estabilidadefinanceira/copom"}
+  - {date: 2027-09-15, kind: fomc, label: "Fomc — decisão", source: "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"}
+  - {date: 2027-09-22, kind: copom, label: "Copom — decisão", source: "https://www.bcb.gov.br/estabilidadefinanceira/copom"}
+  - {date: 2027-10-27, kind: copom, label: "Copom — decisão", source: "https://www.bcb.gov.br/estabilidadefinanceira/copom"}
+  - {date: 2027-10-27, kind: fomc, label: "Fomc — decisão", source: "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"}
+  - {date: 2027-11-17, kind: fomc, label: "Fomc — decisão", source: "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"}
+  - {date: 2027-12-08, kind: copom, label: "Copom — decisão", source: "https://www.bcb.gov.br/estabilidadefinanceira/copom"}

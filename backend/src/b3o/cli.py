@@ -75,9 +75,12 @@ from b3o.derive.screen import render_markdown as render_screen_markdown
 from b3o.derive.screen import render_summary as render_screen_summary
 from b3o.derive.strike_events import classify_strike_events
 from b3o.fsutil import replace_file
+from b3o.ingest.corporate_actions import fetch_corporate_actions
 from b3o.ingest.earnings import build_earnings, fetch_earnings, write_earnings
 from b3o.ingest.errors import SourceError, SourceFailure
 from b3o.ingest.fetch import BROWSER_UA, FetchResult, fetch_cotahist
+from b3o.ingest.fx import fetch_fx
+from b3o.ingest.lending import fetch_lending
 from b3o.ingest.open_interest import fetch_open_interest_window
 from b3o.ingest.parse import KEPT_MARKETS, CotahistRow, iter_cotahist
 from b3o.ingest.rates import fetch_rates_di
@@ -86,9 +89,11 @@ from b3o.ingest.validate import ValidationReport, validate_cotahist
 from b3o.journal_eval import evaluate_predictions
 from b3o.metrics.backtest import run_backtest
 from b3o.metrics.pipeline import run_metrics
+from b3o.metrics.stock import STOCK_VERSION, run_stock_metrics
 from b3o.query.service import PrepareState, QueryService, load_prepare_state, save_prepare_state
 from b3o.store.lake import read_cotahist_years, write_cotahist_year
 from b3o.store.state import load_ingest_state, skipped_lines_from_report, update_ingest_state
+from b3o.store.stock import metrics_stock_state, read_lending
 
 app = typer.Typer(
     help="Opções B3 — dados EOD públicos da B3, cálculo em Python, decisão no humano.",
@@ -192,6 +197,11 @@ def _up_to_date(config: Config, fetch: FetchResult, service: QueryService) -> da
         return None
     if not any(row.refdate >= state.last_session for row in rows):
         return None
+    # F15 (§9.3): sem linha de `metrics_stock` na última sessão o watch nunca
+    # calcularia a sessão nova — o atalho só vale com as duas tabelas em dia.
+    last_stock, _versions = metrics_stock_state(config.data_dir)
+    if last_stock is None or last_stock < state.last_session:
+        return None
     try:
         pending = service.journal.pending_predictions(state.last_session)
     except SourceFailure:
@@ -248,6 +258,7 @@ def run_prepare(
     reference_year = int(year if year is not None else stamp.year)
     data_dir = config.data_dir
     failures: list[StageFailure] = []
+    f15_failures: list[StageFailure] = []
     lines: list[str] = []
     report_path: Path | None = None
     universe: list[str] = []
@@ -258,6 +269,9 @@ def run_prepare(
     rates_summary: dict[str, object] | None = None
     oi_summary: dict[str, object] | None = None
     earnings_summary: dict[str, object] | None = None
+    corporate_actions_summary: dict[str, object] | None = None
+    fx_summary: dict[str, object] | None = None
+    lending_summary: dict[str, object] | None = None
     legs_summary: dict[str, object] | None = None
     events_summary: dict[str, object] | None = None
     liquidity_summary: dict[str, object] | None = None
@@ -424,6 +438,31 @@ def run_prepare(
         else:
             lines.append(_earnings_line(earnings_summary or {}))
 
+        # 7b. Proventos declarados da B3 (F15.3): no máximo 1× por dia de parede,
+        #     e falha vai para `f15_failures` — fonte nova bloqueada não pode forçar
+        #     o watch a reconstruir o ano a cada hora (contrato §9.1/§9.2).
+        if universe:
+            previous_for_ca = load_prepare_state(data_dir)
+            last_ca = (previous_for_ca.corporate_actions or {}).get("collected_on")
+            if last_ca == stamp.date().isoformat():
+                corporate_actions_summary = previous_for_ca.corporate_actions
+                lines.append("proventos  já coletados hoje (1× por dia de parede)")
+            else:
+                corporate_actions_summary, ca_error = _stage(
+                    "corporate_actions",
+                    lambda: _load_corporate_actions(data_dir, universe, client, stamp),
+                )
+                if ca_error is not None:
+                    f15_failures.append(ca_error)
+                    lines.append(f"proventos  FALHOU: {ca_error.error.message}")
+                else:
+                    summary = corporate_actions_summary or {}
+                    lines.append(
+                        f"proventos  {summary.get('rows', 0)} evento(s) declarado(s) · "
+                        f"{summary.get('isin_unmapped', 0)} ISIN sem par · "
+                        f"{len(summary.get('unknown_labels') or {})} rótulo(s) novo(s)"
+                    )
+
         # 8. OI: última janela do lake que cabe na janela de 20 sessões da fonte.
         oi_map, oi_summary, oi_error = _load_open_interest(
             data_dir, service, sessions, client
@@ -433,6 +472,37 @@ def run_prepare(
             lines.append(f"oi         FALHOU: {oi_error.error.message}")
         else:
             lines.append(_oi_line(oi_summary or {}))
+
+        # 8b. PTAX (F15.12): uma chamada ao SGS para o intervalo do lake; falha
+        #     vai para `f15_failures`, não derruba o prepare nem força o rebuild.
+        fx_summary, fx_error = _stage(
+            "fx", lambda: _load_fx(data_dir, lake_sessions, client)
+        )
+        if fx_error is not None:
+            f15_failures.append(fx_error)
+            lines.append(f"ptax       FALHOU: {fx_error.error.message}")
+        else:
+            summary = fx_summary or {}
+            lines.append(
+                f"ptax       {summary.get('rows', 0)} sessão(ões) · "
+                f"{summary.get('points', 0)} ponto(s) do SGS · "
+                f"{summary.get('first')}→{summary.get('last')}"
+            )
+
+        # 8c. Aluguel (F15.11): só as sessões da janela D-21 que faltam.
+        lending_summary, lending_error = _stage(
+            "lending", lambda: _load_lending(data_dir, lake_sessions, client)
+        )
+        if lending_error is not None:
+            f15_failures.append(lending_error)
+            lines.append(f"aluguel    FALHOU: {lending_error.error.message}")
+        else:
+            summary = lending_summary or {}
+            lines.append(
+                f"aluguel    {summary.get('rows', 0)} papel(is) em "
+                f"{summary.get('sessions', 0)} sessão(ões) · "
+                f"{summary.get('rate_rows', 0)} com taxa"
+            )
 
         # 9. Liquidez do papel (F0.11) + relatório com data (P-T).
         liquidity_summary, liquidity_error = _stage(
@@ -476,6 +546,19 @@ def run_prepare(
             lines.append(f"metrics    FALHOU: {metrics_error.error.message}")
         else:
             lines.extend(_metrics_lines(metrics_summary or {}))
+
+        # 9d. Contexto do papel (F15.10): só com 9b verde. Falha de cálculo vai
+        #     para `failures` (não é fonte externa nova).
+        if metrics_error is None:
+            stock_summary, stock_error = _stage(
+                "stock_metrics",
+                lambda: _run_pending_stock_metrics(config, lake_sessions),
+            )
+            if stock_error is not None:
+                failures.append(stock_error)
+                lines.append(f"stock      FALHOU: {stock_error.error.message}")
+            else:
+                lines.extend(_stock_metrics_lines(stock_summary or {}))
 
         # 9c. Diário (F7): avalia no primeiro pregão posterior a `evaluate_on`.
         #     Só roda com métricas verdes; falha global do lago não vira `void`.
@@ -529,11 +612,15 @@ def run_prepare(
             universe_session=universe_session_sidecar,
             last_error=failures[-1].error.to_dict() if failures else None,
             failures=tuple(failure.to_dict() for failure in failures),
+            f15_failures=tuple(failure.to_dict() for failure in f15_failures),
             rss_peak_mib=rss_mib,
             rates=rates_summary,
             open_interest=oi_summary,
             oi_date=max(oi_map) if oi_map else None,
             earnings=earnings_summary,
+            corporate_actions=corporate_actions_summary,
+            fx=fx_summary,
+            lending=lending_summary,
             liquidity=liquidity_summary,
             cotahist=_cotahist_summary(fetch, validation, reference_year),
             duration_seconds=round(duration, 1),
@@ -915,6 +1002,86 @@ def _load_earnings(
     }
 
 
+def _load_corporate_actions(
+    data_dir: Path,
+    universe: list[str],
+    client: httpx.Client,
+    stamp: datetime,
+) -> dict[str, object]:
+    """Coleta proventos declarados dos emissores do universo (F15.3)."""
+    issuers = sorted({ticker[:4] for ticker in universe if ticker != "IBOV11"})
+    result = fetch_corporate_actions(issuers, client=client, data_dir=data_dir)
+    if result.errors and not result.rows:
+        first = result.errors[0]
+        raise SourceFailure(
+            SourceError(
+                code=first.code,
+                message=f"{len(result.errors)} emissor(es) falharam; primeiro: {first.message}",
+                hint=first.hint,
+            )
+        )
+    return {
+        "collected_on": stamp.date().isoformat(),
+        "rows": len(result.rows),
+        "errors": len(result.errors),
+        "unknown_labels": result.unknown_labels,
+        "isin_unmapped": result.isin_unmapped,
+        "unknown_factor_convention": result.unknown_factor_convention,
+    }
+
+
+def _load_fx(
+    data_dir: Path,
+    lake_sessions: list[date],
+    client: httpx.Client,
+) -> dict[str, object]:
+    """Baixa a PTAX do intervalo inteiro do lake (uma chamada ao SGS)."""
+    result = fetch_fx(lake_sessions, client=client, data_dir=data_dir)
+    if result.errors:
+        first = result.errors[0]
+        raise SourceFailure(
+            SourceError(code=first.code, message=first.message, hint=first.hint)
+        )
+    return {
+        "rows": result.rows,
+        "points": result.points,
+        "first": result.first.isoformat() if result.first else None,
+        "last": result.last.isoformat() if result.last else None,
+    }
+
+
+def _load_lending(
+    data_dir: Path,
+    lake_sessions: list[date],
+    client: httpx.Client,
+) -> dict[str, object]:
+    """Baixa as sessões da janela D-21 que ainda não estão em `lending`."""
+    done = {row["refdate"] for row in read_lending(data_dir) if row.get("refdate")}
+    window = lake_sessions[-21:]
+    pending = [day for day in window if day not in done]
+    if not pending:
+        return {"rows": 0, "sessions": 0, "rate_rows": 0, "errors": 0}
+    rows = 0
+    rate_rows = 0
+    errors = 0
+    for day in pending:
+        result = fetch_lending(day, client=client, data_dir=data_dir)
+        rows += result.rows
+        rate_rows += result.balances
+        errors += len(result.errors)
+        if result.errors and not result.rows:
+            first = result.errors[0]
+            raise SourceFailure(
+                SourceError(code=first.code, message=first.message, hint=first.hint)
+            )
+    return {
+        "rows": rows,
+        "sessions": len(pending),
+        "rate_rows": rate_rows,
+        "errors": errors,
+    }
+
+
 def _load_open_interest(
     data_dir: Path,
     service: QueryService,
@@ -1065,6 +1232,57 @@ def _run_pending_metrics(
         "render": summary.render(),
         "rate_errors": rate_errors,
     }
+
+
+def _run_pending_stock_metrics(
+    config: Config,
+    lake_sessions: list[date],
+) -> dict[str, object]:
+    """Calcula `metrics_stock` só das sessões posteriores à última já gravada.
+
+    Mesma regra do `_run_pending_metrics` (contrato §9.4): tabela vazia →
+    `stock_metrics_missing`; versão diferente → `stock_version_mismatch`; senão
+    calcula as sessões `> max(refdate)`. O incremental faz **merge** por data (não
+    substitui a partição), então o histórico anterior é preservado.
+    """
+    last_done, versions = metrics_stock_state(config.data_dir)
+    if last_done is None:
+        raise SourceFailure(
+            SourceError(
+                code="stock_metrics_missing",
+                message="metrics_stock vazio: o prepare só calcula sessões novas",
+                hint="rode `b3o stock-metrics --backfill` uma vez",
+            )
+        )
+    if versions != {STOCK_VERSION}:
+        raise SourceFailure(
+            SourceError(
+                code="stock_version_mismatch",
+                message=(
+                    f"metrics_stock com stock_version {sorted(versions)} e código com "
+                    f"{STOCK_VERSION}: o dia novo misturaria versões"
+                ),
+                hint="rode `b3o stock-metrics --backfill` para recalcular o histórico",
+            )
+        )
+    pending = [day for day in lake_sessions if day > last_done]
+    if not pending:
+        return {"last_done": last_done.isoformat(), "pending": 0}
+    summary = run_stock_metrics(config, dates=pending, backfill=False)
+    return {
+        "last_done": last_done.isoformat(),
+        "pending": len(pending),
+        "render": summary.render(),
+    }
+
+
+def _stock_metrics_lines(summary: Mapping[str, object]) -> list[str]:
+    if not summary.get("pending"):
+        return [
+            f"stock      em dia (última sessão calculada {summary.get('last_done')})"
+        ]
+    rendered = summary.get("render")
+    return [str(line) for line in rendered] if isinstance(rendered, list) else []
 
 
 def _metrics_lines(summary: Mapping[str, object]) -> list[str]:
@@ -1491,6 +1709,84 @@ def metrics(
             f"partição   metrics_term {summary.terms} vencimento(s) · "
             f"sha256 {summary.term_sha256[:12]}…"
         )
+
+
+@app.command()
+def stock_metrics(
+    config: Annotated[
+        Path, typer.Option("--config", help="caminho do config.yaml (chaves planas, P-B)")
+    ] = DEFAULT_CONFIG_PATH,
+    date_: Annotated[
+        date | None,
+        typer.Option("--date", help="recalcula só esta sessão (merge na partição)"),
+    ] = None,
+    backfill: Annotated[
+        bool,
+        typer.Option("--backfill", help="recalcula o intervalo do lake em ordem crescente"),
+    ] = False,
+    from_: Annotated[
+        date | None, typer.Option("--from", help="primeira sessão do --backfill")
+    ] = None,
+    to: Annotated[
+        date | None, typer.Option("--to", help="última sessão do --backfill")
+    ] = None,
+) -> None:
+    """Calcula `metrics_stock` (F15): preço ajustado, indicadores, beta, proventos.
+
+    `--date` recalcula **só** aquela sessão e faz merge; `--backfill` percorre o
+    intervalo inteiro (com o `prepare-watch` parado). `STOCK_VERSION` é própria
+    da F15 e não mexe em `model_version`. Exit ≠ 0 só em falha estrutural.
+    """
+    try:
+        settings = load_config(config)
+    except SourceFailure as exc:
+        typer.secho(f"config     {exc.code}: {exc.message}", fg=typer.colors.RED, err=True)
+        typer.secho(f"           dica: {exc.hint}", err=True)
+        raise typer.Exit(code=1) from exc
+    configure_logging(settings.log_level)
+
+    if date_ is None and not backfill:
+        typer.echo("stock-metrics: use --date AAAA-MM-DD ou --backfill [--from/--to]")
+        raise typer.Exit(code=2)
+
+    service = QueryService(settings.data_dir)
+    try:
+        lake = service.lake_calendar()
+    except SourceFailure as exc:
+        typer.secho(f"lake       {exc.code}: {exc.message}", fg=typer.colors.RED, err=True)
+        typer.secho(f"           dica: {exc.hint}", err=True)
+        raise typer.Exit(code=1) from exc
+    if not lake:
+        typer.echo("stock-metrics: lake vazio; rode `b3o prepare` antes")
+        raise typer.Exit(code=1)
+
+    if date_ is not None:
+        dates: list[date] = [date_]
+    else:
+        start = from_ or lake[0]
+        end = to or lake[-1]
+        dates = [day for day in lake if start <= day <= end]
+        if not dates:
+            typer.echo(
+                f"stock-metrics: nenhuma sessão do lake em {start}→{end} "
+                f"(lake: {lake[0]}→{lake[-1]})"
+            )
+            raise typer.Exit(code=1)
+
+    try:
+        summary = run_stock_metrics(settings, dates=dates, backfill=backfill)
+    except SourceFailure as exc:
+        typer.secho(
+            f"stock      {exc.code}: {exc.message}", fg=typer.colors.RED, err=True
+        )
+        typer.secho(f"           dica: {exc.hint}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    for line in summary.render():
+        typer.echo(line)
+    write = summary.write or {}
+    if write.get("path"):
+        typer.echo(f"partição   {write.get('path')} · {write.get('rows')} linha(s)")
 
 
 @app.command()

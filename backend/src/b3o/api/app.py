@@ -377,6 +377,22 @@ def create_app() -> FastAPI:
         """Fechamento do papel por sessão (escala do B2 aplicada) + marcas de evento."""
         return payloads.prices_payload(_service(), ticker, days=days, offset=offset)
 
+    @app.get("/api/t/{ticker}/context")
+    def api_context(
+        ticker: str,
+        date: str | None = None,
+        sections: str | None = None,
+        horizon_days: int = 45,
+    ) -> dict[str, Any]:
+        """Contexto descritivo do papel (F15): preço, técnicos, vol, proventos, eventos."""
+        return payloads.context_payload(
+            _service(),
+            ticker,
+            date=_date(date),
+            sections=sections,
+            horizon_days=horizon_days,
+        )
+
     @app.get("/api/liquid")
     def api_liquid(
         date: str | None = None,

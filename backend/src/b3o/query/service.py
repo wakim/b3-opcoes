@@ -47,11 +47,14 @@ from datetime import date, timedelta
 from pathlib import Path
 
 import duckdb
+import yaml
 
+from b3o.derive.adjust import CashEvent, ScaleEvent, adjust_bars
 from b3o.derive.calendar import business_days, trading_sessions
 from b3o.derive.conventions import SESSIONS_PER_YEAR, log_df_interp_or_none
 from b3o.derive.corporate_events import dividend_dates, event_factor_series, scale_factors
 from b3o.derive.dist import implied_div_pv
+from b3o.derive.dividends import declared_ahead, dividend_ttm, projected
 from b3o.derive.iv_site import iv_site
 from b3o.derive.liquidity import DAYS_WINDOW, VOLUME_MIN_CENTS
 from b3o.derive.position import (
@@ -70,7 +73,9 @@ from b3o.derive.realized import (
 )
 from b3o.derive.sensitivity import SENSITIVITY_THRESHOLD_PTS, iv_forward_sensitivity_pts
 from b3o.derive.structure import PayoffPoint, StructureLeg, StructureResult, evaluate
+from b3o.derive.vol_context import earnings_implied, earnings_moves, iv_vs_rv_forward
 from b3o.fsutil import replace_file
+from b3o.ingest.corporate_actions import CASH_KINDS, read_corporate_actions
 from b3o.ingest.errors import SourceError, SourceFailure
 from b3o.ingest.parse import KEPT_MARKETS
 from b3o.journal import (
@@ -84,6 +89,13 @@ from b3o.journal import (
 from b3o.prediction import METRIC_SPECS
 from b3o.store.lake import cotahist_partition_path
 from b3o.store.state import MODEL_VERSION, IngestState, load_ingest_state
+from b3o.store.stock import (
+    STOCK_VERSION,
+    metrics_stock_state,
+    read_fx,
+    read_lending,
+    read_metrics_stock,
+)
 
 log = logging.getLogger(__name__)
 
@@ -405,6 +417,14 @@ class PrepareState:
     failures: tuple[dict[str, str], ...] = ()
     """Todas as falhas de fonte do último prepare (estágio + erro)."""
 
+    f15_failures: tuple[dict[str, str], ...] = ()
+    """Falhas das fontes novas da F15 (`corporate_actions`, `fx`, `lending`).
+
+    Campo separado de `failures` de propósito: uma fonte nova fora do ar não pode
+    forçar o `prepare-watch` a reconstruir o ano a cada hora (contrato §9.2). O
+    `from_dict` tolera a ausência — sidecar antigo não quebra o `health`.
+    """
+
     rss_peak_mib: float | None = None
     """Pico de RSS do processo no fim do prepare (`ru_maxrss` em MiB)."""
 
@@ -419,6 +439,19 @@ class PrepareState:
 
     earnings: dict[str, object] | None = None
     """`{actual, estimated, tickers}` do calendário gravado."""
+
+    corporate_actions: dict[str, object] | None = None
+    """`{collected_on, rows, errors, unknown_labels}` da coleta de proventos (F15).
+
+    `collected_on` é a data de **parede** da última coleta: o estágio roda no
+    máximo 1× por dia (contrato §9.1).
+    """
+
+    fx: dict[str, object] | None = None
+    """`{rows, points, first, last}` da PTAX gravada (F15.12)."""
+
+    lending: dict[str, object] | None = None
+    """`{rows, sessions, rate_rows, errors}` do aluguel gravado (F15.11)."""
 
     liquidity: dict[str, object] | None = None
     """`{report, universe_count, sessions}` do relatório de liquidez."""
@@ -443,11 +476,15 @@ class PrepareState:
             else None,
             "last_error": self.last_error,
             "failures": list(self.failures),
+            "f15_failures": list(self.f15_failures),
             "rss_peak_mib": self.rss_peak_mib,
             "rates": self.rates,
             "open_interest": self.open_interest,
             "oi_date": self.oi_date.isoformat() if self.oi_date else None,
             "earnings": self.earnings,
+            "corporate_actions": self.corporate_actions,
+            "fx": self.fx,
+            "lending": self.lending,
             "liquidity": self.liquidity,
             "cotahist": self.cotahist,
             "duration_seconds": self.duration_seconds,
@@ -489,11 +526,21 @@ class PrepareState:
                 for item in (_error_mapping(entry) for entry in _as_list(raw.get("failures")))
                 if item is not None
             ),
+            f15_failures=tuple(
+                item
+                for item in (
+                    _error_mapping(entry) for entry in _as_list(raw.get("f15_failures"))
+                )
+                if item is not None
+            ),
             rss_peak_mib=_float_or_none(raw.get("rss_peak_mib")),
             rates=_mapping_or_none(raw.get("rates")),
             open_interest=_mapping_or_none(raw.get("open_interest")),
             oi_date=_iso_date(raw.get("oi_date")),
             earnings=_mapping_or_none(raw.get("earnings")),
+            corporate_actions=_mapping_or_none(raw.get("corporate_actions")),
+            fx=_mapping_or_none(raw.get("fx")),
+            lending=_mapping_or_none(raw.get("lending")),
             liquidity=_mapping_or_none(raw.get("liquidity")),
             cotahist=_mapping_or_none(raw.get("cotahist")),
             duration_seconds=_float_or_none(raw.get("duration_seconds")),
@@ -640,6 +687,11 @@ class Health:
     expected_last_session: str | None = None
     """Última sessão exigível hoje (estritamente antes de hoje, calendário B3)."""
 
+    f15: object = None
+    """Bloco da F15 (contexto do papel): `metrics_stock`, proventos, aluguel, PTAX
+    e agenda macro (contrato §7). `macro_calendar.stale` é recalculado fora do
+    cache porque depende do relógio."""
+
     def to_dict(self) -> dict[str, object]:
         """Serialização JSON (ordem estável, nada de `date` solto)."""
         return {
@@ -667,6 +719,7 @@ class Health:
             "model_version_source": self.model_version_source,
             "model_version_note": self.model_version_note,
             "as_of": self.as_of,
+            "f15": self.f15,
         }
 
 
@@ -835,6 +888,8 @@ class UnderlyingMetricRow:
     vrp_z_252: float | None
     signal_class: str
     model_version: int
+    rr25: float | None = None
+    """Risco de cauda 25Δ do papel (F15.13 §4.10); `None` nas leituras antigas."""
 
 
 SHOCK_WINDOW_BARS = 30
@@ -1083,6 +1138,8 @@ class ChainRow:
     leitura, nunca gravado. `None` + flag quando falta delta/vega/forward."""
     iv_site_pct: float | None = None
     """IV no padrão dos sites, `F = S·e^(rT)` sem dividendo (F11.3, ADR-063); só referência."""
+    roundtrip_vol_pts: float | None = None
+    """Custo de ida e volta em pontos de vol: `spread_brl / vega_brl` (F15.13, §4.9)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -1338,6 +1395,58 @@ class SeriesDetail:
     """Sensibilidade da IV ao forward na última linha da série (F11.1)."""
     iv_site_pct: float | None = None
     """IV no padrão dos sites na última linha da série (F11.3, ADR-063)."""
+    roundtrip_vol_pts: float | None = None
+    """Custo de ida e volta em pontos de vol na última linha (F15.13, §4.9)."""
+
+
+ALL_CONTEXT_SECTIONS: tuple[str, ...] = (
+    "price",
+    "technical",
+    "distribution",
+    "market",
+    "vol",
+    "dividends",
+    "events_ahead",
+    "options_activity",
+    "lending",
+    "history_position",
+    "changes",
+)
+"""Seções da tool `context` (contrato F15 §6)."""
+
+
+@dataclass(frozen=True, slots=True)
+class ContextEvent:
+    """Um evento datado à frente do papel (F15.13, §6 `events_ahead`)."""
+
+    date: date
+    kind: str
+    """`earnings` | `dividend` | `jcp` | `income` | `split` | `bonus` | `copom` |
+    `fomc` | `ipca` | `payroll` | `expiry`."""
+    label: str
+    status: str
+    """`actual` | `declared` | `estimated` | `macro` | `expiry`."""
+    amount_brl: float | None = None
+    source: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ContextDetail:
+    """Contexto descritivo de um papel numa sessão EOD (F15.13, contrato §6).
+
+    `sections` tem só as seções pedidas; cada valor é um `dict` (ou `None` quando
+    a seção inteira não existe — ex.: aluguel sem fonte). `flags` reúne as flags
+    de §5 que apareceram; `notes` explica seção nula, nunca inventa número.
+    """
+
+    ticker: str
+    as_of_session: date
+    model_version: int
+    stock_version: int | None
+    in_universe: bool
+    sections: dict[str, object]
+    flags: list[str]
+    notes: list[str]
 
 
 @dataclass(frozen=True, slots=True)
@@ -2057,7 +2166,7 @@ class QueryService:
             return []
         sql = (
             "SELECT refdate, underlying, underlying_market, iv_atm_30d, rv30, vrp, "
-            "vrp_z_252, signal_class, model_version FROM read_parquet(?)"
+            "vrp_z_252, signal_class, model_version, rr25 FROM read_parquet(?)"
         )
         params: list[object] = [[str(path) for path in paths]]
         clauses: list[str] = []
@@ -2082,6 +2191,7 @@ class QueryService:
                 vrp_z_252=None if row[6] is None else float(row[6]),
                 signal_class=str(row[7]),
                 model_version=int(row[8]),
+                rr25=None if row[9] is None else float(row[9]),
             )
             for row in rows
         ]
@@ -2765,6 +2875,8 @@ class QueryService:
         flags = [str(flag) for flag in (last[8] or ())] + sens_flags + site_flags
         if paper is None:
             flags.append("underlying_unresolved")
+        vega = None if last[6] is None else float(last[6])
+        roundtrip = self._roundtrip_vol_pts(code, series_day, vega)
         return SeriesDetail(
             underlying=paper,
             ticker=code,
@@ -2785,7 +2897,540 @@ class QueryService:
             model_version=int(last[14]),
             iv_fwd_sensitivity_pts=sens,
             iv_site_pct=site_pct,
+            roundtrip_vol_pts=roundtrip,
         )
+
+    def context(
+        self,
+        ticker: str,
+        date: date | None = None,
+        sections: Sequence[str] = ALL_CONTEXT_SECTIONS,
+        horizon_days: int = 45,
+    ) -> ContextDetail:
+        """Contexto descritivo de um papel numa sessão EOD (contrato F15 §6).
+
+        Lê `metrics_stock`; só §4.5, §4.6.2–3, §4.9, §4.10 e §4.11 são calculados
+        aqui. Uma consulta por tabela por chamada, e nenhuma fórmula de opções é
+        recalculada. Ticker inexistente → `ticker_not_found`; seção desconhecida
+        ou horizonte fora de `[1, 365]` → `bad_request`.
+        """
+        paper = _clean_ticker(ticker)
+        if not paper:
+            raise SourceFailure(
+                SourceError(code="ticker_not_found", message="ticker vazio", hint="informe o papel")
+            )
+        wanted = tuple(sections)
+        unknown = [name for name in wanted if name not in ALL_CONTEXT_SECTIONS]
+        if unknown:
+            raise SourceFailure(
+                SourceError(
+                    code="bad_request",
+                    message=f"seção(ões) desconhecida(s): {unknown}",
+                    hint=f"use: {', '.join(ALL_CONTEXT_SECTIONS)}",
+                )
+            )
+        if not 1 <= horizon_days <= 365:
+            raise SourceFailure(
+                SourceError(
+                    code="bad_request",
+                    message=f"horizon_days={horizon_days} fora de [1, 365]",
+                    hint="peça um horizonte em dias corridos entre 1 e 365",
+                )
+            )
+
+        session = self._session(date)
+        self._require_underlying(paper)
+        rows = [row for row in read_metrics_stock(self.data_dir) if row["ticker"] == paper]
+        by_date = {row["refdate"]: row for row in rows}
+        row = by_date.get(session)
+        state = load_prepare_state(self.data_dir)
+        flags: list[str] = list(row.get("flags") or ()) if row else ["stock_metrics_missing"]
+        notes: list[str] = []
+        if row is None:
+            notes.append(
+                f"metrics_stock não tem {paper} em {session.isoformat()}: seções que "
+                "dependem dela saem nulas (rode `b3o stock-metrics --date`)"
+            )
+
+        output: dict[str, object] = {}
+        if "price" in wanted:
+            output["price"] = self._context_levels(row)
+        if "technical" in wanted:
+            output["technical"] = self._context_technical(row)
+        if "distribution" in wanted:
+            output["distribution"] = self._context_distribution(row)
+        if "market" in wanted:
+            output["market"] = self._context_market(row)
+
+        adj = scale_events = cash_events = None
+        if any(name in wanted for name in ("vol", "dividends")):
+            adj, scale_events, cash_events = self._context_adjusted(paper, session)
+        if "vol" in wanted:
+            output["vol"] = self._context_vol(paper, session, row, adj, flags, notes)
+        if "dividends" in wanted:
+            output["dividends"] = self._context_dividends(
+                paper, session, row, adj, scale_events, cash_events, flags, notes
+            )
+        if "options_activity" in wanted:
+            output["options_activity"] = self._context_options(row)
+        if "lending" in wanted:
+            output["lending"] = self._context_lending(row, flags)
+        if "history_position" in wanted:
+            output["history_position"] = self._context_history_position(paper, session, rows)
+        if "changes" in wanted:
+            output["changes"] = self._context_changes(paper, session, by_date, flags)
+        if "events_ahead" in wanted:
+            output["events_ahead"] = self._context_events_ahead(
+                paper, session, horizon_days, scale_events, cash_events, notes
+            )
+
+        return ContextDetail(
+            ticker=paper,
+            as_of_session=session,
+            model_version=self._model_versions(load_ingest_state(self.data_dir))[0],
+            stock_version=int(row["stock_version"]) if row else None,
+            in_universe=paper in state.universe,
+            sections=output,
+            flags=_unique(flags),
+            notes=notes,
+        )
+
+    def _context_levels(self, row: Mapping[str, object] | None) -> dict[str, object]:
+        keys = (
+            "close_brl",
+            "ret_5d_pct",
+            "ret_20d_pct",
+            "ret_60d_pct",
+            "ret_252d_pct",
+            "high_252_brl",
+            "low_252_brl",
+            "dist_high_252_pct",
+            "dist_low_252_pct",
+            "sessions_since_high_252",
+            "adjust_source",
+        )
+        return _pick(row, keys)
+
+    def _context_technical(self, row: Mapping[str, object] | None) -> dict[str, object]:
+        keys = (
+            "dist_sma20_pct",
+            "dist_sma50_pct",
+            "dist_sma200_pct",
+            "sma50_slope_pct",
+            "sma200_slope_pct",
+            "rsi14",
+            "macd_pct",
+            "macd_signal_pct",
+            "macd_hist_pct",
+            "atr14_pct",
+            "adx14",
+            "plus_di14",
+            "minus_di14",
+            "bb_pct_b",
+            "bb_width_pct",
+            "donchian20_high_brl",
+            "donchian20_low_brl",
+            "donchian55_high_brl",
+            "donchian55_low_brl",
+            "open_gaps_60",
+            "vol_rel_20",
+            "up_volume_share_20_pct",
+            "close_vs_avg_pct",
+        )
+        return _pick(row, keys)
+
+    def _context_distribution(self, row: Mapping[str, object] | None) -> dict[str, object]:
+        keys = (
+            "skew_252",
+            "exkurt_252",
+            "freq_2sd_252_pct",
+            "freq_3sd_252_pct",
+            "max_drawdown_252_pct",
+            "worst_day_252_pct",
+            "best_day_252_pct",
+            "overnight_var_share_60_pct",
+            "rv_cc_30",
+            "rv_cc_ex1_30",
+        )
+        return _pick(row, keys)
+
+    def _context_market(self, row: Mapping[str, object] | None) -> dict[str, object]:
+        keys = (
+            "rs_20_pp",
+            "rs_60_pp",
+            "rs_252_pp",
+            "beta_252",
+            "corr_252",
+            "idio_vol_252",
+            "beta_60",
+            "beta_fx_252",
+            "corr_fx_252",
+        )
+        return _pick(row, keys)
+
+    def _context_options(self, row: Mapping[str, object] | None) -> dict[str, object]:
+        keys = (
+            "opt_volume_brl",
+            "call_volume_brl",
+            "put_volume_brl",
+            "put_call_volume_ratio",
+            "opt_volume_rel_20",
+        )
+        return _pick(row, keys)
+
+    def _context_lending(
+        self, row: Mapping[str, object] | None, flags: list[str]
+    ) -> dict[str, object] | None:
+        keys = (
+            "lent_qty",
+            "lent_days_to_cover",
+            "lent_chg_5d_pct",
+            "lent_chg_20d_pct",
+            "lend_rate_pct",
+        )
+        values = _pick(row, keys)
+        if all(value is None for value in values.values()):
+            flags.append("lending_unavailable")
+            return None
+        return values
+
+    def _context_adjusted(
+        self, ticker: str, as_of: date
+    ) -> tuple[object, list[ScaleEvent], list[CashEvent]]:
+        lake = self.lake_calendar()
+        bars = self.stock_bars_many([ticker], lake[0], as_of).get(ticker, [])
+        events = self.strike_events()
+        factors = scale_factors(events).get(ticker, {})
+        scale = [ScaleEvent(day, factor, "strike_events") for day, factor in factors.items()]
+        cash = [
+            CashEvent(event.date, event.delta_strike / 100.0, event.date, "strike_events")
+            for event in events
+            if event.underlying == ticker and event.kind == "dividend" and event.delta_strike
+        ]
+        for action in read_corporate_actions(self.data_dir):
+            if action.ticker != ticker or action.ex_date is None:
+                continue
+            if action.price_factor is not None and action.ex_date not in factors:
+                scale.append(ScaleEvent(action.ex_date, action.price_factor, "declared"))
+            if action.kind in CASH_KINDS and action.amount_brl is not None:
+                published = (
+                    action.approved_on or action.last_date_prior or action.ex_date
+                )
+                cash.append(
+                    CashEvent(action.ex_date, action.amount_brl, published, "declared")
+                )
+        return adjust_bars(bars, scale, cash, as_of=as_of), scale, cash
+
+    def _context_vol(
+        self,
+        ticker: str,
+        session: date,
+        row: Mapping[str, object] | None,
+        adj: object,
+        flags: list[str],
+        notes: list[str],
+    ) -> dict[str, object]:
+        iv_by_date = {
+            item.refdate: item.iv_atm_30d
+            for item in self.metrics_underlying_rows(end=session)
+            if item.underlying == ticker and item.iv_atm_30d is not None
+        }
+        forward = iv_vs_rv_forward(iv_by_date, adj, as_of=session)
+        flags.extend(forward.flags)
+        earnings = [item for item in self.earnings_rows() if item.ticker == ticker]
+        moves = earnings_moves(adj, earnings, as_of=session)
+        implied = None
+        future = [item for item in earnings if item.date > session]
+        if future:
+            try:
+                term = self.underlying(ticker, date=session).term
+                implied = earnings_implied(
+                    term, min(future, key=lambda item: item.date), as_of=session
+                )
+                flags.extend(implied.flags)
+            except SourceFailure as exc:
+                notes.append(f"earnings_implied indisponível: {exc.code}")
+        return {
+            "iv_vs_rv_fwd": {
+                "n": forward.n,
+                "median_pts": forward.median_pts,
+                "p25_pts": forward.p25_pts,
+                "p75_pts": forward.p75_pts,
+                "label": forward.label,
+                "flags": list(forward.flags),
+            },
+            "earnings_moves": {
+                "n": moves.n,
+                "median_abs_2s_pct": moves.median_abs_2s_pct,
+                "rows": [
+                    {
+                        "date": item.date.isoformat(),
+                        "move_2s_pct": item.move_2s_pct,
+                    }
+                    for item in moves.rows[-8:]
+                ],
+            },
+            "earnings_implied": (
+                {
+                    "date": implied.date.isoformat() if implied.date else None,
+                    "event_variance": implied.event_variance,
+                    "implied_event_move_pct": implied.implied_event_move_pct,
+                    "implied_2s_move_pct": implied.implied_2s_move_pct,
+                    "label": implied.label,
+                    "flags": list(implied.flags),
+                }
+                if implied is not None
+                else None
+            ),
+            "rv_cc_30": row.get("rv_cc_30") if row else None,
+            "rv_cc_ex1_30": row.get("rv_cc_ex1_30") if row else None,
+        }
+
+    def _context_dividends(
+        self,
+        ticker: str,
+        session: date,
+        row: Mapping[str, object] | None,
+        adj: object,
+        scale: list[ScaleEvent],
+        cash: list[CashEvent],
+        flags: list[str],
+        notes: list[str],
+    ) -> dict[str, object]:
+        actions = [item for item in read_corporate_actions(self.data_dir) if item.ticker == ticker]
+        ttm = dividend_ttm(
+            adj,
+            scale,
+            cash,
+            as_of=session,
+            close_brl=row.get("close_brl") if row else None,
+        )
+        flags.extend(ttm.flags)
+        declared = declared_ahead(actions, as_of=session, horizon_days=365)
+        estimate = projected(actions, scale, cash, as_of=session, horizon_days=120)
+        if not actions:
+            notes.append("corporate_actions sem este papel: declarados/projetados vazios")
+        return {
+            "div_ttm_brl": ttm.div_ttm_brl,
+            "div_yield_ttm_pct": ttm.div_yield_ttm_pct,
+            "declared": _ahead_items(declared)[:12],
+            "projected": _ahead_items(estimate)[:12],
+        }
+
+    def _context_events_ahead(
+        self,
+        ticker: str,
+        session: date,
+        horizon_days: int,
+        scale: list[ScaleEvent] | None,
+        cash: list[CashEvent] | None,
+        notes: list[str],
+    ) -> dict[str, object]:
+        limit = session + dt.timedelta(days=horizon_days)
+        events: list[ContextEvent] = []
+        for item in self.earnings_rows():
+            if item.ticker == ticker and session < item.date <= limit:
+                events.append(
+                    ContextEvent(
+                        date=item.date,
+                        kind="earnings",
+                        label="Resultado",
+                        status=item.kind,
+                    )
+                )
+        actions = [item for item in read_corporate_actions(self.data_dir) if item.ticker == ticker]
+        if scale is None or cash is None:
+            _, scale, cash = self._context_adjusted(ticker, session)
+        for item in declared_ahead(actions, as_of=session, horizon_days=horizon_days):
+            events.append(
+                ContextEvent(
+                    date=item.date,
+                    kind=item.kind,
+                    label=item.label,
+                    status=item.kind_status,
+                    amount_brl=item.amount_brl,
+                    source=item.source,
+                )
+            )
+        for item in projected(actions, scale, cash, as_of=session, horizon_days=horizon_days):
+            events.append(
+                ContextEvent(
+                    date=item.date,
+                    kind=item.kind,
+                    label=item.label,
+                    status=item.kind_status,
+                    amount_brl=item.amount_estimated_brl,
+                    source="b3_listed",
+                )
+            )
+        macro, macro_note = self._context_macro()
+        if macro_note:
+            notes.append(macro_note)
+        for item in macro:
+            when = item.get("date")
+            if isinstance(when, date) and session < when <= limit:
+                events.append(
+                    ContextEvent(
+                        date=when,
+                        kind=str(item.get("kind")),
+                        label=str(item.get("label")),
+                        status="macro",
+                        source=str(item.get("source") or ""),
+                    )
+                )
+        try:
+            maturities = {
+                row.maturity for row in self._chain_rows(ticker, session)
+            }
+        except SourceFailure:
+            maturities = set()
+        for maturity in maturities:
+            if session < maturity <= limit:
+                events.append(
+                    ContextEvent(
+                        date=maturity,
+                        kind="expiry",
+                        label="Vencimento de opção",
+                        status="expiry",
+                    )
+                )
+        unique: dict[tuple[date, str, str], ContextEvent] = {}
+        for item in events:
+            unique.setdefault((item.date, item.kind, item.label), item)
+        ordered = sorted(unique.values(), key=lambda item: (item.date, item.kind, item.label))
+        return {
+            "horizon_days": horizon_days,
+            "events": [
+                {
+                    "date": item.date.isoformat(),
+                    "kind": item.kind,
+                    "label": item.label,
+                    "status": item.status,
+                    "amount_brl": item.amount_brl,
+                    "source": item.source,
+                }
+                for item in ordered[:60]
+            ],
+            "truncated": len(ordered) > 60,
+        }
+
+    def _context_macro(self) -> tuple[list[dict[str, object]], str | None]:
+        path = Path(__file__).resolve().parent.parent / "data" / "macro_calendar.yaml"
+        if not path.is_file():
+            return [], "macro_calendar_missing"
+        try:
+            payload = yaml.safe_load(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            return [], f"macro_calendar_missing: {exc}"
+        if not isinstance(payload, dict):
+            return [], "macro_calendar_missing: YAML não é mapa"
+        events = payload.get("events")
+        if not isinstance(events, list):
+            return [], "macro_calendar_missing: sem lista events"
+        parsed: list[dict[str, object]] = []
+        for item in events:
+            if not isinstance(item, dict):
+                continue
+            when = item.get("date")
+            if isinstance(when, str):
+                try:
+                    when = date.fromisoformat(when)
+                except ValueError:
+                    continue
+            if not isinstance(when, date):
+                continue
+            parsed.append(
+                {
+                    "date": when,
+                    "kind": str(item.get("kind") or ""),
+                    "label": str(item.get("label") or ""),
+                    "source": str(item.get("source") or ""),
+                }
+            )
+        return parsed, None
+
+    def _context_history_position(
+        self, ticker: str, session: date, rows: list[dict[str, object]]
+    ) -> dict[str, object]:
+        history = [row for row in rows if row["refdate"] <= session][-252:]
+        underlying = [
+            item
+            for item in self.metrics_underlying_rows(end=session)
+            if item.underlying == ticker
+        ][-252:]
+        result: dict[str, object] = {}
+        for name in ("rsi14", "atr14_pct", "vol_rel_20", "rv_cc_30"):
+            values = [row.get(name) for row in history]
+            result[f"{name}_pct_252"] = _pct_252(values, values[-1] if values else None)
+        for name in ("rv30", "vrp", "rr25"):
+            values = [getattr(item, name) for item in underlying]
+            result[f"{name}_pct_252"] = _pct_252(values, values[-1] if values else None)
+        return result
+
+    def _context_changes(
+        self,
+        ticker: str,
+        session: date,
+        by_date: Mapping[date, Mapping[str, object]],
+        flags: list[str],
+    ) -> dict[str, object]:
+        previous_date = max((day for day in by_date if day < session), default=None)
+        previous = by_date.get(previous_date) if previous_date else None
+        current = by_date.get(session)
+        metrics_prev = {
+            item.refdate: item
+            for item in self.metrics_underlying_rows(end=session)
+            if item.underlying == ticker
+        }
+        metrics_now = metrics_prev.get(session)
+        metrics_before = metrics_prev.get(previous_date) if previous_date else None
+        changes: dict[str, object] = {
+            "previous_session": previous_date.isoformat() if previous_date else None,
+            "close_pct": None,
+            "iv_atm_30d_pts": None,
+            "rr25_pts": None,
+            "rv20_pts": None,
+            "vol_rel_20_x": None,
+        }
+        if current and previous:
+            now = current.get("close_brl")
+            before = previous.get("close_brl")
+            if now is not None and before:
+                changes["close_pct"] = 100.0 * (float(now) / float(before) - 1.0)
+            if current.get("vol_rel_20") is not None and previous.get("vol_rel_20"):
+                changes["vol_rel_20_x"] = float(current["vol_rel_20"]) / float(
+                    previous["vol_rel_20"]
+                )
+        if metrics_now and metrics_before:
+            for name, key in (
+                ("iv_atm_30d", "iv_atm_30d_pts"),
+                ("rr25", "rr25_pts"),
+                ("rv30", "rv20_pts"),
+            ):
+                now = getattr(metrics_now, name)
+                before = getattr(metrics_before, name)
+                if now is not None and before is not None:
+                    changes[key] = float(now) - float(before)
+        new_actions = []
+        for action in read_corporate_actions(self.data_dir):
+            if action.ticker != ticker or action.approved_on is None:
+                continue
+            if previous_date is not None and previous_date < action.approved_on <= session:
+                new_actions.append(
+                    {
+                        "kind": action.kind,
+                        "label": action.label_raw,
+                        "approved_on": action.approved_on.isoformat(),
+                    }
+                )
+        new_events = [
+            {"date": event.date.isoformat(), "kind": event.kind}
+            for event in self.strike_events()
+            if event.underlying == ticker and event.date == session
+        ]
+        changes["new_corporate_actions"] = new_actions
+        changes["new_strike_events"] = new_events
+        return changes
 
     def events(self, ticker: str) -> EventsDetail:
         """Vencimentos, eventos de strike e resultados do papel (contrato §4.4)."""
@@ -4271,6 +4916,13 @@ class QueryService:
                 mid_book = (bid + ask) / 2.0
                 if mid_book > 0:
                     spread_pct = (ask - bid) / mid_book * 100.0
+            roundtrip = None
+            if (
+                spread_brl is not None
+                and row[11] is not None
+                and float(row[11]) > 0.0001
+            ):
+                roundtrip = spread_brl / float(row[11])
             result.append(
                 ChainRow(
                     ticker=str(row[0]),
@@ -4293,9 +4945,40 @@ class QueryService:
                     is_liquid=bool(row[12]),
                     flags=[str(flag) for flag in (row[13] or ())] + sens_flags,
                     iv_fwd_sensitivity_pts=sens,
+                    roundtrip_vol_pts=roundtrip,
                 )
             )
         return result
+
+    def _roundtrip_vol_pts(
+        self, ticker: str, session: date, vega_brl: float | None
+    ) -> float | None:
+        """`spread / vega` da última linha (F15.13, §4.9); `None` + flag no payload.
+
+        Lê `best_bid`, `best_ask` e `quote_factor` do `raw_cotahist` do dia (a
+        mesma regra do `_chain_rows`: lado `<= 0` é ausência, não preço zero).
+        """
+        if vega_brl is None or vega_brl <= 0.0001:
+            return None
+        paths = self._partitions(session.year)
+        if not paths:
+            return None
+        rows = self._fetch(
+            "SELECT best_bid, best_ask, quote_factor FROM read_parquet(?) "
+            "WHERE refdate = ? AND ticker = ? AND tpmerc IN ('070', '080') "
+            "ORDER BY volume DESC LIMIT 1",
+            paths,
+            session,
+            ticker,
+        )
+        if not rows:
+            return None
+        bid, ask, factor = rows[0]
+        factor = int(factor) if factor else 1
+        if bid is None or ask is None or int(bid) <= 0 or int(ask) <= 0:
+            return None
+        spread = (float(ask) - float(bid)) / factor / 100.0
+        return spread / vega_brl
 
     def _spot_brl(self, ticker: str, session: date) -> float | None:
         """Fechamento do papel em R$ (mercado `010` antes de `020`), se houver."""
@@ -4678,7 +5361,11 @@ class QueryService:
             cached = self._health_cache
         key = self._health_key(cached[1].lake_years if cached else None)
         if cached is not None and cached[0] == key:
-            return replace(cached[1], expected_last_session=expected_value)
+            return replace(
+                cached[1],
+                expected_last_session=expected_value,
+                f15=_macro_stale(cached[1].f15),
+            )
         # Um cálculo por vez: chamada concorrente (ou o pré-aquecimento do startup)
         # espera o que já está em andamento e reaproveita o resultado.
         with self._health_compute_lock:
@@ -4686,22 +5373,40 @@ class QueryService:
                 cached = self._health_cache
             key = self._health_key(cached[1].lake_years if cached else None)
             if cached is not None and cached[0] == key:
-                return replace(cached[1], expected_last_session=expected_value)
+                return replace(
+                    cached[1],
+                    expected_last_session=expected_value,
+                    f15=_macro_stale(cached[1].f15),
+                )
             value = self._health_uncached()
             if isinstance(value.lake_years, list):
                 # a chave precisa cobrir os anos que este cálculo enxergou
                 key = self._health_key(value.lake_years)
             with self._health_lock:
                 self._health_cache = (key, value)
-        return replace(value, expected_last_session=expected_value)
+        return replace(
+            value,
+            expected_last_session=expected_value,
+            f15=_macro_stale(value.f15),
+        )
 
     def _health_key(self, years: object) -> tuple[object, ...]:
         """Impressão digital barata dos arquivos que o `Health` lê (só `stat`)."""
         paths = [self.data_dir / PREPARE_STATE_FILE, self.data_dir / "ingest_state.json"]
         if isinstance(years, list):
             for year in years:
-                for table in ("metrics_series", "metrics_underlying", "metrics_term", "rates_di"):
+                for table in (
+                    "metrics_series",
+                    "metrics_underlying",
+                    "metrics_term",
+                    "rates_di",
+                    "metrics_stock",
+                    "fx",
+                    "lending",
+                ):
                     paths.append(self.data_dir / table / f"year={year}" / "part-0.parquet")
+        paths.append(self.data_dir / "corporate_actions" / "part-0.parquet")
+        paths.append(Path(__file__).resolve().parent.parent / "data" / "macro_calendar.yaml")
         key: list[object] = [tuple(years) if isinstance(years, list) else None]
         for path in paths:
             try:
@@ -4788,7 +5493,78 @@ class QueryService:
                 if state is not None and state.updated_at is not None
                 else None
             ),
+            f15=self._f15_health(prepare, last_session),
         )
+
+    def _f15_health(
+        self, prepare: PrepareState, last_session: date | None
+    ) -> dict[str, object]:
+        """Bloco `f15` do health (contrato §7): tabelas novas + agenda macro."""
+        last, versions = metrics_stock_state(self.data_dir)
+        rows_last = 0
+        if last is not None:
+            rows_last = sum(
+                1 for row in read_metrics_stock(self.data_dir) if row["refdate"] == last
+            )
+        result: dict[str, object] = {
+            "stock_metrics": {
+                "last_refdate": last.isoformat() if last else None,
+                "rows_last": rows_last,
+                "stock_version": max(versions) if versions else None,
+                "mismatch": versions != {STOCK_VERSION},
+            }
+        }
+        actions = read_corporate_actions(self.data_dir)
+        result["corporate_actions"] = {
+            "rows": len(actions),
+            "last_seen_at": max((item.last_seen_at for item in actions), default=None),
+            "unmapped": sum(1 for item in actions if item.ticker is None),
+        }
+        lending = read_lending(self.data_dir)
+        result["lending"] = {
+            "last_refdate": max(
+                (row["refdate"] for row in lending if row.get("refdate")),
+                default=None,
+            )
+        }
+        fx = read_fx(self.data_dir)
+        result["fx"] = {
+            "last_refdate": max(
+                (row["refdate"] for row in fx if row.get("refdate")),
+                default=None,
+            )
+        }
+        macro, note = self._context_macro()
+        if note:
+            result["macro_calendar"] = {"error": note}
+        else:
+            valid_until = self._macro_valid_until()
+            upcoming = [item["date"] for item in macro if item["date"] >= date.today()]
+            result["macro_calendar"] = {
+                "valid_until": valid_until.isoformat() if valid_until else None,
+                "next_event": min(upcoming).isoformat() if upcoming else None,
+                "stale": None,
+            }
+        result["f15_failures"] = list(prepare.f15_failures)
+        return result
+
+    def _macro_valid_until(self) -> date | None:
+        path = Path(__file__).resolve().parent.parent / "data" / "macro_calendar.yaml"
+        try:
+            payload = yaml.safe_load(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(payload, dict):
+            return None
+        value = payload.get("valid_until")
+        if isinstance(value, date):
+            return value
+        if isinstance(value, str):
+            try:
+                return date.fromisoformat(value)
+            except ValueError:
+                return None
+        return None
 
     def _model_versions(self, state: IngestState | None) -> tuple[int, int, bool, str, str | None]:
         """`(model_version, ingest_model_version, mismatch, source, note)` (F3.0).
@@ -5288,6 +6064,73 @@ def _expected_last_session(today: date) -> date | None:
         return None
     sessions = trading_sessions(date(limit.year - 1, 12, 1), limit)
     return sessions[-1] if sessions else None
+
+
+def _pick(row: Mapping[str, object] | None, keys: Sequence[str]) -> dict[str, object]:
+    """Seção a partir da linha de `metrics_stock`; linha ausente → tudo `None`."""
+    if row is None:
+        return {key: None for key in keys}
+    return {key: row.get(key) for key in keys}
+
+
+def _ahead_items(events: Sequence[object]) -> list[dict[str, object]]:
+    """`AheadEvent` → dict estável para o payload (§4.6.2/§4.6.3)."""
+    return [
+        {
+            "date": item.date.isoformat(),
+            "date_kind": item.date_kind,
+            "kind": item.kind,
+            "kind_status": item.kind_status,
+            "label": item.label,
+            "amount_brl": item.amount_brl,
+            "amount_estimated_brl": item.amount_estimated_brl,
+            "price_factor": item.price_factor,
+            "basis_ex_date": item.basis_ex_date.isoformat()
+            if item.basis_ex_date
+            else None,
+        }
+        for item in events
+    ]
+
+
+def _pct_252(values: Sequence[object], current: object) -> float | None:
+    """Posição de `current` na própria série (§4.10): inclusivo, mínimo 60."""
+    if current is None:
+        return None
+    window = [float(value) for value in values[-252:] if value is not None]
+    if len(window) < 60:
+        return None
+    target = float(current)
+    return 100.0 * sum(1 for value in window if value <= target) / len(window)
+
+
+def _macro_stale(f15: object) -> object:
+    """Recalcula `macro_calendar.stale` fora do cache (§7: depende do relógio)."""
+    if not isinstance(f15, dict):
+        return f15
+    macro = f15.get("macro_calendar")
+    if not isinstance(macro, dict) or not macro.get("valid_until"):
+        return f15
+    try:
+        valid_until = date.fromisoformat(str(macro["valid_until"]))
+    except ValueError:
+        return f15
+    updated = dict(f15)
+    updated["macro_calendar"] = {
+        **macro,
+        "stale": (valid_until - date.today()).days < 60,
+    }
+    return updated
+
+
+def _unique(values: Sequence[str]) -> list[str]:
+    seen: set[str] = set()
+    result: list[str] = []
+    for value in values:
+        if value and value not in seen:
+            seen.add(value)
+            result.append(value)
+    return result
 
 
 def _missing_lake_item(data_dir: Path) -> dict[str, object]:
@@ -5938,6 +6781,9 @@ __all__ = [
     "OptionDay",
     "PrepareState",
     "QueryService",
+    "ALL_CONTEXT_SECTIONS",
+    "ContextDetail",
+    "ContextEvent",
     "RateNode",
     "ScreenBundle",
     "ScreenRow",

@@ -32,7 +32,11 @@ from b3o.api.serialize import (
 from b3o.derive.screen import aggregate
 from b3o.ingest.errors import SourceError, SourceFailure
 from b3o.prediction import METRIC_SPECS
-from b3o.query.service import PredictionRecord, QueryService
+from b3o.query.service import (
+    ALL_CONTEXT_SECTIONS,
+    PredictionRecord,
+    QueryService,
+)
 
 
 def health_payload(service: QueryService) -> dict[str, Any]:
@@ -162,6 +166,54 @@ def underlying_payload(
         list_key=primary,
         total=data["counts"][primary],
         counts=counts,
+    )
+
+
+def context_payload(
+    service: QueryService,
+    ticker: str,
+    date: Any = None,
+    sections: Any = None,
+    horizon_days: int = 45,
+) -> dict[str, Any]:
+    """Contexto descritivo do papel (`context`), com `events_ahead` como lista.
+
+    HTTP e MCP chamam esta mesma função. `stock_version` vai **dentro de `data`**
+    (contrato §1.6); `events_ahead` é a `list_key` do truncamento.
+    """
+    if isinstance(sections, str):
+        wanted = tuple(part.strip() for part in sections.split(",") if part.strip())
+    elif sections is None:
+        wanted = ALL_CONTEXT_SECTIONS
+    else:
+        wanted = tuple(sections)
+    detail = service.context(
+        ticker,
+        date=_as_date(date),
+        sections=wanted,
+        horizon_days=horizon_days,
+    )
+    data: dict[str, Any] = {
+        "ticker": detail.ticker,
+        "stock_version": detail.stock_version,
+        "in_universe": detail.in_universe,
+        "flags": list(detail.flags),
+        "notes": list(detail.notes),
+    }
+    for name, value in detail.sections.items():
+        if name == "events_ahead" and isinstance(value, dict):
+            data["events_ahead"] = value.get("events") or []
+            data["events_horizon_days"] = value.get("horizon_days")
+        else:
+            data[name] = value
+    events = data.get("events_ahead")
+    total = len(events) if isinstance(events, list) else 0
+    return envelope(
+        data,
+        as_of_session=detail.as_of_session,
+        model_version=detail.model_version,
+        list_key="events_ahead",
+        total=total,
     )
 
 

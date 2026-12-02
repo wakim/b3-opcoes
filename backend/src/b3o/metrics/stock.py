@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
@@ -52,6 +53,76 @@ FLAG_BENCHMARK_MISSING = "benchmark_missing"
 FLAG_FX_MISSING = "fx_missing"
 FLAG_LENDING_UNAVAILABLE = "lending_unavailable"
 FLAG_LATE_PUBLICATION = "adjust_late_publication"
+
+#: Janela (em barras) de cada campo derivado — §4.1.8: um `unexplained_gap` dentro da
+#: janela anula o campo até a barra sair dela. A janela é a **documentada** no §4.2–§4.4
+#: (mínimo de barras do indicador), que é o alcance com que a barra entra no número.
+_FIELD_WINDOWS: dict[str, int] = {
+    "ret_5d_pct": 6,
+    "ret_20d_pct": 21,
+    "ret_60d_pct": 61,
+    "ret_252d_pct": 253,
+    "dist_sma20_pct": 20,
+    "dist_sma50_pct": 50,
+    "dist_sma200_pct": 200,
+    "sma50_slope_pct": 55,
+    "sma200_slope_pct": 205,
+    "rsi14": 100,
+    "macd_pct": 26,
+    "macd_signal_pct": 34,
+    "macd_hist_pct": 34,
+    "atr14_pct": 15,
+    "adx14": 28,
+    "plus_di14": 28,
+    "minus_di14": 28,
+    "bb_pct_b": 20,
+    "bb_width_pct": 20,
+    "high_252_brl": 252,
+    "low_252_brl": 252,
+    "dist_high_252_pct": 252,
+    "dist_low_252_pct": 252,
+    "sessions_since_high_252": 252,
+    "donchian20_high_brl": 21,
+    "donchian20_low_brl": 21,
+    "donchian55_high_brl": 56,
+    "donchian55_low_brl": 56,
+    "open_gaps_60": 61,
+    "vol_rel_20": 21,
+    "up_volume_share_20_pct": 21,
+    "close_vs_avg_pct": 1,
+    "rs_20_pp": 21,
+    "rs_60_pp": 61,
+    "rs_252_pp": 253,
+    "skew_252": 253,
+    "exkurt_252": 253,
+    "freq_2sd_252_pct": 253,
+    "freq_3sd_252_pct": 253,
+    "max_drawdown_252_pct": 253,
+    "worst_day_252_pct": 253,
+    "best_day_252_pct": 253,
+    "overnight_var_share_60_pct": 61,
+    "rv_cc_30": 31,
+    "rv_cc_ex1_30": 31,
+    "beta_252": 253,
+    "corr_252": 253,
+    "idio_vol_252": 253,
+    "beta_60": 61,
+    "beta_fx_252": 253,
+    "corr_fx_252": 253,
+    "div_ttm_brl": 252,
+    "div_yield_ttm_pct": 252,
+}
+"""§4.1.8: o campo cuja janela contém a barra do gap sai `null` com a mesma flag."""
+
+MARKET_GAP_MIN_PAPERS = 5
+"""Papers com `unexplained_gap` na **mesma sessão** a partir dos quais o gap é de mercado.
+
+ADR-084: um salto de abertura sem evento que atinge muitos papéis no mesmo dia é
+movimento do mercado (o choque de 2026-10-26 tem **45**). No lake inteiro (medido em
+01/12/2026) há **8 sessões** com gap: além de 26/10, **7 sessões com 1 papel cada**
+(52 linhas no dia do gap). Nesses dias de mercado o número é real — a flag fica, o
+campo **não** é anulado.
+"""
 
 #: Colunas `_brl` que a escala divide por `K_d` (tudo o que é nível de preço).
 _PRICE_LEVEL_COLUMNS = (
@@ -124,10 +195,32 @@ def run_stock_metrics(
     b2_scale = scale_factors(service.strike_events())
     b2_cash = _b2_cash_events(service)
 
-    options_volume = _options_volume_by_session(
-        service, _session_window(lake, wanted, 20)
+    options_volume = _options_activity_by_session(
+        service, _session_window(lake, wanted, 20), universe=universe
     )
     lake_index = {day: index for index, day in enumerate(lake)}
+
+    # Primeira passada (só contagem): datas com `unexplained_gap` por sessão. "Gap
+    # de mercado" é propriedade da **sessão** (quantos papéis saltaram no mesmo dia),
+    # não do papel, então precisa vir antes das linhas. A série ajustada é
+    # **descartada** aqui: guardar `AdjustedBars` dos 271 papéis estourava a memória
+    # do container (exit 137 medido em 01/12/2026) — a segunda passada a refaz.
+    gap_counts: dict[date, int] = {}
+    for ticker in universe:
+        bars = bars_by_ticker.get(ticker) or []
+        if not bars:
+            continue
+        scale_events, cash_events = _events_for(
+            ticker, b2_scale=b2_scale, b2_cash=b2_cash, declared=declared
+        )
+        adj = adjust_bars(bars, scale_events, cash_events, as_of=as_of)
+        for day in adj.dates:
+            if "unexplained_gap" in adj.flags_by_date.get(day, ()):
+                gap_counts[day] = gap_counts.get(day, 0) + 1
+    market_gaps = {
+        day for day, count in gap_counts.items() if count >= MARKET_GAP_MIN_PAPERS
+    }
+    log.info("unexplained_gap: %d sessões, %d de mercado", len(gap_counts), len(market_gaps))
 
     rows: list[dict[str, object]] = []
     flag_counts: dict[str, int] = {}
@@ -141,6 +234,9 @@ def run_stock_metrics(
             ticker, b2_scale=b2_scale, b2_cash=b2_cash, declared=declared
         )
         adj = adjust_bars(bars, scale_events, cash_events, as_of=as_of)
+        gap_days = [
+            day for day in adj.dates if "unexplained_gap" in adj.flags_by_date.get(day, ())
+        ]
         tech = technical_vectors(adj)
         dist = distribution_vectors(adj, bench_closes_by_date=bench, fx_by_date=fx)
         raw_close = {bar.refdate: bar.close / 100.0 for bar in bars}
@@ -149,6 +245,12 @@ def run_stock_metrics(
         lend_rows = lending.get(ticker, [])
         slow_days = _late_publication_days(wanted, cash_events)
         slow_cache: dict[date, tuple[Any, dict[str, Any], int]] = {}
+        # §4.1.8: só o gap idiossincrático anula campo; o de mercado fica com a flag.
+        gap_indices = [
+            position[day]
+            for day in gap_days
+            if day in position and day not in market_gaps
+        ]
 
         for day in wanted:
             index = position.get(day)
@@ -176,16 +278,20 @@ def run_stock_metrics(
                 fx=fx,
                 lake_index=lake_index,
                 lake=lake,
-                options_volume=options_volume,
+                options_entry=options_volume.get(day) or {},
                 lend_rows=lend_rows,
                 declared=declared,
                 scale_events=scale_events,
                 cash_events=cash_events,
                 slow_path=day in slow_days,
+                gap_indices=gap_indices,
             )
             rows.append(row)
             for name in flags:
                 flag_counts[name] = flag_counts.get(name, 0) + 1
+        # A barra bruta do papel já não é mais necessária: soltá-la mantém o pico
+        # de memória baixo (o backfill inteiro roda em ~5 GiB de VM, ADR-084).
+        bars_by_ticker.pop(ticker, None)
 
     seconds = time.perf_counter() - started
     write = write_metrics_stock(
@@ -261,12 +367,13 @@ def _row_for(
     fx: dict[date, float],
     lake_index: dict[date, int],
     lake: list[date],
-    options_volume: dict[date, dict[str, float]],
+    options_entry: Mapping[str, object],
     lend_rows: list[dict[str, object]],
     declared: list,
     scale_events: list[ScaleEvent],
     cash_events: list[CashEvent],
     slow_path: bool = False,
+    gap_indices: Sequence[int] = (),
 ) -> tuple[dict[str, object], list[str]]:
     k = adj.k_by_date.get(day, 1.0) or 1.0
     flags: list[str] = list(adj.flags_by_date.get(day, []))
@@ -360,15 +467,20 @@ def _row_for(
         row["put_call_volume_ratio"] = None
         row["opt_volume_rel_20"] = None
     else:
-        rows_today = options_volume.get(day, {}).get("_rows", {}).get(ticker, [])
-        totals = _previous_totals(options_volume, lake, lake_index, day, ticker)
-        activity = options_activity(rows_today, totals, underlying=ticker, refdate=day)
+        activities = options_entry.get("activities") or {}
+        activity = activities.get(ticker) if isinstance(activities, dict) else None
+        if activity is None:
+            # Sessão fora da janela lida: não houve linha de opção para o papel.
+            activity = options_activity([], [0.0] * 20, underlying=ticker, refdate=day)
+        window_complete = bool(options_entry.get("complete"))
         row["opt_volume_brl"] = activity.opt_volume_brl
         row["call_volume_brl"] = activity.call_volume_brl
         row["put_volume_brl"] = activity.put_volume_brl
         row["put_call_volume_ratio"] = activity.put_call_volume_ratio
-        row["opt_volume_rel_20"] = activity.opt_volume_rel_20
+        row["opt_volume_rel_20"] = activity.opt_volume_rel_20 if window_complete else None
         flags.extend(activity.flags)
+        if not window_complete and FLAG_INSUFFICIENT_HISTORY not in flags:
+            flags.append(FLAG_INSUFFICIENT_HISTORY)
 
     # §4.8 — aluguel (fonte D-21; ausência é `null`, nunca zero).
     lent = _lending_on(lend_rows, day)
@@ -394,6 +506,30 @@ def _row_for(
         flags.append(FLAG_FX_MISSING)
     if any(row[key] is None for key in ("ret_20d_pct", "rsi14", "atr14_pct", "vol_rel_20")):
         flags.append(FLAG_INSUFFICIENT_HISTORY)
+    # §4.2/§5: as três flags de janela saem ANTES do anulamento por gap — o motivo
+    # do `null` é do indicador (janela curta, aquecimento, desvio-padrão zero), não
+    # do gap; avaliar depois dava `flat_window` falso em 128 de 157 linhas medidas
+    # (re-revisão, R1). `window_short` não depende de campo; `warmup_short` olha o
+    # RSI publicado e `flat_window` o %B que o indicador produziu.
+    n_bars = index + 1
+    if n_bars < 252:
+        flags.append("window_short")
+    if 15 <= n_bars < 100 and row.get("rsi14") is not None:
+        flags.append("warmup_short")
+    if n_bars >= 20 and row.get("bb_pct_b") is None:
+        flags.append("flat_window")
+
+    # §4.1.8: a barra do gap dentro da janela anula o campo, com a mesma flag.
+    if gap_indices:
+        contaminated = False
+        for name, window in _FIELD_WINDOWS.items():
+            if row.get(name) is None:
+                continue
+            if any(0 <= index - gap < window for gap in gap_indices):
+                row[name] = None
+                contaminated = True
+        if contaminated:
+            flags.append("unexplained_gap")
 
     row["flags"] = _unique(flags)
     return row, row["flags"]
@@ -417,10 +553,19 @@ def _lending_by_ticker(data_dir: Path) -> dict[str, list[dict[str, object]]]:
 
 
 def _declared_events(data_dir: Path) -> list:
+    """Eventos declarados com papel e data ex — **sem** filtrar por `kind`.
+
+    O §4.1 usa `corporate_actions` como fonte de **escala** (`split`/`bonus`/
+    `reverse_split` com `price_factor`, quando o B2 não tem evento) e de
+    **provento** (dinheiro); filtrar `kind in CASH_KINDS` aqui matava a fonte de
+    escala e deixava o ramo de `price_factor` do `_events_for` como código morto
+    (achado da revisão de 01/12/2026). O filtro de dinheiro fica no `_events_for`,
+    onde o `CashEvent` é montado.
+    """
     return [
         row
         for row in read_corporate_actions(data_dir)
-        if row.ticker and row.kind in CASH_KIND_SET and row.ex_date and row.amount_brl
+        if row.ticker and row.ex_date is not None
     ]
 
 
@@ -475,27 +620,38 @@ def _session_window(lake: list[date], dates: list[date], back: int) -> list[date
     return lake[start:end]
 
 
-def _options_volume_by_session(
-    service: QueryService, sessions: list[date]
-) -> dict[date, dict[str, Any]]:
-    """Volume de opções por sessão e papel (dedup) + as linhas de cada papel.
+def _options_activity_by_session(
+    service: QueryService, sessions: list[date], *, universe: Sequence[str]
+) -> dict[date, dict[str, object]]:
+    """Atividade de §4.7 por `(sessão, papel)`, calculada assim que a sessão é lida.
 
-    Uma chamada de `options_on` por sessão; a linha é reaproveitada por todos os
-    papéis daquela sessão. Sessão sem leg/partição é pulada (o incremental já
-    teria falhado antes); `IBOV11` fica fora da soma (§1.11).
+    Guardar as linhas de opção de cada sessão para usá-las depois (12.202 linhas
+    por dia × 748 sessões no backfill) estourava a memória do container — exit 137
+    medido em 01/12/2026. Aqui a linha de uma sessão entra, vira `OptionsActivity`
+    (mesma função da §4.7) e é **descartada**; só o resultado pequeno fica. Os
+    totais das 20 sessões anteriores saem da ordem do lake, com a mesma convenção
+    de sessão sem negócio = 0 e de sessão indisponível = janela incompleta.
     """
-    result: dict[date, dict[str, Any]] = {}
+    result: dict[date, dict[str, object]] = {}
+    volume_by_session: list[dict[str, float]] = []
+    unavailable_by_session: list[bool] = []
+    wanted = {ticker for ticker in universe}
     for day in sessions:
         try:
             options = service.options_on(day)
         except Exception as exc:  # noqa: BLE001 - sessão antiga sem leg não derruba o lote
             log.warning("options_on(%s) indisponível: %s", day, exc)
+            # Sessão **indisponível** não é sessão sem negócio: sem a marca, a
+            # média de 20 contaria 0 e `opt_volume_rel_20` sairia inflado (zero
+            # silencioso, §1.3/§4.7).
+            volume_by_session.append({})
+            unavailable_by_session.append(True)
+            result[day] = {"activities": {}, "complete": False}
             continue
         by_ticker: dict[str, list[dict[str, object]]] = {}
-        volume: dict[str, float] = {}
         for option in options:
             underlying = option.underlying
-            if underlying == BENCHMARK:
+            if underlying == BENCHMARK or underlying not in wanted:
                 continue
             by_ticker.setdefault(underlying, []).append(
                 {
@@ -507,35 +663,29 @@ def _options_volume_by_session(
                 }
             )
         # Dedup por (ticker) ficando o maior volume, como a §4.7 manda.
+        volume: dict[str, float] = {}
         for underlying, items in by_ticker.items():
             best: dict[str, int] = {}
             for item in items:
                 ticker = str(item["ticker"])
                 best[ticker] = max(best.get(ticker, 0), int(item["volume"]))
             volume[underlying] = sum(best.values()) / 100.0
-        result[day] = {"volume": volume, "_rows": by_ticker}
+        window = volume_by_session[-20:]
+        padding = 20 - len(window)
+        complete = not any(unavailable_by_session[-20:])
+        activities: dict[str, object] = {}
+        for ticker in universe:
+            totals = [0.0] * padding + [
+                float(entry.get(ticker, 0.0)) for entry in window
+            ]
+            activities[ticker] = options_activity(
+                by_ticker.get(ticker, []), totals, underlying=ticker, refdate=day
+            )
+        result[day] = {"activities": activities, "complete": complete}
+        volume_by_session.append(volume)
+        unavailable_by_session.append(False)
     return result
 
-
-def _previous_totals(
-    options_volume: dict[date, dict[str, Any]],
-    lake: list[date],
-    lake_index: dict[date, int],
-    day: date,
-    ticker: str,
-) -> list[float]:
-    index = lake_index.get(day)
-    if index is None:
-        return []
-    window = lake[max(0, index - 20) : index]
-    totals = [
-        float(options_volume.get(session, {}).get("volume", {}).get(ticker, 0.0))
-        for session in window
-    ]
-    # Sessão sem negócio conta 0; o divisor é sempre 20 (convenção F0.11).
-    while len(totals) < 20:
-        totals.insert(0, 0.0)
-    return totals
 
 
 def _lending_on(rows: list[dict[str, object]], day: date) -> dict[str, object] | None:

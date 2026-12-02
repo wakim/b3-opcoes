@@ -25,13 +25,18 @@ import pyarrow.parquet as pq
 from b3o.fsutil import replace_file
 from b3o.ingest.errors import SourceError, SourceFailure
 
-STOCK_VERSION = 2
+STOCK_VERSION = 4
 """Versão das métricas da F15 (contrato §3, ADR-077); `metrics/stock.py` reexporta.
 
 Histórico: **1** = primeira versão (01/12/2026); **2** = invariância à escala do
 `adx14`/`±DI` e do `open_gaps_60` (empates de preço resolvidos por tolerância
 relativa — ver `derive/technical.py`) + caminho lento do `adjust_late_publication`
-(`metrics/stock.py`). Subir a versão exige `b3o stock-metrics --backfill`.
+(`metrics/stock.py`); **3** = escala declarada de volta à série (`split`/`bonus` de
+`corporate_actions`, fonte (b) do §4.1) + anulação dos campos cuja janela contém a
+barra de `unexplained_gap` (§4.1.8, ADR-084); **4** = as flags de janela
+(`window_short`/`warmup_short`/`flat_window`) são decididas **antes** do anulamento
+por gap, para a flag dizer o motivo certo do `null` (ADR-086). Subir a versão exige
+`b3o stock-metrics --backfill`.
 """
 
 METRICS_STOCK_TABLE = "metrics_stock"
@@ -330,8 +335,36 @@ def write_lending(
     )
 
 
-def read_metrics_stock(data_dir: Path, *, year: int | None = None) -> list[dict[str, object]]:
-    return _read_table(Path(data_dir) / METRICS_STOCK_TABLE, year=year)
+def read_metrics_stock(
+    data_dir: Path, *, year: int | None = None, ticker: str | None = None
+) -> list[dict[str, object]]:
+    """Linhas de `metrics_stock`; `ticker` filtra **no DuckDB**, não em memória.
+
+    A tabela tem 177 k linhas (728 sessões × 271 papéis): filtrar em Python a cada
+    chamada de `context` custava ~3 s por requisição e dominava o critério de
+    tempo do smoke. Com `ticker`, o Parquet é lido com `WHERE ticker = ?`.
+    """
+    if ticker is None:
+        return _read_table(Path(data_dir) / METRICS_STOCK_TABLE, year=year)
+    root = Path(data_dir) / METRICS_STOCK_TABLE
+    paths = (
+        [root / f"year={year:04d}" / PARTITION_FILE]
+        if year is not None
+        else sorted(root.glob("year=*/part-0.parquet"))
+    )
+    existing = [str(path) for path in paths if path.is_file()]
+    if not existing:
+        return []
+    con = duckdb.connect()
+    try:
+        cursor = con.execute(
+            "SELECT * FROM read_parquet(?) WHERE ticker = ? ORDER BY refdate",
+            [existing, ticker],
+        )
+        names = [item[0] for item in cursor.description]
+        return [dict(zip(names, item, strict=True)) for item in cursor.fetchall()]
+    finally:
+        con.close()
 
 
 def metrics_stock_state(data_dir: Path) -> tuple[date | None, set[int]]:

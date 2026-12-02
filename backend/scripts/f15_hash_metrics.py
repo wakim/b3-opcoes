@@ -5,8 +5,10 @@ Roda no `test`:
     podman compose run --rm test python scripts/f15_hash_metrics.py
 
 Não importa `b3o`: lê os Parquet do lake com DuckDB e imprime um JSON com o
-sha256 de cada arquivo de `metrics_series`, `metrics_underlying` e `metrics_term`
-(o `metrics_stock` novo fica de fora — é ele que está sendo criado).
+sha256 de cada arquivo de `metrics_series`, `metrics_underlying`, `metrics_term` e
+`metrics_stock` (as três primeiras provam que a F15 não mexeu no que existia; a
+quarta é a tabela nova, cujo sha também tem de ser estável entre backfill e
+`--date`).
 """
 
 from __future__ import annotations

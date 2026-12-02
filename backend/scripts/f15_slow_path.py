@@ -37,7 +37,9 @@ from b3o.derive.distribution import distribution_vectors
 from b3o.derive.dividends import dividend_ttm
 from b3o.derive.technical import technical_vectors
 from b3o.metrics.stock import (
+    _FIELD_WINDOWS,
     BENCHMARK,
+    MARKET_GAP_MIN_PAPERS,
     _b2_cash_events,
     _declared_events,
     _events_for,
@@ -94,6 +96,7 @@ def _slow_row(
     *,
     bench: dict[date, float],
     fx: dict[date, float],
+    market_gaps: frozenset[date],
 ) -> dict[str, object]:
     """Linha da sessão `day` pelo caminho lento (§4.1.6), sem atalho de `K_d`."""
     adj = adjust_bars(bars, scale, cash, as_of=day)
@@ -116,6 +119,17 @@ def _slow_row(
         if number is not None and (number != number or number in (float("inf"), float("-inf"))):
             number = None
         row[column] = number
+    # §4.1.8: o mesmo anulamento do pipeline (gap idiossincrático dentro da janela).
+    gap_indices = [
+        position
+        for position, gap_day in enumerate(adj.dates)
+        if gap_day not in market_gaps and "unexplained_gap" in adj.flags_by_date.get(gap_day, ())
+    ]
+    for column, window in _FIELD_WINDOWS.items():
+        if row.get(column) is None:
+            continue
+        if any(0 <= index - gap < window for gap in gap_indices):
+            row[column] = None
     return row
 
 
@@ -168,8 +182,30 @@ def main() -> int:
     b2_cash = _b2_cash_events(service)
     declared = _declared_events(DATA)
     recorded = {(row["ticker"], row["refdate"]): row for row in read_metrics_stock(DATA)}
+    # "Gap de mercado" é propriedade da **sessão do gap**, como no pipeline: conta
+    # os papéis cuja série tem a flag **no próprio dia**, não as linhas gravadas com
+    # a flag (o pipeline marca `unexplained_gap` também nas linhas contaminadas, e
+    # contar essas superestimava "papéis com gap" — re-revisão, R5).
+    gap_days_by_paper: dict[str, set[date]] = {}
+    for ticker in sorted(set(universe)):
+        bars = bars_all.get(ticker) or []
+        if not bars:
+            continue
+        scale, cash = _events_for(ticker, b2_scale=b2_scale, b2_cash=b2_cash, declared=declared)
+        adj = adjust_bars(bars, scale, cash, as_of=end)
+        gap_days_by_paper[ticker] = {
+            day for day in adj.dates if "unexplained_gap" in adj.flags_by_date.get(day, ())
+        }
+    gap_counts: dict[date, int] = {}
+    for days in gap_days_by_paper.values():
+        for day in days:
+            gap_counts[day] = gap_counts.get(day, 0) + 1
+    market_gaps = frozenset(
+        day for day, count in gap_counts.items() if count >= MARKET_GAP_MIN_PAPERS
+    )
 
     worst = 0.0
+    worst_adj = 0.0
     rows: list[dict[str, object]] = []
     for ticker in tickers:
         bars = bars_all.get(ticker) or []
@@ -189,11 +225,27 @@ def main() -> int:
             stored = recorded.get((ticker, day))
             if stored is None:
                 raise SystemExit(f"{ticker} {day}: linha ausente em metrics_stock")
-            slow = _slow_row(ticker, day, bars, scale, cash, bench=bench, fx=fx)
+            slow = _slow_row(
+                ticker,
+                day,
+                bars,
+                scale,
+                cash,
+                bench=bench,
+                fx=fx,
+                market_gaps=market_gaps,
+            )
             comparisons = _compare(stored, slow)
             column_worst = max(comparisons, key=lambda item: item["diff"])
             worst = max(worst, float(column_worst["diff"]))
             close_gap = abs(float(slow["close_brl"]) - float(stored["close_brl"]))
+            # Contrato §3.1: `close_adj_brl` existe para provar o ajuste — em `d`
+            # nenhum evento posterior é visível, então tem de ser **igual** a
+            # `close_brl`. Comparar o `close_adj_brl` gravado com o `close_brl`
+            # gravado é a auditoria que faltava (a antiga comparava outra coisa).
+            adj_gap = abs(float(stored["close_adj_brl"]) - float(stored["close_brl"]))
+            slow_adj_gap = abs(float(slow["close_adj_brl"]) - float(slow["close_brl"]))
+            worst_adj = max(worst_adj, adj_gap, slow_adj_gap)
             rows.append(
                 {
                     "papel": ticker,
@@ -202,6 +254,7 @@ def main() -> int:
                     "pior_campo": column_worst["campo"],
                     "pior_diff": column_worst["diff"],
                     "close_brl_diff": close_gap,
+                    "close_adj_vs_close_brl": adj_gap,
                 }
             )
             print(
@@ -221,12 +274,13 @@ def main() -> int:
         "sessoes_por_papel": "todas" if args.all else args.sessions,
         "casos": len(rows),
         "pior_diff": worst,
+        "pior_close_adj_vs_close_brl": worst_adj,
         "tolerancia": TOLERANCE,
-        "ok": worst <= TOLERANCE,
+        "ok": worst <= TOLERANCE and worst_adj <= TOLERANCE,
         "detalhe": rows,
     }
     print(json.dumps(payload, ensure_ascii=False, indent=2))
-    return 0 if worst <= TOLERANCE else 1
+    return 0 if payload["ok"] else 1
 
 
 if __name__ == "__main__":

@@ -200,14 +200,28 @@ def context_payload(
         "flags": list(detail.flags),
         "notes": list(detail.notes),
     }
+    total = 0
     for name, value in detail.sections.items():
         if name == "events_ahead" and isinstance(value, dict):
-            data["events_ahead"] = value.get("events") or []
+            rows = value.get("events") or []
+            data["events_ahead"] = rows
             data["events_horizon_days"] = value.get("horizon_days")
+            # total PRÉ-corte: é ele que faz `meta.truncated` dizer a verdade (o
+            # serviço corta em 60 e devolve `total`; sem isso o meta era sempre
+            # `false`, contrato §6).
+            total = int(value.get("total") or len(rows))
         else:
             data[name] = value
-    events = data.get("events_ahead")
-    total = len(events) if isinstance(events, list) else 0
+    # `sections=price` (parâmetro do contrato §6) não pede `events_ahead`, mas o
+    # `envelope(..., list_key="events_ahead")` exige a chave: sem ela, `KeyError`
+    # → 500. A lista vazia com `total=0` é a resposta honesta de "não pedida".
+    data.setdefault("events_ahead", [])
+    if not isinstance(data["events_ahead"], list):
+        data["events_ahead"] = []
+    # O horizonte faz parte do contrato §6 e é o **pedido** (não depende da seção):
+    # `sections=price` responde com `events_ahead: []` e o horizonte usado, senão o
+    # consumidor não sabe qual horizonte a chamada pediu (re-revisão, R3).
+    data.setdefault("events_horizon_days", detail.horizon_days)
     return envelope(
         data,
         as_of_session=detail.as_of_session,

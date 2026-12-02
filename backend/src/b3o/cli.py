@@ -441,8 +441,12 @@ def run_prepare(
         # 7b. Proventos declarados da B3 (F15.3): no máximo 1× por dia de parede,
         #     e falha vai para `f15_failures` — fonte nova bloqueada não pode forçar
         #     o watch a reconstruir o ano a cada hora (contrato §9.1/§9.2).
-        if universe:
-            previous_for_ca = load_prepare_state(data_dir)
+        #     O universo da F15 é o do `prepare_state` (contrato §3/§9.1): neste ponto
+        #     `universe` ainda é `[]` porque quem o preenche é o estágio 9 (liquidez),
+        #     mais abaixo — o `if universe:` antigo mantinha este estágio morto.
+        previous_for_ca = load_prepare_state(data_dir)
+        ca_universe = list(universe) or list(previous_for_ca.universe)
+        if ca_universe:
             last_ca = (previous_for_ca.corporate_actions or {}).get("collected_on")
             if last_ca == stamp.date().isoformat():
                 corporate_actions_summary = previous_for_ca.corporate_actions
@@ -450,7 +454,7 @@ def run_prepare(
             else:
                 corporate_actions_summary, ca_error = _stage(
                     "corporate_actions",
-                    lambda: _load_corporate_actions(data_dir, universe, client, stamp),
+                    lambda: _load_corporate_actions(data_dir, ca_universe, client, stamp),
                 )
                 if ca_error is not None:
                     f15_failures.append(ca_error)

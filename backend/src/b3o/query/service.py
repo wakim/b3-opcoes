@@ -73,7 +73,12 @@ from b3o.derive.realized import (
 )
 from b3o.derive.sensitivity import SENSITIVITY_THRESHOLD_PTS, iv_forward_sensitivity_pts
 from b3o.derive.structure import PayoffPoint, StructureLeg, StructureResult, evaluate
-from b3o.derive.vol_context import earnings_implied, earnings_moves, iv_vs_rv_forward
+from b3o.derive.vol_context import (
+    earnings_implied,
+    earnings_moves,
+    iv_vs_rv_forward,
+    rv_snapshot,
+)
 from b3o.fsutil import replace_file
 from b3o.ingest.corporate_actions import CASH_KINDS, read_corporate_actions
 from b3o.ingest.errors import SourceError, SourceFailure
@@ -1447,6 +1452,9 @@ class ContextDetail:
     sections: dict[str, object]
     flags: list[str]
     notes: list[str]
+    horizon_days: int = 45
+    """Horizonte pedido para `events_ahead` (contrato §6); publicado mesmo quando a
+    seção não foi pedida, para o consumidor saber qual horizonte a chamada usou."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -2877,6 +2885,10 @@ class QueryService:
             flags.append("underlying_unresolved")
         vega = None if last[6] is None else float(last[6])
         roundtrip = self._roundtrip_vol_pts(code, series_day, vega)
+        if roundtrip is None and "roundtrip_unavailable" not in flags:
+            # §4.9: `spread`/`vega` ausente deixa o campo `null` COM a flag — o
+            # silêncio do `None` não é resposta.
+            flags.append("roundtrip_unavailable")
         return SeriesDetail(
             underlying=paper,
             ticker=code,
@@ -2940,12 +2952,15 @@ class QueryService:
 
         session = self._session(date)
         self._require_underlying(paper)
-        rows = [row for row in read_metrics_stock(self.data_dir) if row["ticker"] == paper]
+        rows = read_metrics_stock(self.data_dir, ticker=paper)
         by_date = {row["refdate"]: row for row in rows}
         row = by_date.get(session)
         state = load_prepare_state(self.data_dir)
         flags: list[str] = list(row.get("flags") or ()) if row else ["stock_metrics_missing"]
         notes: list[str] = []
+        lake = self.lake_calendar()
+        if lake and session < lake[-1]:
+            flags.append("universe_is_current")
         if row is None:
             notes.append(
                 f"metrics_stock não tem {paper} em {session.isoformat()}: seções que "
@@ -2981,9 +2996,14 @@ class QueryService:
             output["changes"] = self._context_changes(paper, session, by_date, flags)
         if "events_ahead" in wanted:
             output["events_ahead"] = self._context_events_ahead(
-                paper, session, horizon_days, scale_events, cash_events, notes
+                paper, session, horizon_days, scale_events, cash_events, notes, flags
             )
 
+        if paper not in state.universe:
+            notes.append(
+                "papel fora do universo atual do prepare (viés de sobrevivência): o "
+                "histórico em metrics_stock só existe se ele estava no universo na carga"
+            )
         return ContextDetail(
             ticker=paper,
             as_of_session=session,
@@ -2993,6 +3013,7 @@ class QueryService:
             sections=output,
             flags=_unique(flags),
             notes=notes,
+            horizon_days=horizon_days,
         )
 
     def _context_levels(self, row: Mapping[str, object] | None) -> dict[str, object]:
@@ -3121,6 +3142,46 @@ class QueryService:
                 )
         return adjust_bars(bars, scale, cash, as_of=as_of), scale, cash
 
+    def _rv_shock_reading(self, ticker: str, session: date) -> tuple[date | None, float | None]:
+        """Pregão dominante da variância de 30 sessões — a **mesma** leitura do painel.
+
+        `rv_shock_date`/`rv_shock_share_pct` não são gravados (nem em
+        `metrics_stock` nem em `metrics_underlying`): são calculados na leitura
+        (ADR-035). Para o `context` publicar o mesmo número do `/api/screen`, a
+        série é montada com as mesmas peças do `_attach_rv_shock` — barras do
+        `spot_bars` (`010` antes de `020`), fator de escala do B2 e datas ex de
+        provento do mesmo `strike_events`.
+        """
+        lake = [day for day in self.lake_calendar() if day <= session]
+        if len(lake) < SHOCK_WINDOW_BARS:
+            return None, None
+        span = lake[-(SHOCK_WINDOW_BARS + SHOCK_LOOKBACK_EXTRA) :]
+        bars = self.spot_bars(ticker, span[0], span[-1])
+        if not bars:
+            return None, None
+        events = self.strike_events()
+        factors = scale_factors(events).get(ticker, {})
+        adj = event_factor_series([bar.refdate for bar in bars], factors)
+        ohlc = [
+            OhlcBar(
+                refdate=bar.refdate,
+                open=bar.open,
+                high=bar.high,
+                low=bar.low,
+                close=bar.close,
+                adj_factor=adj[bar.refdate],
+            )
+            for bar in bars
+        ]
+        dominant = dominant_day(
+            ohlc,
+            SHOCK_WINDOW_BARS,
+            ex_div_dates=dividend_dates(events).get(ticker, frozenset()),
+        )
+        if dominant.share is None:
+            return None, None
+        return dominant.refdate, 100.0 * dominant.share
+
     def _context_vol(
         self,
         ticker: str,
@@ -3130,13 +3191,27 @@ class QueryService:
         flags: list[str],
         notes: list[str],
     ) -> dict[str, object]:
+        underlying_rows = [
+            item for item in self.metrics_underlying_rows(end=session) if item.underlying == ticker
+        ]
         iv_by_date = {
             item.refdate: item.iv_atm_30d
-            for item in self.metrics_underlying_rows(end=session)
-            if item.underlying == ticker and item.iv_atm_30d is not None
+            for item in underlying_rows
+            if item.iv_atm_30d is not None
         }
         forward = iv_vs_rv_forward(iv_by_date, adj, as_of=session)
         flags.extend(forward.flags)
+        # §4.5.5: os dois campos de `rv_shock` são **repassados** (mesma leitura do
+        # `underlying`/`screen`); `rv_cc_*` vêm da linha de `metrics_stock`.
+        shock_date, shock_share_pct = self._rv_shock_reading(ticker, session)
+        snapshot = rv_snapshot(
+            {
+                "rv_cc_30": row.get("rv_cc_30") if row else None,
+                "rv_cc_ex1_30": row.get("rv_cc_ex1_30") if row else None,
+                "rv_shock_date": shock_date,
+                "rv_shock_share_pct": shock_share_pct,
+            }
+        )
         earnings = [item for item in self.earnings_rows() if item.ticker == ticker]
         moves = earnings_moves(adj, earnings, as_of=session)
         implied = None
@@ -3182,8 +3257,12 @@ class QueryService:
                 if implied is not None
                 else None
             ),
-            "rv_cc_30": row.get("rv_cc_30") if row else None,
-            "rv_cc_ex1_30": row.get("rv_cc_ex1_30") if row else None,
+            "rv_cc_30": snapshot.rv_cc_30,
+            "rv_cc_ex1_30": snapshot.rv_cc_ex1_30,
+            "rv_shock_date": (
+                snapshot.rv_shock_date.isoformat() if snapshot.rv_shock_date else None
+            ),
+            "rv_shock_share_pct": snapshot.rv_shock_share_pct,
         }
 
     def _context_dividends(
@@ -3225,17 +3304,27 @@ class QueryService:
         scale: list[ScaleEvent] | None,
         cash: list[CashEvent] | None,
         notes: list[str],
+        flags: list[str],
     ) -> dict[str, object]:
         limit = session + dt.timedelta(days=horizon_days)
         events: list[ContextEvent] = []
+        lake = self.lake_calendar()
+        past_session = bool(lake) and session < lake[-1]
         for item in self.earnings_rows():
             if item.ticker == ticker and session < item.date <= limit:
+                # §4.5.4: resultado à frente de uma sessão passada era `estimated`
+                # naquele dia, mesmo que o lake de hoje já o traga como entregue. A
+                # flag tem de sair junto do rótulo (antes ela só aparecia por acaso,
+                # via `earnings_implied` da seção `vol` — re-revisão, achado 5).
+                status = "estimated" if past_session else item.kind
+                if status == "estimated" and "earnings_estimated" not in flags:
+                    flags.append("earnings_estimated")
                 events.append(
                     ContextEvent(
                         date=item.date,
                         kind="earnings",
                         label="Resultado",
-                        status=item.kind,
+                        status=status,
                     )
                 )
         actions = [item for item in read_corporate_actions(self.data_dir) if item.ticker == ticker]
@@ -3266,6 +3355,15 @@ class QueryService:
         macro, macro_note = self._context_macro()
         if macro_note:
             notes.append(macro_note)
+            flags.append("macro_calendar_missing")
+        elif not macro:
+            # Arquivo existe e é válido, mas a lista está vazia: também é ausência.
+            flags.append("macro_calendar_missing")
+        valid_until = self._macro_valid_until()
+        if valid_until is not None and (valid_until - date.today()).days < 60:
+            # §5/§7: o calendário precisa de atualização. Mesma regra do `health`
+            # (valid_until − hoje < 60 dias); é propriedade do arquivo, não do dado.
+            flags.append("macro_calendar_stale")
         for item in macro:
             when = item.get("date")
             if isinstance(when, date) and session < when <= limit:
@@ -3300,6 +3398,7 @@ class QueryService:
         ordered = sorted(unique.values(), key=lambda item: (item.date, item.kind, item.label))
         return {
             "horizon_days": horizon_days,
+            "total": len(ordered),
             "events": [
                 {
                     "date": item.date.isoformat(),
@@ -3397,8 +3496,10 @@ class QueryService:
             before = previous.get("close_brl")
             if now is not None and before:
                 changes["close_pct"] = 100.0 * (float(now) / float(before) - 1.0)
-            if current.get("vol_rel_20") is not None and previous.get("vol_rel_20"):
-                changes["vol_rel_20_x"] = float(current["vol_rel_20"]) / float(
+            if current.get("vol_rel_20") is not None and previous.get("vol_rel_20") is not None:
+                # §4.11 pede a DIFERENÇA entre as sessões (em vezes), não a razão
+                # entre as duas razões de volume.
+                changes["vol_rel_20_x"] = float(current["vol_rel_20"]) - float(
                     previous["vol_rel_20"]
                 )
         if metrics_now and metrics_before:
@@ -4923,6 +5024,11 @@ class QueryService:
                 and float(row[11]) > 0.0001
             ):
                 roundtrip = spread_brl / float(row[11])
+            flags = [str(flag) for flag in (row[13] or ())] + sens_flags
+            if roundtrip is None:
+                # §4.9 vale para a linha da cadeia também: `null` sem a flag é o
+                # silêncio que o contrato proíbe (re-revisão, achado 6).
+                flags.append("roundtrip_unavailable")
             result.append(
                 ChainRow(
                     ticker=str(row[0]),
@@ -4943,7 +5049,7 @@ class QueryService:
                     spread_brl=spread_brl,
                     spread_pct=spread_pct,
                     is_liquid=bool(row[12]),
-                    flags=[str(flag) for flag in (row[13] or ())] + sens_flags,
+                    flags=flags,
                     iv_fwd_sensitivity_pts=sens,
                     roundtrip_vol_pts=roundtrip,
                 )
@@ -5511,7 +5617,7 @@ class QueryService:
                 "last_refdate": last.isoformat() if last else None,
                 "rows_last": rows_last,
                 "stock_version": max(versions) if versions else None,
-                "mismatch": versions != {STOCK_VERSION},
+                "mismatch": bool(versions) and versions != {STOCK_VERSION},
             }
         }
         actions = read_corporate_actions(self.data_dir)

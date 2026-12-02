@@ -145,15 +145,21 @@ async def http_get(client: httpx.AsyncClient, path: str) -> dict[str, Any]:
     return response.json()
 
 
-def verify_context(body: dict[str, Any]) -> None:
+def verify_context(body: dict[str, Any], health: dict[str, Any]) -> None:
     """Critério F15: contexto tem stock_version, seções e lista `events_ahead`."""
     data = body.get("data") or {}
     sections = ("price", "technical", "distribution", "market", "vol", "dividends",
                 "options_activity", "lending", "history_position", "changes")
+    # O número sobe com `STOCK_VERSION` (hoje 4): comparar com o que o `health`
+    # publica em vez de cravar o literal — o critério virava falso por construção
+    # a cada mudança de fórmula (revisão da F15, achado 10).
+    expected_version = (
+        ((health.get("data") or {}).get("f15") or {}).get("stock_metrics") or {}
+    ).get("stock_version")
     check(
-        data.get("stock_version") == 1,
-        "context data.stock_version = 1",
-        str(data.get("stock_version")),
+        expected_version is not None and data.get("stock_version") == expected_version,
+        "context data.stock_version = health.f15.stock_metrics.stock_version",
+        f"{data.get('stock_version')} × {expected_version}",
     )
     check(
         all(name in data for name in sections),
@@ -165,10 +171,17 @@ def verify_context(body: dict[str, Any]) -> None:
         "context events_ahead é lista (list_key do envelope)",
         str(type(data.get("events_ahead")).__name__),
     )
+    meta = body.get("meta") or {}
+    # `meta.total` é contado **antes** do corte em 60 (contrato §6): a igualdade só
+    # vale quando nada trunca. Com um papel de > 60 eventos no horizonte, exigir
+    # `total == len` reprovaria uma implementação correta (re-revisão, R4).
     check(
-        body.get("meta", {}).get("total") == len(data.get("events_ahead") or []),
-        "context meta.total = len(events_ahead)",
-        json.dumps(body.get("meta")),
+        meta.get("returned") == len(data.get("events_ahead") or [])
+        and isinstance(meta.get("total"), int)
+        and meta["total"] >= meta["returned"]
+        and meta.get("truncated") is (meta["total"] > meta["returned"]),
+        "context meta.total ≥ returned = len(events_ahead), truncated coerente",
+        json.dumps(meta),
     )
     check(
         body.get("as_of_session") is not None and body.get("model_version") == 8,
@@ -500,7 +513,7 @@ async def main_async() -> int:
 
         verify_screen(screen)
         verify_underlying(underlying)
-        verify_context(context)
+        verify_context(context, health)
         verify_chain(chain)
         verify_events(events, health)
         positions = position_pages[0]

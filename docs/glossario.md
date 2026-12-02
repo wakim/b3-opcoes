@@ -524,7 +524,7 @@ O gráfico "Fechamento do papel" mostra esse número pregão a pregão. Desdobra
 
 # Nível 4 — o papel por dentro (F15)
 
-Esta parte descreve o que o **contexto do papel** (`context`, §15 da spec) devolve: como o preço se comportou, o que está datado à frente e quanto custa entrar e sair. As seções do payload são `price`, `technical`, `distribution`, `market`, `vol`, `dividends`, `events_ahead`, `options_activity`, `lending`, `history_position` e `changes`, com o `meta` comum a todas (`returned`, `rows`, `status`, `in_universe`, `truncated`). Nada aqui é previsão: indicador gráfico entra como **descrição** do que já aconteceu, nunca como gatilho.
+Esta parte descreve o que o **contexto do papel** (`context`, §15 da spec) devolve: como o preço se comportou, o que está datado à frente e quanto custa entrar e sair. As seções do payload são `price`, `technical`, `distribution`, `market`, `vol`, `dividends`, `events_ahead`, `options_activity`, `lending`, `history_position` e `changes`, com o `meta` comum a todas (`total`, `returned`, `truncated`). `in_universe`, `stock_version` e `flags` ficam dentro de `data`, **não** no `meta`. Nada aqui é previsão: indicador gráfico entra como **descrição** do que já aconteceu, nunca como gatilho.
 
 Os campos `_pct` são porcento (0–100, não fração), `_brl` são reais por ação, `_pp` pontos percentuais e `_pts` pontos de volatilidade.
 
@@ -796,7 +796,7 @@ Os campos `_pct` são porcento (0–100, não fração), `_brl` são reais por a
 
 ## O que mudou desde a sessão anterior (`changes`)
 
-**O que é** — a diferença entre a sessão (`previous_session` diz qual é a anterior **com linha do papel**) para `close_pct`, `iv_atm_30d_pts`, `rr25_pts`, `rv20_pts` e `vol_rel_20_x`, mais os eventos **novos**: `new_corporate_actions` (provento publicado entre as duas sessões) e `new_strike_events` (evento de strike na data).
+**O que é** — a diferença entre a sessão (`previous_session` diz qual é a anterior **com linha do papel**) para `close_pct`, `iv_atm_30d_pts`, `rr25_pts`, `rv20_pts` e `vol_rel_20_x`, mais os eventos **novos**: `new_corporate_actions` (provento publicado entre as duas sessões) e `new_strike_events` (evento de strike na data). `vol_rel_20_x` é a **diferença** `vol_rel_20(d) − vol_rel_20(d−1)` (em vezes), não a razão entre as duas razões de volume.
 
 **Erro comum** — ler como "o mercado mudou de ideia": é a diferença de dois fechamentos.
 
@@ -808,11 +808,11 @@ Os campos `_pct` são porcento (0–100, não fração), `_brl` são reais por a
 
 **Erro comum** — tratar o vencimento de opção como evento de preço do papel (não é) ou o provento projetado como anúncio (não é).
 
-**No painel** — é a lista que pode truncar; o `meta` diz se truncou, e `events_horizon_days` registra o horizonte usado. Calendário macro desatualizado aparece como `macro_calendar_stale`, e o `health` mostra `valid_until`.
+**No painel** — é a lista que pode truncar; o `meta.truncated` diz se truncou (o `meta.total` conta antes do corte em 60), e `events_horizon_days` registra o horizonte usado. Resultado visto de uma sessão passada sai `estimated` (`earnings_estimated`), nunca `actual`. Calendário macro desatualizado aparece como `macro_calendar_stale`, e o `health` mostra `valid_until`.
 
 ## Flags de história e de janela
 
-**O que é** — `insufficient_history` (faltam barras para o campo), `warmup_short` (menos de 100 barras, indicador ainda aquecendo), `window_short` (a janela de 52 semanas encolheu), `flat_window` (janela sem variação: %B e largura de Bollinger não existem), `unexplained_gap` (salto de abertura acima de ln 1,5 sem evento na data; a janela que contém a barra sai `null`).
+**O que é** — `insufficient_history` (faltam barras para o campo), `warmup_short` (RSI publicado com menos de 100 barras, indicador ainda aquecendo), `window_short` (menos de 252 barras: os campos de 52 semanas usam o que houver), `flat_window` (janela sem variação: %B e largura de Bollinger não existem), `unexplained_gap` (salto de abertura acima de ln 1,5 sem evento na data; a janela que contém a barra sai `null` — **exceto** quando ≥ 5 papéis saltam no mesmo dia, que é movimento do mercado: a flag fica e o campo não é anulado).
 
 **Erro comum** — tratar `null` como zero. Ausência de dado nunca vira número.
 

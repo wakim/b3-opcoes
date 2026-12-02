@@ -879,31 +879,73 @@ caminho do lake (fonte b) segue para F15.2/4/5/6/7/8/9/10/13–17.
 | F15.16 | Spec §15, verbetes, ADR-077…082, `AGENTS.md` | todas | 2 h |
 | F15.17 | Revisão independente (outro agente, read-only) contra o contrato | F15.16 | 1 h |
 
-**Estado em 01/12/2026 (relatórios `docs/relatorios/2026-12-01-f15.md`):** F15.0–F15.15
-implementados e **medidos**. O bloqueio da prova do atalho `K_d` foi resolvido: a causa do
+**Estado em 01/12/2026 (relatórios `docs/relatorios/2026-12-01-f15.md` e `…-f15-revisao.md`):**
+F15.0–F15.16 implementados e medidos. O bloqueio da prova do atalho `K_d` foi resolvido: a causa do
 `adx14` era **empate exato de preço** (não arredondamento acumulado) e a correção é tolerância
-relativa de `1e-12` nas comparações de DM e de gap (`ADR-083`), com normalização em
-`directional_index`. `scripts/f15_slow_path.py` (novo) prova o atalho em **46 casos, pior
-3,80e-13** contra 1e-9; o caminho lento do `adjust_late_publication` está implementado e provado
-com um provento republicado em memória. `STOCK_VERSION` subiu para **2** (fórmula mudou) e o
-backfill refez **177.004 linhas / 728 sessões / 271 papéis em 107,7 s**, com `metrics_series`,
-`metrics_underlying` e `metrics_term` de sha256 **idêntico**; `--date` 2× e o incremental do
-`prepare` reproduzem o **mesmo byte** do backfill. `f15_recalc.py` fecha em **2,49e-14**.
-`model_version` continua **8**.
+relativa de `1e-12` nas comparações de DM e de gap (**ADR-083**), com normalização em
+`directional_index`. `scripts/f15_slow_path.py` prova o atalho em **46 casos, pior 3,80e-13** contra
+1e-9; o caminho lento do `adjust_late_publication` está implementado e provado com um provento
+republicado em memória. O `prepare` exercitou 7b/8b/8c/9d, e o estágio 9d foi provado apagando as
+269 linhas de 2026-11-30 (regravou em **13,9 s** na v3/v4 — 11,7 s na primeira medição, §10.4 — com
+o mesmo sha do backfill). `f15_recalc.py` fecha
+em **2,49e-14**. `metrics_series`/`underlying`/`term` com sha256 **idêntico**; `model_version` 8.
+
+**F15.17 — revisão independente (01/12/2026):** revisor read-only contra o contrato reprovou com
+**4 achados altos** (`docs/relatorios/2026-12-01-f15-revisao.md`). Os quatro foram corrigidos no
+código e os médios/baixos relevantes também; como a fórmula mudou, `STOCK_VERSION` foi para **3** e
+depois para **4** (re-revisões `2026-12-01-f15-revisao-2.md` — R1/R2/R5 — e `…-revisao-3.md` —
+R3/R4/R7/R8 e N1–N5 → ADR-086 e correções de leitura/smoke), e o backfill foi refeito sem `metrics_*`
+de opções:
+1. `GET /api/t/{t}/context?sections=price` estourava `KeyError` → 500: o payload agora publica
+   `events_ahead` (lista vazia quando a seção não foi pedida) e `meta.truncated` passou a usar o
+   total **pré-corte**.
+2. O estágio 7b (`corporate_actions`) estava sob `if universe:` **antes** da liquidez preencher o
+   universo e nunca rodava: passa a usar o universo do `prepare_state`.
+3. A escala **declarada** (`split`/`bonus` com `price_factor`, fonte (b) do §4.1) era filtrada fora
+   em `_declared_events`; voltou, e `amount_brl == 0` deixou de ser ausência.
+4. `unexplained_gap` só marcava a barra: agora anula os campos cuja janela contém a barra (§4.1.8),
+   **exceto** gap de mercado — ≥ 5 papéis no mesmo dia (o choque de 2026-10-26 tem 45; as outras 7
+   sessões com gap do lake têm **1 papel cada**: 2024-08-15, 2024-08-27, 2024-09-03, 2025-02-14,
+   2025-06-04, 2026-06-26, 2026-08-19 — **8 sessões / 52 linhas** no dia) —, porque a ADR-034 já
+   ratificou que aquele dia é dado real (**ADR-084**).
+Também corrigidos: `events_ahead` de sessão passada rotulava resultado futuro como `actual`;
+`rv_shock_date`/`rv_shock_share_pct` ausentes da seção `vol`; `vol_rel_20` em `changes` como razão
+(é diferença); `mcp_smoke` com `stock_version` fixo em 1; janela de opções incompleta virando zero
+em `opt_volume_rel_20`; `health.f15.stock_metrics.mismatch` com tabela vazia; e as flags
+`warmup_short`, `window_short`, `flat_window`, `universe_is_current`, `roundtrip_unavailable` e
+`macro_calendar_missing`, que a spec listava e o código não emitia. A leitura de `metrics_stock` no
+`context` passou a filtrar por ticker no DuckDB (era a tabela inteira a cada chamada).
+
+**Pendente para fechar a F15:** ~~confirmar o backfill da versão 4~~ (feito: **177.004 linhas / 728
+sessões / 271 papéis / 110,0 s**, tudo `stock_version 4`; `metrics_series`/`underlying`/`term` com
+sha idêntico; `--date` 2× = byte do backfill — **`efe890777b956329…`** na partição de 2026, igual nas
+de 2024/2025; `f15_slow_path --all` pior **3,80e-13** com `close_adj × close_brl` **7,1e-15**;
+`f15_recalc` **2,49e-14**; `BOVA11 beta_252` **0,9913**; flags de janela na v4:
+`flat_window` 157 → **29** e `warmup_short` 22.728 → **22.754**, ADR-086);
+~~rebuild da imagem e religar `app`/`prepare-watch`~~ (feito; `health.f15` com versão 4, mismatch
+false, `f15_failures []`); o estágio **7b** passou a rodar (universo do `prepare_state`) e a linha
+`proventos 1871 evento(s) declarado(s) · 292 ISIN sem par · 8 rótulo(s) novo(s)` aparece no `prepare`
+(`docs/relatorios/2026-12-01-f15.md` §11.4–§11.5); **os 6 smokes estão medidos** (§11.6: 14/14,
+70/70, 93/93, 24/24, 49/49, 43/43) e as re-revisões estão em
+`docs/relatorios/2026-12-01-f15-revisao-{2,3}.md`. Decisões deixadas explícitas: **ADR-084** (gap de
+mercado × idiossincrático, memória do backfill), **ADR-085** (`max_drawdown` exige 253 barras;
+nomes de percentil mantidos; `IBOV11` em pontos nos campos `_brl` — **pendência do dono**) e
+**ADR-086** (flags de janela antes do anulamento por gap, alcance dos indicadores recursivos e
+contagem do gap no dia nas provas).
 
 **Aceitação F15** (marcar só quando o critério passar no dado real):
 - [x] F15.0 gravou `data/out/f15ctx-fontes-2026-12-01.json` com status, formato, janela histórica e colunas de cada fonte; nenhuma fonte `fail` (macro `partial`, registrada no contrato §3.6)
-- [x] `b3o stock-metrics --backfill` termina com exit 0 no lake inteiro; toda linha tem `stock_version` = versão do código (**2** desde ADR-083; era 1 na primeira rodada); `model_version` de `metrics_*` segue 8 e nenhuma linha dessas tabelas mudou (sha256 de `metrics_series/underlying/term` idêntico antes/depois; 177.004 linhas em 728 sessões)
-- [x] o `prepare` (e o `prepare-watch`) grava `metrics_stock` da sessão nova sem rodar backfill; fonte externa fora do ar vira falha de estágio no `health`, não derruba o ciclo (prova: 269 linhas apagadas de 2026-11-30, `b3o prepare` gravou **269 linhas em 11,7 s** com o mesmo sha do backfill; estágios 7b/8b/8c/9d exercitados em `b3o prepare`)
+- [x] `b3o stock-metrics --backfill` termina com exit 0 no lake inteiro; toda linha tem `stock_version` = versão do código (**4** desde ADR-086; era 1 na primeira rodada, 2 desde ADR-083 e 3 na revisão 1); `model_version` de `metrics_*` segue 8 e nenhuma linha dessas tabelas mudou (sha256 de `metrics_series/underlying/term` idêntico antes/depois; 177.004 linhas em 728 sessões)
+- [x] o `prepare` (e o `prepare-watch`) grava `metrics_stock` da sessão nova sem rodar backfill; fonte externa fora do ar vira falha de estágio no `health`, não derruba o ciclo (prova: 269 linhas apagadas de 2026-11-30, `b3o prepare` gravou **269 linhas em 13,9 s** na v3/v4 (11,7 s na primeira medição) com o mesmo sha do backfill; estágios 7b/8b/8c/9d exercitados em `b3o prepare`)
 - [x] série ajustada conferida em 3 papéis com provento conhecido (um deles VALE3): o fator de cada data ex bate com `1 − D/C_prev` calculado à mão; nenhum ajuste usa provento publicado depois da sessão (prova: `scripts/f15_slow_path.py --all`, 46 casos, pior **3,80e-13**; caminho lento do `adjust_late_publication` provado com evento republicado em memória — `div_ttm` cai exatamente R$ 0,29642144 e a razão dos `ret_20d` = `f_total/f_outros` = 0,9902663331013041)
 - [x] `f15_recalc.py` (sem importar `b3o`) reproduz, para PETR4, VALE3 e ITUB4 na última sessão, `rsi14`, `atr14_pct`, `adx14`, `bb_pct_b`, `beta_252`, `skew_252`, `max_drawdown_252_pct` e `div_yield_ttm_pct` com diferença ≤ 1e-6 (medido: pior **2,49e-14**)
-- [ ] `context` responde para todos os papéis do universo da última sessão em < 3 s cada (medido no `context_smoke`), com envelope, `stock_version` e teto de 200 KB; ticker inexistente → `ticker_not_found`
-- [ ] `iv_vs_rv_fwd` não usa janela aberta: para uma sessão `d`, nenhuma `s` com menos de 30 barras até `d` entra (verificado no smoke)
+- [x] `context` responde para todos os papéis do universo da última sessão em < 3 s cada (medido no `context_smoke`), com envelope, `stock_version` (igual ao `health` quando o papel tem linha em `metrics_stock`; `null` + `stock_metrics_missing` quando o papel não teve barra na sessão — contrato §6) e teto de 200 KB; ticker inexistente → `ticker_not_found` (medido em 01/12/2026: **14/14 critérios PASS** em **816,0 s**, **271** papéis, pior **1,86 s**, maior **6.244 bytes**, `sem_linha=2` — CPOF11/HBCR11 sem barra em 30/11 → `null` + `stock_metrics_missing`, `metrics_stock` 269 = 271 − 2; com linha, `stock_version` = `health` (4 × 4); `sections=price` 200 com `events_ahead []` e `events_horizon_days=45`; `HTTP == MCP` com 0 divergências)
+- [x] `iv_vs_rv_fwd` não usa janela aberta: para uma sessão `d`, nenhuma `s` com menos de 30 barras até `d` entra (verificado no smoke) — **medido: `n=216` = esperado `216`, abertas `29`**; a âncora são as últimas **252 barras do papel** (contrato §4.5.1), não as 252 datas com IV
 - [x] `roundtrip_vol_pts` aparece em `chain` e `series`; conferido à mão em 3 séries (`spread/vega`): PETRX419 **0,61374**, PETRL44 **0,804865**, PETRM427 **1,11971** (mão 0,613741676 / 0,804872159 / 1,119716339 — a diferença é o `vega_brl` de 6 casas no JSON). Era **bug**: o `SeriesDetail` calculava e o `series_payload` não serializava
-- [ ] `mcp_smoke` verde com 9 tools; `structure_smoke`, `liquid_smoke`, `positions_smoke` e `journal_smoke` seguem verdes
+- [x] `mcp_smoke` verde com 9 tools; `structure_smoke`, `liquid_smoke`, `positions_smoke` e `journal_smoke` seguem verdes — **medido em 01/12/2026: `mcp_smoke` 70/70 em 9,3 s com as 9 tools (health, screen, underlying, chain, series, events, positions, structure_eval, context); `structure_smoke` 93/93 em 22,9 s; `liquid_smoke` 24/24 em 1,6 s; `positions_smoke` 49/49 em 16,4 s; `journal_smoke` 43/43 em 15,1 s**
 - [x] nenhum texto de tool, campo ou verbete usa vocabulário preditivo (grep por "sinal", "compra", "venda", "alvo", "probabilidade", "caro", "barato" no diff: as 8 ocorrências são avisos que **negam** — “nenhum campo é alvo, probabilidade, nota, ranking ou taxa de acerto”, “sem fração de positivos”, “comparação entre papéis é ranking e fica fora” — mais o “spread de compra e venda” do bid/ask)
-- [x] todo campo novo tem verbete no glossário (37 verbetes no `# Nível 4`); spec §15 e ADR-077…083 escritas; descobertas sobre o dado no `AGENTS.md`
-- [ ] revisão independente (F15.17) sem achado aberto de severidade alta
+- [x] todo campo novo tem verbete no glossário (37 verbetes no `# Nível 4`); spec §15 e ADR-077…086 escritas; descobertas sobre o dado no `AGENTS.md`
+- [x] revisão independente (F15.17) sem achado aberto de severidade alta — `docs/relatorios/2026-12-01-f15-revisao-2.md` e `…-revisao-3.md`: veredito literal **"SEM ACHADO ABERTO DE SEVERIDADE ALTA"** nas duas rodadas (os 4 altos fechados; os médios 5/6 e os baixos R3/R4/R7/R8/N1–N5 foram corrigidos na retomada 3 — §11.5 do relatório)
 
 ## Fontes (medidas em 26/11/2026)
 

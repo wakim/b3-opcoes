@@ -336,15 +336,22 @@ def write_lending(
 
 
 def read_metrics_stock(
-    data_dir: Path, *, year: int | None = None, ticker: str | None = None
+    data_dir: Path,
+    *,
+    year: int | None = None,
+    ticker: str | None = None,
+    session: date | None = None,
 ) -> list[dict[str, object]]:
-    """Linhas de `metrics_stock`; `ticker` filtra **no DuckDB**, não em memória.
+    """Linhas de `metrics_stock`; `ticker` e `session` filtram **no DuckDB**.
 
-    A tabela tem 177 k linhas (728 sessões × 271 papéis): filtrar em Python a cada
-    chamada de `context` custava ~3 s por requisição e dominava o critério de
-    tempo do smoke. Com `ticker`, o Parquet é lido com `WHERE ticker = ?`.
+    A tabela tem 177 k linhas (728 sessões × 271 papéis) e **269** papéis na
+    sessão: filtrar em Python a cada chamada de `context` custava ~3 s por
+    requisição, e o `screen` com `include_stock` leria a tabela inteira para
+    usar no máximo 60 linhas. Com `ticker` e/ou `session` o Parquet é lido com
+    `WHERE ticker = ?` / `WHERE refdate = ?` (combináveis; sem eles o
+    comportamento é o de sempre: a partição/ano inteiro).
     """
-    if ticker is None:
+    if ticker is None and session is None:
         return _read_table(Path(data_dir) / METRICS_STOCK_TABLE, year=year)
     root = Path(data_dir) / METRICS_STOCK_TABLE
     paths = (
@@ -355,12 +362,21 @@ def read_metrics_stock(
     existing = [str(path) for path in paths if path.is_file()]
     if not existing:
         return []
+    clauses: list[str] = []
+    params: list[object] = []
+    if ticker is not None:
+        clauses.append("ticker = ?")
+        params.append(ticker)
+    if session is not None:
+        clauses.append("refdate = ?")
+        params.append(session)
+    sql = "SELECT * FROM read_parquet(?)"
+    if clauses:
+        sql += " WHERE " + " AND ".join(clauses)
+    sql += " ORDER BY refdate, ticker"
     con = duckdb.connect()
     try:
-        cursor = con.execute(
-            "SELECT * FROM read_parquet(?) WHERE ticker = ? ORDER BY refdate",
-            [existing, ticker],
-        )
+        cursor = con.execute(sql, [existing, *params])
         names = [item[0] for item in cursor.description]
         return [dict(zip(names, item, strict=True)) for item in cursor.fetchall()]
     finally:

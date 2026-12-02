@@ -1106,6 +1106,12 @@ class UnderlyingDetail:
     """IV ATM a 30 dias **corridos**, % a.a., só para comparar com sites (F12.1)."""
     iv_atm_30cd_flags: list[str] = field(default_factory=list)
     """`no_30cd_bracket` quando não há vencimento com IV dos dois lados de 30 corridos."""
+    stock: dict[str, object] | None = None
+    """Bloco `stock` da seção `stock` (campos de `metrics_stock` da sessão).
+
+    `None` quando a seção não foi pedida; papel sem linha na sessão devolve o
+    bloco com `stock_version: null`, flag `stock_metrics_missing` e campos nulos.
+    """
 
 
 @dataclass(frozen=True, slots=True)
@@ -2439,11 +2445,11 @@ class QueryService:
         self,
         ticker: str,
         date: date | None = None,
-        sections: Sequence[str] = ("summary", "term", "smile", "history"),
+        sections: Sequence[str] = ("summary", "term", "smile", "history", "stock"),
         expiry: date | None = None,
         days: int = 60,
     ) -> UnderlyingDetail:
-        """Leitura de um papel em `sections` (`summary`/`term`/`smile`/`history`).
+        """Leitura de um papel em `sections` (`summary`/`term`/`smile`/`history`/`stock`).
 
         Regras do contrato onda-i §4.1:
 
@@ -2456,7 +2462,11 @@ class QueryService:
           `S − F·DF` e `−100·ln(DF·F/S)/T`. Nenhuma métrica é gravada;
         - `smile` é uma linha por série com IV, ordenado por `(strike, side)`;
           `expiry=None` escolhe o vencimento de `t` mais próximo de 30/252;
-        - `history` vem de `metrics_underlying`, só `date <= as_of_session`.
+        - `history` vem de `metrics_underlying`, só `date <= as_of_session`;
+        - `stock` é o bloco de `metrics_stock` **da linha gravada** da sessão
+          (retornos, RSI, ATR, ADX, beta, distâncias de 252 sessões, volume
+          relativo e RV fechamento-a-fechamento); papel sem linha → bloco nulo
+          com `stock_metrics_missing` e nota, nunca zero.
 
         Ticker que não é papel à vista nem tem métrica → `ticker_not_found`.
         """
@@ -2553,6 +2563,16 @@ class QueryService:
                 "(rode `b3o metrics` se o lake tem a sessão)"
             )
 
+        stock: dict[str, object] | None = None
+        if "stock" in wanted:
+            stock_row = self._stock_row(paper, session)
+            stock = _stock_block(stock_row, STOCK_BLOCK_FIELDS)
+            if stock_row is None:
+                notes.append(
+                    f"metrics_stock não tem {paper} em {session.isoformat()}: campos "
+                    "do bloco saem nulos; rode `b3o stock-metrics --date`"
+                )
+
         if model_version is None:
             model_version = MODEL_VERSION
         return UnderlyingDetail(
@@ -2568,6 +2588,7 @@ class QueryService:
             notes=notes,
             iv_atm_30cd=iv_30cd,
             iv_atm_30cd_flags=iv_30cd_flags,
+            stock=stock,
         )
 
     def chain(
@@ -3016,6 +3037,29 @@ class QueryService:
             horizon_days=horizon_days,
         )
 
+    def stock_blocks(
+        self, session: date, tickers: Sequence[str]
+    ) -> dict[str, dict[str, object]]:
+        """Bloco `stock` do `screen?include_stock=true`, um por papel pedido.
+
+        **Uma** leitura de `metrics_stock` filtrada pela sessão no DuckDB (269
+        linhas), indexada por ticker; o bloco é o recorte `STOCK_SCREEN_FIELDS`
+        da linha gravada. Ticker sem linha devolve o bloco nulo com a flag
+        `stock_metrics_missing` — a chave não é omitida.
+        """
+        wanted = list(dict.fromkeys(str(ticker) for ticker in tickers))
+        rows = read_metrics_stock(self.data_dir, session=session) if wanted else []
+        by_ticker = {str(row["ticker"]): row for row in rows}
+        return {
+            ticker: _stock_block(by_ticker.get(ticker), STOCK_SCREEN_FIELDS)
+            for ticker in wanted
+        }
+
+    def _stock_row(self, ticker: str, session: date) -> dict[str, object] | None:
+        """Linha de `metrics_stock` do papel na sessão (filtrada no DuckDB)."""
+        rows = read_metrics_stock(self.data_dir, ticker=ticker, session=session)
+        return rows[0] if rows else None
+
     def _context_levels(self, row: Mapping[str, object] | None) -> dict[str, object]:
         keys = (
             "close_brl",
@@ -3218,7 +3262,9 @@ class QueryService:
         future = [item for item in earnings if item.date > session]
         if future:
             try:
-                term = self.underlying(ticker, date=session).term
+                # só o termo: o default de `underlying` inclui `summary`/`smile`/
+                # `history`/`stock`, e o `context` não usa nenhum deles aqui.
+                term = self.underlying(ticker, date=session, sections=("term",)).term
                 implied = earnings_implied(
                     term, min(future, key=lambda item: item.date), as_of=session
                 )
@@ -6177,6 +6223,56 @@ def _pick(row: Mapping[str, object] | None, keys: Sequence[str]) -> dict[str, ob
     if row is None:
         return {key: None for key in keys}
     return {key: row.get(key) for key in keys}
+
+
+STOCK_BLOCK_FIELDS: tuple[str, ...] = (
+    "adjust_source",
+    "ret_5d_pct",
+    "ret_20d_pct",
+    "ret_60d_pct",
+    "ret_252d_pct",
+    "rsi14",
+    "atr14_pct",
+    "adx14",
+    "beta_252",
+    "dist_high_252_pct",
+    "dist_low_252_pct",
+    "vol_rel_20",
+    "rv_cc_30",
+)
+"""Campos do bloco `stock` do `underlying` (extensão F15, contrato onda-i §4.1).
+
+Todos vêm da **linha gravada** de `metrics_stock` da sessão — nenhum é
+recalculado na leitura; as definições e unidades ficam no contrato F15 §3/§4.
+"""
+
+STOCK_SCREEN_FIELDS: tuple[str, ...] = ("ret_20d_pct", "rsi14", "dist_high_252_pct")
+"""Recorte do mesmo bloco no `screen?include_stock=true` (uma página de 60)."""
+
+
+def _stock_block(
+    row: Mapping[str, object] | None, keys: Sequence[str]
+) -> dict[str, object]:
+    """Bloco `stock` a partir da linha de `metrics_stock`.
+
+    Linha ausente na sessão → `stock_version: null`, flag
+    `stock_metrics_missing` e todo campo `None` (nunca zero silencioso).
+    """
+    if row is None:
+        block: dict[str, object] = {
+            "stock_version": None,
+            "flags": ["stock_metrics_missing"],
+        }
+        block.update({key: None for key in keys})
+        return block
+    version = row.get("stock_version")
+    flags = row.get("flags") or ()
+    values: dict[str, object] = {
+        "stock_version": int(version) if isinstance(version, int) else None,
+        "flags": [str(flag) for flag in flags],
+    }
+    values.update({key: row.get(key) for key in keys})
+    return values
 
 
 def _ahead_items(events: Sequence[object]) -> list[dict[str, object]]:

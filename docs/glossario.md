@@ -524,7 +524,7 @@ O gráfico "Fechamento do papel" mostra esse número pregão a pregão. Desdobra
 
 # Nível 4 — o papel por dentro (F15)
 
-Esta parte descreve o que o **contexto do papel** (`context`, §15 da spec) devolve: como o preço se comportou, o que está datado à frente e quanto custa entrar e sair. As seções do payload são `price`, `technical`, `distribution`, `market`, `vol`, `dividends`, `events_ahead`, `options_activity`, `lending`, `history_position` e `changes`, com o `meta` comum a todas (`total`, `returned`, `truncated`). `in_universe`, `stock_version` e `flags` ficam dentro de `data`, **não** no `meta`. Nada aqui é previsão: indicador gráfico entra como **descrição** do que já aconteceu, nunca como gatilho.
+Esta parte descreve o que o **contexto do papel** (`context`, §15 da spec) devolve: como o preço se comportou, o que está datado à frente e quanto custa entrar e sair. As seções do payload são `price`, `technical`, `distribution`, `market`, `vol`, `dividends`, `events_ahead`, `options_activity`, `lending`, `history_position` e `changes`, com o `meta` comum a todas (`total`, `returned`, `truncated`). `in_universe`, `stock_version` e `flags` ficam dentro de `data`, **não** no `meta`. Os mesmos campos de `metrics_stock` aparecem, em recorte, no bloco `stock` do `underlying` (seção `stock`) e, com `include_stock=true`, em cada linha do `screen`. Nada aqui é previsão: indicador gráfico entra como **descrição** do que já aconteceu, nunca como gatilho.
 
 Os campos `_pct` são porcento (0–100, não fração), `_brl` são reais por ação, `_pp` pontos percentuais e `_pts` pontos de volatilidade.
 

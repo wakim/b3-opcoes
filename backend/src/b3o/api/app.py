@@ -300,10 +300,19 @@ def create_app() -> FastAPI:
         date: str | None = None,
         max_rows: int = DEFAULT_MAX_ROWS,
         offset: int = 0,
+        include_stock: bool = False,
     ) -> dict[str, Any]:
-        """Painel descritivo da sessão (resumo + uma página alfabética via `offset`)."""
+        """Painel descritivo da sessão (resumo + uma página alfabética via `offset`).
+
+        `include_stock=true` acrescenta o bloco `stock` (recorte de
+        `metrics_stock`) a cada linha da página; sem ele a resposta é a de antes.
+        """
         return payloads.screen_payload(
-            _service(), date=_date(date), max_rows=max_rows, offset=offset
+            _service(),
+            date=_date(date),
+            max_rows=max_rows,
+            offset=offset,
+            include_stock=include_stock,
         )
 
     @app.get("/api/tickers")

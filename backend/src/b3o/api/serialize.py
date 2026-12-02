@@ -209,8 +209,8 @@ def request_error(message: str, hint: str) -> SourceFailure:
     return SourceFailure(SourceError(code="bad_request", message=message, hint=hint))
 
 
-SECTIONS: tuple[str, ...] = ("summary", "term", "smile", "history")
-"""Seções de `underlying` (spec §7)."""
+SECTIONS: tuple[str, ...] = ("summary", "term", "smile", "history", "stock")
+"""Seções de `underlying` (spec §7; `stock` = bloco de `metrics_stock`)."""
 
 
 def parse_date(value: str | None, name: str = "date") -> date | None:

@@ -878,6 +878,7 @@ caminho do lake (fonte b) segue para F15.2/4/5/6/7/8/9/10/13–17.
 | F15.15 | `context_smoke.py`, `f15_recalc.py` (independente), `mcp_smoke` com 9 tools | F15.14 | 2 h |
 | F15.16 | Spec §15, verbetes, ADR-077…082, `AGENTS.md` | todas | 2 h |
 | F15.17 | Revisão independente (outro agente, read-only) contra o contrato | F15.16 | 1 h |
+| F15.18 | bloco `stock` no `underlying` e `include_stock` no `screen` (pedido do dono) | F15.13/F15.15 | feito em 01/12/2026 |
 
 **Estado em 01/12/2026 (relatórios `docs/relatorios/2026-12-01-f15.md` e `…-f15-revisao.md`):**
 F15.0–F15.16 implementados e medidos. O bloqueio da prova do atalho `K_d` foi resolvido: a causa do
@@ -926,7 +927,7 @@ de 2024/2025; `f15_slow_path --all` pior **3,80e-13** com `close_adj × close_br
 false, `f15_failures []`); o estágio **7b** passou a rodar (universo do `prepare_state`) e a linha
 `proventos 1871 evento(s) declarado(s) · 292 ISIN sem par · 8 rótulo(s) novo(s)` aparece no `prepare`
 (`docs/relatorios/2026-12-01-f15.md` §11.4–§11.5); **os 6 smokes estão medidos** (§11.6: 14/14,
-70/70, 93/93, 24/24, 49/49, 43/43) e as re-revisões estão em
+84/84, 93/93, 24/24, 49/49, 43/43) e as re-revisões estão em
 `docs/relatorios/2026-12-01-f15-revisao-{2,3}.md`. Decisões deixadas explícitas: **ADR-084** (gap de
 mercado × idiossincrático, memória do backfill), **ADR-085** (`max_drawdown` exige 253 barras;
 nomes de percentil mantidos; `IBOV11` em pontos nos campos `_brl` — **pendência do dono**) e
@@ -942,7 +943,7 @@ contagem do gap no dia nas provas).
 - [x] `context` responde para todos os papéis do universo da última sessão em < 3 s cada (medido no `context_smoke`), com envelope, `stock_version` (igual ao `health` quando o papel tem linha em `metrics_stock`; `null` + `stock_metrics_missing` quando o papel não teve barra na sessão — contrato §6) e teto de 200 KB; ticker inexistente → `ticker_not_found` (medido em 01/12/2026: **14/14 critérios PASS** em **816,0 s**, **271** papéis, pior **1,86 s**, maior **6.244 bytes**, `sem_linha=2` — CPOF11/HBCR11 sem barra em 30/11 → `null` + `stock_metrics_missing`, `metrics_stock` 269 = 271 − 2; com linha, `stock_version` = `health` (4 × 4); `sections=price` 200 com `events_ahead []` e `events_horizon_days=45`; `HTTP == MCP` com 0 divergências)
 - [x] `iv_vs_rv_fwd` não usa janela aberta: para uma sessão `d`, nenhuma `s` com menos de 30 barras até `d` entra (verificado no smoke) — **medido: `n=216` = esperado `216`, abertas `29`**; a âncora são as últimas **252 barras do papel** (contrato §4.5.1), não as 252 datas com IV
 - [x] `roundtrip_vol_pts` aparece em `chain` e `series`; conferido à mão em 3 séries (`spread/vega`): PETRX419 **0,61374**, PETRL44 **0,804865**, PETRM427 **1,11971** (mão 0,613741676 / 0,804872159 / 1,119716339 — a diferença é o `vega_brl` de 6 casas no JSON). Era **bug**: o `SeriesDetail` calculava e o `series_payload` não serializava
-- [x] `mcp_smoke` verde com 9 tools; `structure_smoke`, `liquid_smoke`, `positions_smoke` e `journal_smoke` seguem verdes — **medido em 01/12/2026: `mcp_smoke` 70/70 em 9,3 s com as 9 tools (health, screen, underlying, chain, series, events, positions, structure_eval, context); `structure_smoke` 93/93 em 22,9 s; `liquid_smoke` 24/24 em 1,6 s; `positions_smoke` 49/49 em 16,4 s; `journal_smoke` 43/43 em 15,1 s**
+- [x] `mcp_smoke` verde com 9 tools; `structure_smoke`, `liquid_smoke`, `positions_smoke` e `journal_smoke` seguem verdes — **medido em 01/12/2026: `mcp_smoke` 84/84 (70 + 14 da F15.18; 9,3 s na rodada de 70) com as 9 tools (health, screen, underlying, chain, series, events, positions, structure_eval, context), e os 14 critérios novos cobrem a exposição do bloco `stock` no `underlying` e do `include_stock` no `screen`; `structure_smoke` 93/93 em 22,9 s; `liquid_smoke` 24/24 em 1,6 s; `positions_smoke` 49/49 em 16,4 s; `journal_smoke` 43/43 em 15,1 s**
 - [x] nenhum texto de tool, campo ou verbete usa vocabulário preditivo (grep por "sinal", "compra", "venda", "alvo", "probabilidade", "caro", "barato" no diff: as 8 ocorrências são avisos que **negam** — “nenhum campo é alvo, probabilidade, nota, ranking ou taxa de acerto”, “sem fração de positivos”, “comparação entre papéis é ranking e fica fora” — mais o “spread de compra e venda” do bid/ask)
 - [x] todo campo novo tem verbete no glossário (37 verbetes no `# Nível 4`); spec §15 e ADR-077…086 escritas; descobertas sobre o dado no `AGENTS.md`
 - [x] revisão independente (F15.17) sem achado aberto de severidade alta — `docs/relatorios/2026-12-01-f15-revisao-2.md` e `…-revisao-3.md`: veredito literal **"SEM ACHADO ABERTO DE SEVERIDADE ALTA"** nas duas rodadas (os 4 altos fechados; os médios 5/6 e os baixos R3/R4/R7/R8/N1–N5 foram corrigidos na retomada 3 — §11.5 do relatório)

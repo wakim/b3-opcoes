@@ -54,12 +54,18 @@ def screen_payload(
     date: Any = None,
     max_rows: int | None = None,
     offset: int = 0,
+    include_stock: bool = False,
 ) -> dict[str, Any]:
     """Painel descritivo da sessão: resumo + uma página de linhas (alfabéticas).
 
     `offset` pagina o universo inteiro (289 em 19/11) sem furar o teto de 60 do
     transporte: cada chamada devolve no máximo `limit` linhas e declara
     `meta.offset`/`meta.next_offset` (`null` na última página).
+
+    `include_stock=True` acrescenta a cada linha da **página** o bloco `stock`
+    (recorte de `metrics_stock`: `ret_20d_pct`/`rsi14`/`dist_high_252_pct` +
+    `stock_version`/`flags`), uma leitura por chamada. `False` (default) não
+    acrescenta a chave — o payload é exatamente o de antes.
     """
     limit = clamp_page_size(max_rows)
     start = max(0, int(offset))
@@ -71,7 +77,12 @@ def screen_payload(
         outside_universe=bundle.outside_universe,
         earnings_coverage_start=bundle.earnings_coverage_start,
     )
-    rows = [jsonable(row) for row in bundle.rows[start:start + limit]]
+    page = bundle.rows[start:start + limit]
+    rows = [jsonable(row) for row in page]
+    if include_stock:
+        blocks = service.stock_blocks(bundle.session, [row.underlying for row in page])
+        for row, source in zip(rows, page, strict=True):
+            row["stock"] = jsonable(blocks[source.underlying])
     data = {
         "session": bundle.session.isoformat(),
         "summary": {
@@ -121,7 +132,12 @@ def underlying_payload(
     expiry: Any = None,
     days: int = 60,
 ) -> dict[str, Any]:
-    """Leitura de um papel (`underlying`), com as seções pedidas capadas em 60."""
+    """Leitura de um papel (`underlying`), com as seções pedidas capadas em 60.
+
+    `data["stock"]` é o bloco de `metrics_stock` quando a seção `stock` foi
+    pedida (`None` caso contrário); `counts`/`primary` continuam sendo só das
+    listas (`term`/`smile`/`history`).
+    """
     wanted = parse_sections(sections) if isinstance(sections, str | None) else sections
     wanted = tuple(wanted or SECTIONS)
     detail = service.underlying(
@@ -144,6 +160,7 @@ def underlying_payload(
             detail.smile_maturity.isoformat() if detail.smile_maturity else None
         ),
         "history": history,
+        "stock": jsonable(detail.stock),
         "iv_atm_30cd": detail.iv_atm_30cd,
         "iv_atm_30cd_flags": list(detail.iv_atm_30cd_flags),
         "notes": list(detail.notes),

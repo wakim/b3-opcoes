@@ -49,15 +49,21 @@ TOOL_HEALTH = (
 TOOL_SCREEN = (
     "Painel descritivo de uma sessão: uma linha por papel do universo líquido, com IV ATM "
     "30d, RV, VRP/z, skew, liquidez, próximo resultado e flags; papel sem dado tem motivo "
-    "explícito. Use quando quiser ler o que o dado diz no dia para o universo inteiro. "
+    "explícito. `include_stock=true` acrescenta a cada linha da página o bloco `stock` "
+    "(retorno de 20 sessões, RSI14 e distância do topo de 252 sessões, com stock_version e "
+    "flags) lido de metrics_stock. Use quando quiser ler o que o dado diz no dia para o "
+    "universo inteiro. "
     "Não use para prever retorno: não há classe de sinal nem nota; a ordem é alfabética e "
     "o recorte de linhas não indica preferência. Antes de comentar exposição de um papel, "
     "consulte `positions`."
 )
 TOOL_UNDERLYING = (
     "Leitura de um papel: resumo da sessão, estrutura a termo por vencimento, smile de um "
-    "vencimento e histórico recente (IV ATM 30d, RV, VRP/z, skew, forward por vencimento, "
-    "liquidez, próximo resultado). Use quando precisar dos números de um papel específico. "
+    "vencimento, histórico recente (IV ATM 30d, RV, VRP/z, skew, forward por vencimento, "
+    "liquidez, próximo resultado) e, na seção `stock`, os indicadores do papel gravados em "
+    "metrics_stock (retornos, RSI14, ATR, ADX, beta, distâncias de 252 sessões, volume "
+    "relativo e RV fechamento-a-fechamento). Use quando precisar dos números de um papel "
+    "específico. "
     "Não use para a cadeia completa (use chain), para uma série (use series) nem para o "
     "calendário e ajustes de strike (use events)."
 )
@@ -130,15 +136,21 @@ def screen(
     date: str | None = None,
     max_rows: int = DEFAULT_MAX_ROWS,
     offset: int = 0,
+    include_stock: bool = False,
 ) -> dict[str, Any]:
     """Painel descritivo do universo líquido na sessão (`date` ISO, default última).
 
     `offset` pagina o universo inteiro; `meta.next_offset` é `null` na última
-    página (mesmo contrato de `GET /api/screen`).
+    página (mesmo contrato de `GET /api/screen`). `include_stock=true` põe o
+    bloco `stock` em cada linha da página.
     """
     return _safe(
         lambda: payloads.screen_payload(
-            get_service(), date=date, max_rows=max_rows, offset=offset
+            get_service(),
+            date=date,
+            max_rows=max_rows,
+            offset=offset,
+            include_stock=include_stock,
         )
     )
 

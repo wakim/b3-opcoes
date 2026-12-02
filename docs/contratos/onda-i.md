@@ -87,13 +87,14 @@ Todas devolvem dataclasses `frozen, slots`; preço em **R$ na borda** (`_brl`), 
 Ticker é normalizado (`strip().upper()`); papel inexistente no lake é
 `SourceFailure(ticker_not_found)` com dica.
 
-### 4.1 `underlying(ticker, date=None, sections=("summary","term","smile","history"), expiry=None, days=60)`
+### 4.1 `underlying(ticker, date=None, sections=("summary","term","smile","history","stock"), expiry=None, days=60)`
 
 ```python
 UnderlyingDetail(as_of_session, model_version, ticker, in_universe,
                  summary: ScreenRow | None,
                  term: list[TermRow], smile: list[SmileRow], smile_maturity: date | None,
-                 history: list[HistoryRow], notes: list[str])
+                 history: list[HistoryRow], notes: list[str],
+                 stock: dict[str, object] | None = None)
 ```
 
 - `summary` = **a mesma linha** de `screen_bundle(date)` (campos e unidades de `ScreenRow`,
@@ -117,6 +118,16 @@ UnderlyingDetail(as_of_session, model_version, ticker, in_universe,
 - `HistoryRow(date, iv_atm_30d, rv30, vrp, vrp_z_252, rr25)` — `metrics_underlying` do papel,
   `date <= as_of_session`, últimas `days` sessões.
 - Seção pedida sem dado → lista vazia + `notes` explicando (nunca inventa).
+- Seção `stock` (extensão F15) → `data["stock"]` objeto com
+  `stock_version`, `flags` e os campos `adjust_source`, `ret_5d_pct`, `ret_20d_pct`,
+  `ret_60d_pct`, `ret_252d_pct`, `rsi14`, `atr14_pct`, `adx14`, `beta_252`,
+  `dist_high_252_pct`, `dist_low_252_pct`, `vol_rel_20`, `rv_cc_30`, todos lidos da
+  **linha gravada** de `metrics_stock` da sessão (definições e unidades no contrato F15
+  §3/§4; `_pct` em 0–100, `beta_252` em razão, `adjust_source` em
+  `declared`/`strike_events`/`mixed`/`none`). Papel sem linha na sessão → bloco com
+  `stock_version: null`, flag `stock_metrics_missing`, campos `null` e nota em `notes`
+  ("metrics_stock não tem X em D: campos do bloco saem nulos; rode
+  `b3o stock-metrics --date`") — nunca zero. Sem a seção, `data["stock"]` é `null`.
 
 ### 4.2 `chain(ticker, expiry=None, date=None, delta_range=(0.25, 0.75), liquidity="strict", max_rows=60, offset=0, include_without_delta=False, sort="strike")`
 

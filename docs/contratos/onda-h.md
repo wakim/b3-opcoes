@@ -84,6 +84,26 @@ Regras:
 - `date=None` → última sessão do lake; data sem sessão → erro `{code,message,hint}`-style no CLI
   (`EXIT 1`), nunca relatório vazio.
 
+### 2.1 Opt-in do bloco `stock` (extensão F15)
+
+`GET /api/screen?include_stock=true` e a tool `screen(include_stock=true)` acrescentam, a
+**cada linha da página** (`start:start+limit`, não do universo inteiro), a chave `stock`:
+
+| Campo | Tipo | Unidade / regra |
+|---|---|---|
+| `ret_20d_pct` | float \| None | retorno de 20 sessões, % |
+| `rsi14` | float \| None | 0–100 |
+| `dist_high_252_pct` | float \| None | distância do fechamento ao topo de 252 sessões, % |
+| `stock_version` | int \| None | versão da F15 gravada na linha |
+| `flags` | list[str] | flags da linha de `metrics_stock` |
+
+- Fonte: a **linha gravada** de `metrics_stock` da sessão (`as_of_session`), uma única leitura
+  filtrada no DuckDB para a página; nenhum campo é recalculado na leitura.
+- Papel sem linha na sessão → `stock` presente com `stock_version: null`, a flag
+  `stock_metrics_missing` e os três campos `null` — nunca zero e nunca a chave omitida.
+- As definições e unidades dos campos são as do contrato F15 §3/§4 (glossário, Nível 4).
+- `include_stock` ausente/`false` → o payload é **exatamente** o de antes (sem a chave).
+
 ## 3. CLI
 
 ```

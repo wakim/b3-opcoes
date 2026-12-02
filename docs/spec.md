@@ -337,9 +337,9 @@ Uma classe, um arquivo. Nenhuma query SQL fora dela. Todas as leituras devolvem 
 
 ```python
 health()                                                -> Health
-screen(date=None, max_rows=20)                          -> list[ScreenRow]
+screen(date=None, max_rows=20, include_stock=False)     -> list[ScreenRow]
 underlying(ticker, date=None,
-           sections=("summary","term","smile","history"),
+           sections=("summary","term","smile","history","stock"),
            expiry=None, days=60)                        -> UnderlyingDetail
 chain(ticker, expiry=None, date=None,
       delta_range=(0.25, 0.75), liquidity="strict",
@@ -355,7 +355,7 @@ positions(date=None)                                    -> Portfolio       # pos
 position(id, date=None)                                 -> PositionDetail
 ```
 
-- `underlying` substitui `underlying_summary`, `term_structure`, `smile` e `iv_history`; `sections` controla o tamanho da resposta.
+- `underlying` substitui `underlying_summary`, `term_structure`, `smile` e `iv_history`; `sections` controla o tamanho da resposta. A seção `stock` (`data["stock"]`) traz os indicadores do papel gravados em `metrics_stock` na sessão (retornos, RSI14, ATR, ADX, beta, distâncias de 252 sessões, volume relativo e RV fechamento-a-fechamento), sem recálculo; papel sem linha sai com `stock_version: null` + `stock_metrics_missing`.
 - `structure_eval` absorve cenários (spot × IV × dias) e orçamento de risco: perda máxima e capital comprometido. **Sem margem** — não está no dado, e aproximação errada é pior que ausência. Risco ilimitado → `max_loss_brl = null` + flag `unbounded_loss`.
 - Evidência contrária à tese é trabalho do agente, com estas tools; não há função determinística para isso.
 
@@ -386,7 +386,7 @@ Regras:
 | Rota | Serve | Cache |
 |---|---|---|
 | `GET /api/health` | `health()` | 30 s |
-| `GET /api/screen?date=` | aba Hoje | 60 s |
+| `GET /api/screen?date=&include_stock=` | aba Hoje; `include_stock=true` acrescenta a cada linha da página o bloco `stock` (recorte de `metrics_stock`: `ret_20d_pct`/`rsi14`/`dist_high_252_pct` + `stock_version`/`flags`), sem mudar o payload quando ausente | 60 s |
 | `GET /api/tickers?q=` | busca de papel | 1 h |
 | `GET /api/t/{t}?sections=&exp=` | `underlying` (cabeçalho, métricas, gráficos) | 60 s |
 | `GET /api/t/{t}/chain?exp=&delta=&liquidity=&max_rows=&offset=&include_without_delta=&sort=` | cadeia paginada; `sort="liquidity"` coloca strikes com mais pernas `is_liquid` primeiro; `include_without_delta=true` preserva séries sem Δ; cada linha traz `iv_fwd_sensitivity_pts` e as flags `iv_forward_sensitive`/`sensitivity_spot_fallback`/`sensitivity_unavailable` (ADR-061); também `iv_site_pct` (IV no padrão dos sites, ADR-063) | 60 s |

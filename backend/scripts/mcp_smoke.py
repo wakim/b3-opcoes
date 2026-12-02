@@ -22,6 +22,10 @@ contra o servidor `app` no ar. O que ele prova, com saída colada:
 7. nenhuma lista passa de 60 linhas; o envelope de 200 KB trunca com
    `truncated: true` (provado no serializador com 3.000 linhas sintéticas);
 8. `grep` de termos preditivos nas respostas = 0.
+9. Extensão F15: `underlying` traz `data.stock` (seção `stock`) igual ao
+   `context` na mesma sessão, `screen?include_stock=true` põe o mesmo bloco em
+   cada linha da página, `screen` sem o parâmetro não tem a chave `stock` e
+   `sections=stock` devolve só o bloco (com `sections=foo` ainda 400).
 
 URLs por ambiente: `B3_MCP_URL` (default `http://host.containers.internal:8080/mcp`)
 e `B3_HTTP_URL` (default `http://host.containers.internal:8080`).
@@ -336,6 +340,135 @@ def verify_events(body: dict[str, Any], health: dict[str, Any]) -> None:
     )
 
 
+def verify_stock_block(
+    underlying: dict[str, Any],
+    context: dict[str, Any],
+    screen_plain: dict[str, Any],
+    screen_stock: dict[str, Any],
+    stock_row: dict[str, Any] | None,
+    stock_context: dict[str, Any],
+    health: dict[str, Any],
+) -> None:
+    """Extensão F15: bloco `stock` do `underlying` e o opt-in do `screen`.
+
+    A prova é de **igualdade numérica**: o bloco só repete a linha gravada de
+    `metrics_stock` da sessão, que o `context` também expõe. Nada é recalculado
+    aqui — comparar com o `context` é comparar duas leituras da mesma linha.
+    """
+    expected_version = (
+        ((health.get("data") or {}).get("f15") or {}).get("stock_metrics") or {}
+    ).get("stock_version")
+    data = underlying.get("data") or {}
+    block = data.get("stock") or {}
+    context_data = context.get("data") or {}
+    technical = context_data.get("technical") or {}
+    price = context_data.get("price") or {}
+    market = context_data.get("market") or {}
+    check(
+        isinstance(data.get("stock"), dict),
+        "underlying traz data.stock como objeto",
+        str(type(data.get("stock")).__name__),
+    )
+    check(
+        expected_version is not None and block.get("stock_version") == expected_version,
+        "underlying stock_version = health.f15.stock_metrics.stock_version",
+        f"{block.get('stock_version')} × {expected_version}",
+    )
+    check(
+        block.get("stock_version") is not None
+        and block.get("stock_version") == context_data.get("stock_version")
+        and underlying.get("as_of_session") == context.get("as_of_session"),
+        "underlying stock e context na mesma sessão e versão",
+        f"{underlying.get('as_of_session')}/{context.get('as_of_session')} · "
+        f"{block.get('stock_version')}/{context_data.get('stock_version')}",
+    )
+    pairs = (
+        ("rsi14", block.get("rsi14"), technical.get("rsi14")),
+        ("ret_20d_pct", block.get("ret_20d_pct"), price.get("ret_20d_pct")),
+        ("beta_252", block.get("beta_252"), market.get("beta_252")),
+    )
+    check(
+        all(_same_number(left, right) for _, left, right in pairs),
+        "underlying stock = context em rsi14/ret_20d_pct/beta_252",
+        json.dumps({name: [left, right] for name, left, right in pairs}),
+    )
+    fields = (
+        "adjust_source",
+        "ret_5d_pct",
+        "ret_20d_pct",
+        "ret_60d_pct",
+        "ret_252d_pct",
+        "rsi14",
+        "atr14_pct",
+        "adx14",
+        "beta_252",
+        "dist_high_252_pct",
+        "dist_low_252_pct",
+        "vol_rel_20",
+        "rv_cc_30",
+    )
+    missing = [name for name in fields if name not in block]
+    check(
+        not missing and isinstance(block.get("flags"), list),
+        "underlying stock traz os 13 campos do contrato + flags",
+        json.dumps(missing),
+    )
+    rows_plain = (screen_plain.get("data") or {}).get("rows") or []
+    check(
+        bool(rows_plain) and all("stock" not in row for row in rows_plain),
+        "screen sem include_stock não tem a chave stock",
+        f"linhas={len(rows_plain)}",
+    )
+    rows_stock = (screen_stock.get("data") or {}).get("rows") or []
+    check(
+        bool(rows_stock) and all(isinstance(row.get("stock"), dict) for row in rows_stock),
+        "screen?include_stock=true traz stock em toda linha da página",
+        f"linhas={len(rows_stock)}",
+    )
+    check(
+        stock_row is not None,
+        "screen?include_stock=true tem linha com rsi14 preenchido",
+        (stock_row or {}).get("underlying") or "—",
+    )
+    if stock_row is None:
+        return
+    row_block = stock_row.get("stock") or {}
+    row_context = stock_context.get("data") or {}
+    row_pairs = (
+        ("rsi14", row_block.get("rsi14"), (row_context.get("technical") or {}).get("rsi14")),
+        (
+            "ret_20d_pct",
+            row_block.get("ret_20d_pct"),
+            (row_context.get("price") or {}).get("ret_20d_pct"),
+        ),
+        (
+            "dist_high_252_pct",
+            row_block.get("dist_high_252_pct"),
+            (row_context.get("price") or {}).get("dist_high_252_pct"),
+        ),
+    )
+    check(
+        all(_same_number(left, right) for _, left, right in row_pairs),
+        f"screen stock de {stock_row.get('underlying')} = context nas 3 colunas",
+        json.dumps({name: [left, right] for name, left, right in row_pairs}),
+    )
+    check(
+        row_block.get("stock_version") == row_context.get("stock_version")
+        and stock_context.get("as_of_session") == screen_stock.get("as_of_session"),
+        f"screen stock de {stock_row.get('underlying')} na sessão e versão do context",
+        f"{stock_context.get('as_of_session')}/{screen_stock.get('as_of_session')}",
+    )
+
+
+def _same_number(left: Any, right: Any) -> bool:
+    """Dois números iguais na serialização (6 casas) — `None` não é igual a nada."""
+    if isinstance(left, bool) or isinstance(right, bool):
+        return False
+    if not isinstance(left, int | float) or not isinstance(right, int | float):
+        return False
+    return abs(float(left) - float(right)) <= 1e-9
+
+
 def verify_limits_and_banned() -> None:
     """Critérios 6 e 7: listas ≤ 60 e zero vocabulário preditivo."""
     over = [
@@ -419,6 +552,12 @@ async def main_async() -> int:
         health = await call(client, "health", {})
         screen = await call(client, "screen", {"date": SESSION, "max_rows": 20})
         underlying = await call(client, "underlying", {"ticker": TICKER, "date": SESSION})
+        underlying_stock = await call(
+            client, "underlying", {"ticker": TICKER, "sections": "stock"}
+        )
+        screen_stock = await call(
+            client, "screen", {"max_rows": 60, "include_stock": True}
+        )
         context = await call(client, "context", {"ticker": TICKER})
         chain = await call(client, "chain", {"ticker": TICKER, "date": SESSION})
         chain_all = await call(
@@ -474,7 +613,11 @@ async def main_async() -> int:
         http_screen = await http_get(
             http, f"/api/screen?date={SESSION}&max_rows=20"
         )
+        http_screen_stock = await http_get(
+            http, "/api/screen?max_rows=60&include_stock=true"
+        )
         http_underlying = await http_get(http, f"/api/t/{TICKER}?date={SESSION}")
+        http_underlying_stock = await http_get(http, f"/api/t/{TICKER}?sections=stock")
         http_context = await http_get(http, f"/api/t/{TICKER}/context")
         http_position_pages: list[dict[str, Any]] = []
         position_offset = 0
@@ -510,6 +653,59 @@ async def main_async() -> int:
             "MCP = HTTP em todas as páginas de positions",
         )
         check(structure == http_structure, "MCP = HTTP em structure_eval")
+        check(
+            screen_stock == http_screen_stock,
+            "MCP = HTTP em screen include_stock=true",
+        )
+        check(
+            underlying_stock == http_underlying_stock,
+            "MCP = HTTP em underlying sections=stock",
+        )
+
+        stock_row = next(
+            (
+                row
+                for row in (screen_stock.get("data") or {}).get("rows") or []
+                if (row.get("stock") or {}).get("stock_version") is not None
+                and (row.get("stock") or {}).get("rsi14") is not None
+            ),
+            None,
+        )
+        stock_context = await call(
+            client,
+            "context",
+            {"ticker": (stock_row or {}).get("underlying") or TICKER},
+        )
+        verify_stock_block(
+            underlying_stock,
+            context,
+            screen,
+            screen_stock,
+            stock_row,
+            stock_context,
+            health,
+        )
+        stock_only = http_underlying_stock.get("data") or {}
+        section_view = {
+            key: (
+                len(stock_only.get(key) or [])
+                if isinstance(stock_only.get(key), list)
+                else stock_only.get(key) is not None
+            )
+            for key in ("summary", "term", "smile", "history", "stock")
+        }
+        check(
+            section_view
+            == {
+                "summary": False,
+                "term": 0,
+                "smile": 0,
+                "history": 0,
+                "stock": True,
+            },
+            "GET /api/t/PETR4?sections=stock devolve só o bloco stock",
+            json.dumps(section_view),
+        )
 
         verify_screen(screen)
         verify_underlying(underlying)
@@ -598,6 +794,14 @@ async def main_async() -> int:
             and bad_body.get("error", {}).get("code") == "bad_request",
             "max_rows malformado → 400 {error:{code:bad_request}}",
             f"HTTP {bad_parameter.status_code} {json.dumps(bad_body)[:80]}",
+        )
+        bad_sections = await http.get(f"/api/t/{TICKER}?sections=foo")
+        bad_sections_body = bad_sections.json()
+        check(
+            bad_sections.status_code == 400
+            and bad_sections_body.get("error", {}).get("code") == "bad_request",
+            "sections=foo continua 400 bad_request",
+            f"HTTP {bad_sections.status_code} {json.dumps(bad_sections_body)[:80]}",
         )
         missing_route = await http.get("/api/nope")
         missing_body = missing_route.json()

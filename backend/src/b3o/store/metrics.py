@@ -125,8 +125,13 @@ METRICS_TERM_COLUMNS: list[str] = [
 ]
 """Ordem canônica das colunas de `metrics_term` (ADR-055)."""
 
-FORWARD_METHODS: tuple[str, ...] = ("crossing", "ols", "none")
-"""Domínio de `forward_method` (o de `derive.forward`)."""
+FORWARD_METHODS: tuple[str, ...] = ("crossing", "ols", "none", "two_pairs", "carry")
+"""Domínio de `forward_method` (o de `derive.forward` + a escada do pipeline).
+
+`two_pairs` = cruzamento de 2 pares aceito contra o carry da curva (Fase A1);
+`carry` = `S/DF = S·exp(−ln DF)` como último recurso (Fase A3, flag
+`forward_from_carry`).
+"""
 
 SIGNAL_CLASSES: tuple[str, ...] = (
     "premium_rich",

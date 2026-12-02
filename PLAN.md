@@ -59,6 +59,7 @@ Documento de trabalho. A **spec** (`docs/spec.md`) é a fonte da verdade para f�
 | **M5** | "abro o painel no celular, instalado, via HTTPS" |
 | **M6** | "vejo minha posição, o P&L e se a tese se realizou" |
 | **M7** | "seis semanas depois, sei se as minhas decisões acertaram" |
+| **M8** | "sei quanta métrica a sessão tem, de onde veio o forward, quanto custa a estrutura e se as pernas existem — e o motor mede P&L descritivo sem escolher regra" |
 
 ---
 
@@ -947,6 +948,106 @@ contagem do gap no dia nas provas).
 - [x] nenhum texto de tool, campo ou verbete usa vocabulário preditivo (grep por "sinal", "compra", "venda", "alvo", "probabilidade", "caro", "barato" no diff: as 8 ocorrências são avisos que **negam** — “nenhum campo é alvo, probabilidade, nota, ranking ou taxa de acerto”, “sem fração de positivos”, “comparação entre papéis é ranking e fica fora” — mais o “spread de compra e venda” do bid/ask)
 - [x] todo campo novo tem verbete no glossário (37 verbetes no `# Nível 4`); spec §15 e ADR-077…086 escritas; descobertas sobre o dado no `AGENTS.md`
 - [x] revisão independente (F15.17) sem achado aberto de severidade alta — `docs/relatorios/2026-12-01-f15-revisao-2.md` e `…-revisao-3.md`: veredito literal **"SEM ACHADO ABERTO DE SEVERIDADE ALTA"** nas duas rodadas (os 4 altos fechados; os médios 5/6 e os baixos R3/R4/R7/R8/N1–N5 foram corrigidos na retomada 3 — §11.5 do relatório)
+
+## F16 - cobertura, custo e executabilidade (02/12/2026)
+
+**Objetivo:** fazer o produto **medir** o que diz medir — cobertura da sessão, origem do forward,
+custo de execução, liquidez da perna — e entregar o motor de P&L de posição como biblioteca
+descritiva. **Fonte:** `docs/plano-cobertura-e-execucao.md` (contrato original). **Fase F
+(protocolo de hipótese pré-registrada) ficou fora por decisão do dono:** é calendário e amostra
+prospectiva, não código desta rodada. `model_version` sobe **8 → 9** só pela Fase A; as fases
+0/C/D/E não gravam no lake.
+
+### Ordem e dependências (copiada do plano)
+
+| Ordem | Fase | Depende de | Por que nessa posição | Estado |
+|---|---|---|---|---|
+| 1 | **0 — visibilidade** | — | Barata; sem ela o resto é invisível | entregue |
+| 2 | **A — bracket 30d** | 0 | Desbloqueia toda métrica de IV | entregue (modelo 9) |
+| 3 | **B — dados** | — | Independente; OI sustenta DTL e Fase D | parcial |
+| 4 | **C — custo** | — | Independente; pré-requisito de E | entregue |
+| 5 | **D — executabilidade** | B (OI), C | Pré-requisito de E | entregue |
+| 6 | **E — motor** | C, D | O trabalho maior | entregue como biblioteca |
+| 7 | **F — protocolo** | E | Começa em paralelo: é calendário, não código | **fora** (decisão do dono) |
+
+### O que foi entregue
+
+- **Fase 0:** `Health.coverage` dentro do cálculo cacheado do `health` (a chave agora dá `stat` no
+  `raw_cotahist` do ano), `QueryService.coverage(refdate)`, `ScreenBundle`/`ScreenSummary.coverage`
+  e rodapé no `b3o screen`/markdown; piso `IV_ATM_COVERAGE_LOW_PCT = 10,0` e flag de sessão
+  `iv_atm_coverage_low`.
+- **Fase A:** escada do forward do modelo 9 — 3+ pares intacto; exatamente 2 pares com carry a
+  ±2,0 p.p. a.a. (`two_pairs`); 0/1 par (ou 2 rejeitado) por carry da curva (`carry`, `q = 0`);
+  forward de paridade rejeitado continua `null` + `forward_outlier`. A2 não foi necessária.
+- **Fase B:** OI defasado segue `null` + `oi_unavailable` (decisão do dono); `lending`
+  `Nenhum resultado` deixa de ser `bad_data` (`published = False`, dia pendente); IPCA ref. 12/2026
+  corrigido para **2027-01-12** com `valid_until` novo.
+- **Fase C:** `derive/cost.py` puro + config `costs:` com `source`/`as_of`; opção 0,1340% e à vista
+  0,0300% sobre o financeiro; registro incluído; corretagem R$ 0,00 declarada; slippage proxy; ida e
+  volta = 2 travessias; spread cheio; `cost` e `net_*` no `structure_eval`.
+- **Fase D:** bloco `executability` sempre presente; `liquid_only` default `false` vira gate e
+  devolve `no_executable_legs` (HTTP 409); motivo por perna; `n_liquid_series` lido de
+  `metrics_series`; `size_above_volume` é proxy e não bloqueia.
+- **Fase E:** `derive/strategy.py` puro (`strategy_version = 1`): `PositionSpec`/`LegSpec`,
+  `PositionPath`/`LegPath`, `daily_pnl`, `pnl_at_expiry`, `metrics`, `capacity`,
+  `position_vega_brl`, `cost_breakeven_vol_points` e as três baselines canônicas. Sem rota/tool/CLI.
+
+### Aceitação — estado honesto
+
+- [x] **Fase 0 — cobertura visível.** `health` mostra `underlying`/`series`/`raw_series` e a flag;
+  `screen` mostra o rodapé. Medição de aceitação (antes do modelo 9): 01/12 **7/171**,
+  30/11 **57/169**, `is_liquid` **94/11.631**, `raw_series` **11.633**. No lake de hoje (modelo 9) o
+  mesmo campo mostra **46/171** e **111/169** — a diferença é a Fase A, não regressão. Nenhum campo
+  existente mudou de valor por causa da Fase 0.
+- [x] **Fase A — cobertura mediana ≥ 80.** Mediana **31 → 84** papéis; pior sessão **5 → 40**
+  (2025-03-10, 40/150); **0** sessões com ≤ 10 (antes **74**); máximo **127**; por ano 2024 **77**,
+  2025 **84**, 2026 **96**; 2025-12-02 **7 → 58/164**. `no_30d_bracket` continua em **63.469**
+  papel-sessões.
+- [ ] **Fase A — "zero mudança de número" nas sessões que já tinham valor.** **Parcial.** Ficaram
+  idênticos `iv_atm_30d`, `vrp`, rank/percentil, `rr25` e a IV das séries existentes. Mudaram em
+  poucos papéis `ts_slope_30_90` (VALE3 −3,231139 → −2,835436), `forward_30d`/
+  `implied_div_yield_30d` (BBDC4) e `exp_move_1s`/straddle do termo, porque o bracket de 30/90 dias
+  passou a incluir vencimento que ganhou forward; `rr25` de HAPV3 virou `null` (vencimento sem 5
+  strikes na banda). É a regra do plano (fórmula mudou → `model_version` novo + backfill), mas o
+  critério literal "zero mudança" **não** foi cumprido.
+- [x] **Fase B — OI e `days_to_liquidate`.** O OI de **2026-12-01** está publicado (**38.434 séries,
+  3.041.224 bytes**); o `prepare` de 02/12 ingeriu a sessão e `b3o metrics --date 2026-12-01`
+  (7 s) incorporou o OI que chegou depois da métrica: `days_to_liquidate` **171/171** em 01/12
+  (era 0/171) e **169/169** em 30/11, com `iv_atm_30d` inalterado (46/171). 02/12 e 28/11 ainda
+  respondiam `Nenhum resultado` na verificação.
+- [ ] **Fase B — `lending` sem `bad_data` por duas sessões.** **Parcial.** Código corrigido (`published=False`,
+  sem escritor, dia pendente); falta a **segunda** sessão para fechar o critério.
+- [ ] **Fase B — `macro_calendar.stale = false`.** **Não cumprido.** IPCA ref. 12/2026 corrigido
+  para **2027-01-12**, `valid_until = 2027-01-12`, **41 dias**; o limiar é **60 dias**, então
+  `stale = true` permanece. Pendência do dono (esperar o IBGE ou rever o limiar).
+- [x] **Fase C — custo reproduzido à mão.** PETRL44, 100 ações, prêmio R$ 88,00: **R$ 7,32384**
+  (spread R$ 7,00 + tarifas R$ 0,23584 + slippage R$ 0,088), **8,3225%** do prêmio, diferença **0**;
+  `PETRA454` (`bid = 0`) → `null` + `["cost_incomplete","no_book"]`; config ausente → `null` +
+  `cost_not_configured`; só ação → `no_premium`.
+- [x] **Fase D — gate devolve exatamente as líquidas.** PETR4 em 01/12: **6 entre 603**
+  (`PETRA45`, `PETRL436`, `PETRL44`, `PETRL464`, `PETRM427`, `PETRX653`); ITUB4 **340/0** →
+  `no_executable_legs` quando há perna de opção; nenhum caminho devolve perna ilíquida sem
+  `illiquid_leg`.
+- [x] **Fase E — payoff e posição batem campo a campo.** Cinco formas × `structure_eval` com
+  diferença **0.0** em todos os pontos publicados; 100 PETRL44 30/11 → 01/12 bruto R$ 9,00, custos
+  R$ 1,64536 + R$ 3,66192, líquido **R$ 3,69272**; perna sem negócio `mark_stale` (marca 61,00, P&L
+  0); pós-vencimento `settled_at_expiry` (177,00); break-even put caixa **3,5558106272030536 pts** e
+  straddle **6,655181363331618 pts**; baseline ATM K **42,41**, capacidade **9.679,546762589927×**.
+  Varredura de identificadores: zero vocabulário preditivo.
+- [x] **Docs e tipos:** glossário `# Nível 5` (22 verbetes), spec §16–§21 e remissões em §6.2/§6.4,
+  ADR-087…092, este bloco, `AGENTS.md` e tipos do frontend.
+
+### Pendências do dono (não são tarefa de código desta rodada)
+
+1. **Macro `stale`:** aguardar o IBGE publicar fevereiro/2027 ou rever o limiar de 60 dias; a regra
+   atual não muda e não se inventa data.
+2. **`lending` por duas sessões:** o critério só fecha com o segundo ciclo sem `bad_data`.
+3. **Diário/F:** 30 sessões consecutivas com decisão e ≥ 10 previsões avaliadas; a Fase F só começa
+   com pré-registro escrito e commitado antes da execução.
+4. **Reabrir ou não o portão:** o F1b segue **não passou** (ADR-023/024); nada da F16 autoriza
+   reabrir. A decisão é do dono, com ADR nova e amostra fora da amostra.
+
+---
 
 ## Fontes (medidas em 26/11/2026)
 

@@ -10,9 +10,9 @@ Cada entrada tem três partes:
 
 ## Como usar
 
-As métricas estão em **três níveis**. Não tente aprender os três de uma vez: no nível 1 você já consegue ler a tela inteira e decidir se vale olhar. O nível 2 é o que transforma número em contexto. O nível 3 é para quando você já estiver operando e quiser entender por que a estrutura se move.
+As métricas estão em **cinco níveis**. Não tente aprender os cinco de uma vez: no nível 1 você já consegue ler a tela inteira e decidir se vale olhar. O nível 2 é o que transforma número em contexto. O nível 3 é para quando você já estiver operando e quiser entender por que a estrutura se move. Os níveis 4 e 5 são as fichas técnicas do contexto do papel (F15) e da cobertura, custo, executabilidade e motor (F16).
 
-No primeiro acesso, o site mostra só o nível 1. Os outros dois aparecem quando você pedir.
+No primeiro acesso, o site mostra só o nível 1. Os demais aparecem quando você pedir.
 
 ---
 
@@ -833,3 +833,185 @@ Os campos `_pct` são porcento (0–100, não fração), `_brl` são reais por a
 **Erro comum** — "consertar" o dado: o mismatch é informação de auditoria, não erro de cálculo. O ajuste usa a soma declarada (§4.1 da spec) e a divergência fica registrada.
 
 **No painel** — o backfill de 01/12/2026 tem 12.481 `dividend_source_mismatch`, 2 `dividend_suspicious`, 68 `unexplained_gap` e 168.331 `lending_unavailable` (janela), com zero `adjust_late_publication` — nenhum provento do lake foi publicado depois da data ex até hoje.
+
+---
+
+# Nível 5 — cobertura, custo, executabilidade e motor (F16)
+
+Esta parte descreve o que a F16 acrescentou: **quanta métrica a sessão tem**, de onde veio o forward quando a paridade não fecha, **quanto custa** executar uma estrutura, **se as pernas existem para negociar** e **como o motor mede P&L de posição**. Nada aqui produz nota, ranking ou sinal: custo é custo, cobertura é contagem e executabilidade é o marcador de liquidez da §6.9 levado ao lado do financeiro pedido. Os campos `_brl` são reais, `_pct` são porcento (0–100, não fração) e `_pts` são pontos de volatilidade.
+
+## Cobertura da sessão (`coverage`)
+
+**O que é** — o retrato de quantas métricas a sessão realmente tem, no bloco `coverage` do `health` e no rodapé do `screen`: em `underlying`, quantas linhas de `metrics_underlying` existem e quantas têm `iv_atm_30d`, `vrp`, `forward_30d` e `days_to_liquidate`; em `series`, quantas linhas de `metrics_series` existem e quantas têm `is_liquid = true`; e `raw_series`, o número de séries de opção distintas (`070`/`080`) no COTAHIST da sessão. A fração de IV é `100 × iv_atm_30d / underlying.rows`.
+
+**Erro comum** — ler a célula `—` como zero. Cobertura baixa quer dizer que a métrica **não existe** naquela sessão (com o motivo na linha, como `no_30d_bracket` ou `no_forward`), não que o valor seja 0. Também não se compara `underlying.rows` com `raw_series`: o primeiro é linha de papel com métrica, o segundo é série de opção no arquivo — são denominadores diferentes, e `metrics_series.rows` fica no meio dos dois.
+
+**No painel** — em 01/12/2026, antes do modelo 9: `iv_atm_30d` **7/171 (4,09%)**, `is_liquid` **94/11.631 (0,81%)**, `raw_series` **11.633**. No mesmo lake depois do modelo 9: 01/12 **46/171**, 30/11 **111/169**; um ano antes, 02/12/2025 **7/164** com a flag de sessão ligada.
+
+## Cobertura de IV baixa (`iv_atm_coverage_low`)
+
+**O que é** — flag de **sessão** que liga quando `iv_atm_30d` cobre menos de **10%** das linhas de papel (`IV_ATM_COVERAGE_LOW_PCT = 10.0`). Vem junto de `iv_atm_coverage_pct`, o número que disparou a flag, para a sessão não parecer normal quando a métrica central desapareceu.
+
+**Erro comum** — tratar a flag como julgamento de cada papel ou como aviso genérico. Ela não anula campo nenhum e não muda o valor de quem tem IV: só diz que, naquela sessão, a métrica central está escassa. O piso de 10% foi **declarado antes** do modelo 9 e não foi ajustado depois do resultado (P-L); uma sessão do mesmo degrau de calendário continua marcada mesmo com a cobertura tendo subido.
+
+**No painel** — 02/12/2025: **4,3%** e `iv_atm_coverage_low = true`. 01/12/2026 antes do modelo 9: **4,1%** e flag ligada; depois do modelo 9, **26,9%** e flag desligada — mas a sessão de 2025 continua mostrando o penhasco.
+
+## Forward do carry da curva (`forward_from_carry`)
+
+**O que é** — o forward de último recurso da escada do modelo 9: quando o vencimento tem **0 ou 1 par** de paridade utilizável (ou o cruzamento de 2 pares foi rejeitado), o pipeline usa `F = S/DF = S·exp(−ln DF)`, isto é, o carry da curva com **dividendo esperado zero** (`q = 0`). O método gravado é `carry` e a flag é `forward_from_carry`; a IV daquele vencimento passa a estar ancorada em `q = 0`, não na paridade.
+
+**Erro comum** — achar que é um forward "medido no mercado". Não é: não vem de preço de opção, vem da curva da sessão. Também não se troca o sinal do `ln DF`: ele é **negativo** (`ln DF = −ln(1+r)·T`), então o forward sem provento é `S·exp(−ln DF)`, acima do spot; usar `S·exp(ln DF)` daria o desconto e um dividendo implícito de ~2r. E ele **nunca** substitui um forward de paridade que existiu e foi rejeitado pela sanidade de carry: esse fica `null` + `forward_outlier`.
+
+**No painel** — o `metrics_term` do lake tem **566.114** vencimentos com método `carry` de 707.428 (contra 76.716 `crossing`, 17.230 `ols`, 4.550 `two_pairs` e 42.818 `none`). Foi o que levantou a cobertura de 01/12/2026 de 7 para 46 papéis.
+
+## Forward de dois pares (`forward_two_pairs`)
+
+**O que é** — o cruzamento de paridade com **exatamente 2 pares**. Sem o terceiro ponto que denuncia um print velho, o cruzamento só é aceito se o carry que ele implica ficar a **±2,0 p.p. a.a.** do carry da curva (`TWO_PAIR_CARRY_TOL = 0.02`): `|ln(F/S)/T + ln(DF)/T| ≤ 0,02`. Aceito, o método é `two_pairs` e a flag é `forward_two_pairs`; fora disso, o vencimento cai no carry da curva.
+
+**Erro comum** — ler os 2 p.p. como afrouxamento do mínimo de 3 pares do OLS. Não é: o OLS continua exigindo 3, e o 2 p.p. é a **âncora independente** que substitui a corroboração do terceiro par. Também não se aplica a 3+ pares: com 3 ou mais, o caminho é o de sempre (cruzamento/OLS + a trava de carry, ADR-020/066).
+
+**No painel** — **4.550** vencimentos no `metrics_term` com `forward_method = "two_pairs"`. Quando uma das duas pontas do bracket de 30 dias vem desse método, a linha do papel leva `forward_two_pairs` — o consumidor sabe que a IV do papel tem uma âncora de carry, não três pontos de paridade.
+
+## Emolumentos de negociação
+
+**O que é** — a tarifa de negociação da B3, em **% do financeiro da perna** (prêmio da opção, ou valor financeiro da ação). Opções: **0,0370%**; ações/ETF/BDR à vista: **0,00500%**. É cobrada na abertura **e** no encerramento; no custo de ida e volta aparece duas vezes. A alíquota e a procedência ficam em `config.yaml → costs.option|stock` com `source` e `as_of` — sem os dois, a tarifa não é usada.
+
+**Erro comum** — aplicar sobre o strike ou sobre o número de contratos em vez do financeiro da perna (`preço por ação × quantidade de ações`). Preço já é por ação (o `quote_factor` já saiu), então multiplicar de novo pelo fator erra por 100× nas séries de FATCOT 100.
+
+**No painel** — PETRL44, 100 ações a R$ 0,88 (financeiro R$ 88,00): **R$ 0,06512** na ida e volta (`88 × 0,037% × 2`), decomposto como `emolumentos_negociacao_brl`.
+
+## Emolumentos de liquidação
+
+**O que é** — a tarifa de liquidação da B3, também em **% do financeiro**: opções **0,0275%**; à vista **0,02240%** (a B3 chama essa parcela de **CCP**). Entra duas vezes na ida e volta e é publicada separada de negociação e registro.
+
+**Erro comum** — somar liquidação e registro num campo só ou chamar a parcela de "taxa de liquidação financeira" e comparar com a CCP de outro produto. O campo do payload é `emolumentos_liquidacao_brl`, e a tarifa da ação não é a da opção.
+
+**No painel** — PETRL44, financeiro R$ 88,00: **R$ 0,04840** na ida e volta (`88 × 0,0275% × 2`).
+
+## Registro
+
+**O que é** — a tarifa de registro da B3, em **% do financeiro**: opções **0,0695%**; à vista **0,0026%** (a B3 chama essa parcela de **TTA**). É a **maior** das três tarifas de opção: sozinha responde por mais da metade do bloco de emolumentos.
+
+**Erro comum** — omitir o registro por parecer "taxa pequena" ou rateá-lo só numa ponta. Em opção ele é maior que negociação e liquidação somadas: PETRL44 com R$ 88,00 paga **R$ 0,12232** de registro na ida e volta, contra R$ 0,06512 de negociação e R$ 0,04840 de liquidação — **51,9%** das três.
+
+**No painel** — `registro_brl` no `CostBreakdown` e `registro_pct` em `costs.option`; a data de referência da tabela é `as_of` (2026-12-02 nesta versão).
+
+## Corretagem
+
+**O que é** — o valor por **contrato de 100 ações** (`quantity / 100 × valor`), cobrado na abertura e no encerramento. Nesta versão é **R$ 0,00**, uma **premissa declarada** do dono ("corretora sem corretagem por contrato"), não tarifa da B3 e não medição; a procedência fica em `costs.corretagem.source`.
+
+**Erro comum** — tratar o zero como "não existe custo de corretagem no mercado" ou como se fosse tarifa de bolsa. É um parâmetro: trocar por `null` faz o custo inteiro sair `null` + `cost_not_configured`; trocar por um valor real muda o total sem mudar nenhuma fórmula. Também não é por ordem — duas pernas de 100 ações são dois contratos.
+
+**No painel** — `corretagem_brl = R$ 0,00` nas contas de PETRL44 (100 ações) com a config de 02/12/2026; o campo é separado justamente para o dono ver quanto o zero está escondendo.
+
+## Spread como custo
+
+**O que é** — a distância entre `ask` e `bid` cobrada como custo: metade na entrada (comprar no ask), metade na saída (vender no bid), então a ida e volta paga o **spread cheio × quantidade**. Só existe com `bid > 0`, `ask > 0` e `ask > bid`; book de um lado ou cruzado vira `None` + `no_book`.
+
+**Erro comum** — usar o spread em **% do prêmio** para comparar estruturas de tamanhos diferentes, ou tratar o `mid` gravado como se não houvesse spread. O `mid` do painel é o fechamento (ADR-017), não o meio do book; a faixa `mid ∓ spread/2` não coincide com bid/ask em book largo. Spread de um lado só não é spread: é ausência de oferta.
+
+**No painel** — PETRL44, 100 ações em 01/12/2026: spread de **R$ 7,00** na ida e volta (R$ 3,50 por travessia). PETRA454, com `bid = 0`, sai `spread_brl = null` e `total_brl = null` com `no_book` — não um spread inventado.
+
+## Slippage
+
+**O que é** — um **proxy declarado** do custo de andar o book, em % do financeiro da perna: **0,05%** quando o financeiro pedido cabe no volume financeiro da série na sessão, **0,50%** quando não cabe. Não é medição de impacto; a razão entre as duas frações é o que diz quanto a falta de volume encarece. Entra nas duas travessias e é `null` + `volume_missing` sem volume.
+
+**Erro comum** — ler o proxy como impacto estimado, ou como zero quando o pedido cabe. Ele **não é zero nem no caso líquido** — é uma fração pequena — e não modela profundidade de book, só a comparação com o volume do dia.
+
+**No painel** — PETRL44, financeiro R$ 88,00 que cabe no volume: **R$ 0,088** na ida e volta (`88 × 0,05% × 2`); o mesmo pedido acima do volume pagaria `88 × 0,50% × 2 = R$ 0,88`.
+
+## Custo de ida e volta
+
+**O que é** — a soma dos componentes nomeados (`emolumentos_negociacao_brl`, `emolumentos_liquidacao_brl`, `registro_brl`, `corretagem_brl`, `spread_brl`, `slippage_brl`) em **duas travessias**, abertura e encerramento ao mesmo financeiro (premissa declarada, já que o EOD não tem preço de saída). `total_brl` é `2 × one_way_total_brl`; `one_way_total_brl` publica a travessia única. `total_pct_of_premium` usa o prêmio das pernas de **opção** como denominador.
+
+**Erro comum** — cobrar `total_brl` na entrada **e** na saída (seriam quatro travessias), ou ler `null` como zero. O total é `null` sempre que qualquer componente é desconhecido (`cost_incomplete`), e o `total_pct_of_premium` não existe para estrutura só de ação (`no_premium`): o denominador é o prêmio de opção, não o financeiro da ação.
+
+**No painel** — PETRL44, 100 ações, prêmio R$ 88,00: **R$ 7,32384** (spread R$ 7,00 + tarifas R$ 0,23584 + slippage R$ 0,088) = **8,3225%** do prêmio. Na coberta da mesma sessão o total é R$ 15,01024 (entra a perna de ação); no straddle, R$ 49,04144. Exercício e IR não entram.
+
+## P&L líquido
+
+**O que é** — o P&L **bruto menos o custo de ida e volta**, na borda: `net_premium_with_cost_brl = prêmio bruto + total`, `net_max_loss_brl = perda máxima + total`, `net_max_gain_brl = ganho máximo − total` e `net_payoff` = cada ponto do payoff deslocado por `−total`. O `payoff` bruto continua visível ao lado; a estrutura não é recalculada.
+
+**Erro comum** — chamar o payoff bruto de líquido, ou deslocar a curva e também reduzir o prêmio (o custo seria contado duas vezes). Sem `total_brl`, todo `net_*` é `null` — nunca o bruto disfarçado de líquido. E o breakeven líquido se lê no `net_payoff`, não no `breakeven_brl` bruto.
+
+**No painel** — coberta de PETR4 em 01/12/2026, no spot: bruto R$ 88,00, custo R$ 15,01024, líquido **R$ 72,98976**. Straddle: bruto −R$ 146,00, custo R$ 49,04144, líquido **−R$ 195,04144**.
+
+## Flags de custo
+
+**O que é** — `cost_not_configured` (bloco `costs:` ausente/inválido: componentes e total `null`), `no_book` (sem os dois lados do book: spread `null`), `volume_missing` (sem volume da sessão: slippage `null`), `cost_incomplete` (configurado, mas o total não fecha porque book ou volume faltou) e `no_premium` (estrutura só de ação: o total existe, o percentual não tem denominador).
+
+**Erro comum** — tratar `cost_not_configured` como custo zero, `no_book` como spread zero ou `cost_incomplete` como total parcial confiável. As três são **ausência explícita**: o número que falta não é 0, e o total não é a soma do que sobrou.
+
+**No painel** — PETRA454 (bid `0`) em 01/12/2026: `spread_brl = null`, `total_brl = null`, flags `["cost_incomplete", "no_book"]`. Papel só de ação: total calculado, `total_pct_of_premium = null` e `no_premium`.
+
+## Executabilidade
+
+**O que é** — o bloco `executability` que acompanha **todo** `structure_eval`: por perna, `is_liquid` (o marcador §6.9 gravado em `metrics_series`), o `reason` quando a opção está fora da regra, `requested_brl`, `volume_brl` e `size_fits_volume`; no agregado, `all_legs_liquid`, `executable`, `n_liquid_series` e `flags`. `liquid_only` (default `false`) transforma o marcador em **gate**: perna de opção ilíquida vira erro `no_executable_legs` (HTTP 409).
+
+**Erro comum** — ler o bloco como estimativa de impacto ou como bloqueio automático. No default ele só informa; o pedido acima do volume continua executável ao longo de mais sessões. Papel sem série líquida também não bloqueia estrutura só de ação: o gate é da grade de opções.
+
+**No painel** — PETR4 em 01/12/2026 tem **6 séries líquidas entre 603** (`PETRA45`, `PETRL436`, `PETRL44`, `PETRL464`, `PETRM427`, `PETRX653`); o gate aceita exatamente essas. ITUB4 tem 340 séries e **0** líquidas: estrutura com perna de opção responde `no_executable_legs` quando o gate está ligado.
+
+## Tamanho vs volume
+
+**O que é** — `requested_brl = price_brl × quantity` (preço por ação) contra `volume_brl`, o volume financeiro **da série na sessão** (`raw_cotahist.volume / 100`). `size_fits_volume` compara os dois; acima do volume, flag `size_above_volume`. É **proxy de capacidade da sessão**, não impacto estimado.
+
+**Erro comum** — comparar contratos com volume em reais, ou dividir o volume pelo `FATCOT` outra vez. O `volume` do arquivo é financeiro em **centavos** e já tem o `FATCOT` aplicado: vira reais com `/100`, só isso. O preço da perna é por ação; a quantidade é em ações.
+
+**No painel** — PETRX447 em 01/12/2026: financeiro pedido R$ 139,00, volume R$ 1.345.457,00 → **9.679,55×** cabe. `size_above_volume` não bloqueia: sinaliza que o pedido precisa de mais de uma sessão.
+
+## `n_liquid_series`
+
+**O que é** — quantas séries de opção do papel na sessão têm `is_liquid = true` gravado em `metrics_series`, pela mesma regra §6.9 (`trades ≥ 5` em 5 sessões, `spread_pct ≤ 10`, `bid > 0` e `ask > 0`). É a contagem que o gate usa para decidir se o papel tem alguma perna de opção executável.
+
+**Erro comum** — confundir com `n_liquid_strikes` do termo (que conta strikes de um vencimento e usa a série ATM, não a regra §6.9) ou com o número de strikes distintos. A contagem é por **série**: um strike com call e put líquidas conta 2.
+
+**No painel** — PETR4 em 01/12/2026: **6**. ITUB4: **0** em 340 séries. O campo não é recalculado no `structure_eval`: é a leitura da linha da sessão.
+
+## `no_executable_legs`
+
+**O que é** — código de erro (HTTP 409) devolvido quando `liquid_only = true` e a estrutura não passa no gate: alguma perna de **opção** está fora da §6.9, ou o papel tem `n_liquid_series = 0` e a estrutura usa opção. A mensagem diz qual perna e qual motivo; `executability.legs` continua disponível no caminho sem gate.
+
+**Erro comum** — achar que é o mesmo que "papel sem opção". Pode ser uma única perna fora da regra num papel que tem outras líquidas. E o gate é opt-in: sem `liquid_only`, a estrutura é avaliada com a flag `illiquid_leg`, não recusada.
+
+**No painel** — ITUB4, 01/12/2026: 340 séries, 0 líquidas; estrutura com opção e `liquid_only=true` → `no_executable_legs`. Estrutura só de ação do mesmo papel não é bloqueada.
+
+## `size_above_volume`
+
+**O que é** — flag, por perna e no agregado, quando o financeiro pedido passa do volume financeiro da série na sessão. É proxy de capacidade: não é impacto estimado, não é preço de saída e **não bloqueia** a estrutura.
+
+**Erro comum** — ler como "ordem impossível" ou como estimativa de quanto o preço vai andar. Um pedido acima do volume do dia pode ser executado em mais de uma sessão; o que ele não tem é a garantia de caber num pregão.
+
+**No painel** — aparece em `executability.flags` e em `executability.legs[].flags`, sempre com o financeiro pedido e o volume ao lado. É o mesmo conceito da capacidade do motor (volume ÷ financeiro), sem virar impacto.
+
+## P&L de posição
+
+**O que é** — o motor puro de `derive/strategy.py` (`strategy_version = 1`): recebe a posição já resolvida (pernas com ticker, vencimento, lado, quantidade em ações) e a trilha de marcas por sessão montada de `metrics_series`, e devolve marcação diária, P&L no vencimento, métricas e custo em pontos de vol. A posição abre no fechamento da primeira sessão (o dia de entrada vale P&L 0), a marca é o fechamento, e o custo entra como **uma travessia** na entrada e uma na saída (`one_way_total_brl`), nunca o `total_brl` nas duas pontas.
+
+**Erro comum** — ler o histórico de 2024–2026 como confirmação de regra. Ele é **descritivo**: nenhuma regra foi escolhida olhando resultado, e as baselines são posições canônicas incondicionais, não sinais. O resultado medido por fechamento tem resolução de **1,0 ponto de vol** (ADR-018): diferença menor que isso é ruído do dado.
+
+**No painel** — não há rota, tool nem CLI do motor nesta fase: ele é biblioteca pura, provada por script. 100 PETRL44 compradas em 30/11 e marcadas em 01/12: bruto R$ 9,00, custos R$ 1,64536 + R$ 3,66192, líquido **R$ 3,69272** — a conta à mão fecha no último centavo.
+
+## Marcação e `mark_stale`
+
+**O que é** — `metrics_series` só tem linha em sessão **com negócio**: ausência de linha é ausência de fechamento. O motor marca a perna pela **última marca** e levanta `mark_stale`, nunca zero; o spot faz o mesmo com `spot_stale`. Depois do vencimento, a sessão marca pelo **intrínseco** no spot da última sessão ≤ vencimento (`settled_at_expiry`).
+
+**Erro comum** — tratar sessão sem negócio como preço zero (gera perda falsa) ou interpolar um preço que não existe. `mark_stale` também não quer dizer "o preço não mudou": quer dizer "não houve fechamento; esta é a última marca conhecida". No vencimento, carregar o último fechamento em vez do intrínseco manteria valor de tempo de um contrato que não existe mais.
+
+**No painel** — PETRA543 (K 53,19, 15/01/2027) em 30/11/2026: marca **R$ 61,00** (61¢ × 100), P&L bruto **0** e `mark_stale`; em 01/12 volta ao fechamento de 55¢. PETRW439W4, vencida em 27/11: em 30/11 marca o intrínseco **R$ 177,00**, não o último fechamento de R$ 171,00.
+
+## Baseline
+
+**O que é** — a posição **canônica incondicional** de uma família, a mesma em toda sessão do papel: `short_straddle` (vender o straddle ATM), `long_straddle` (comprar o mesmo par) e `covered_call` (100 ações + call ATM vendida). O strike ATM é o de `|Δ|` mais próximo de 0,5, a mesma chave do `_atm_row`; no straddle, o strike onde as duas pernas ficam mais perto de ±0,5. A baseline é o denominador contra o qual uma heurística se compara depois.
+
+**Erro comum** — ler a baseline como regra ou como recomendação, ou comparar uma heurística com a taxa-base errada. Ela não escolhe entrada, não ordena e não pontua; e a ausência de par ATM é `ValueError` (dado ausente), não motivo para escolher outro strike.
+
+**No painel** — PETR4 em 01/12/2026, vencimento 18/12: ATM **K 42,41**, `PETRL447` (Δ 0,486073) + `PETRX447` (Δ −0,513106); as três famílias saem com esse strike. A capacidade do straddle vendido é **9.679,55×**, limitada por `PETRX447`.
+
+## Break-even de custo em vol points
+
+**O que é** — quantos **pontos de volatilidade implícita** o custo de ida e volta consome: `custo / |vega da posição|`, com o vega em R$ por ação por ponto e `qty` em ações. É a distância que a IV precisa andar para o custo ser pago; o sinal do vega não muda a magnitude.
+
+**Erro comum** — comparar com o custo em % do prêmio (são unidades diferentes) ou ler o número como direção. Ele mede distância, não para onde a vol vai. Sem custo, sem vega ou com vega zero, o campo é `null` com `no_cost`, `no_vega` ou `vega_zero` — nunca divisão silenciosa.
+
+**No painel** — PETR4 em 01/12/2026: put caixa custa R$ 12,26864 e o vega da posição é −R$ 3,450307 por ponto → **3,5558 pontos**. Straddle: R$ 49,04144 / R$ 7,368911 → **6,6552 pontos**. A conta à mão bate na última casa.

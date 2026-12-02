@@ -32,6 +32,14 @@ data anterior (é o teste que o G2 vai caçar).
 - **forward só com ≥ 3 pares utilizáveis** e com carry plausível
   (`ln(F/S)/T − r ≤ +6% a.a.`, dividendo até 25% a.a.): senão o vencimento fica
   sem `F`, a série ganha `forward_outlier`/`no_forward` e o ATM não o usa — nunca se "conserta" o F.
+- **escada do forward (Fase A, modelo 9)**: com 3+ pares, o caminho é o de
+  sempre. Com **exatamente 2** pares o cruzamento é tentado, mas só vale se o
+  carry implícito ficar a ≤ `TWO_PAIR_CARRY_TOL` do carry da curva
+  (`forward_method="two_pairs"`). Abaixo disso — e sempre que a paridade não
+  fecha — o vencimento usa o **carry da curva** `F = S/DF = S·exp(−ln DF)`
+  (q = 0), rotulado `forward_method="carry"` + `forward_from_carry`. Um forward
+  de paridade que existiu e foi rejeitado por `_carry_plausible` **não** é
+  substituído pelo carry: vira `forward_outlier` e fica `null`.
 
 **Falha de um papel não derruba a data:** sem taxa, sem forward, sem spot ou
 vencimento vencido viram `None` + flag; só falha estrutural (lake ausente,
@@ -56,11 +64,19 @@ from pathlib import Path
 
 from b3o.config import Config
 from b3o.derive import calendar as b3calendar
-from b3o.derive.atm import ExpiryAtm, atm_by_expiry, atm_interpolate_30d
+from b3o.derive.atm import Atm30d, ExpiryAtm, atm_by_expiry, atm_interpolate_30d
 from b3o.derive.checks import check_chain
 from b3o.derive.conventions import log_df_interp_or_none
 from b3o.derive.corporate_events import dividend_dates, event_factor_series, scale_factors
-from b3o.derive.forward import ParityQuote, forward_by_parity
+from b3o.derive.forward import (
+    FLAG_FROM_CARRY,
+    FLAG_TWO_PAIRS,
+    METHOD_CARRY,
+    METHOD_CROSSING,
+    METHOD_TWO_PAIRS,
+    ParityQuote,
+    forward_by_parity,
+)
 from b3o.derive.realized import OhlcBar, yang_zhang_vol
 from b3o.derive.signal import CLASS_ORDER
 from b3o.derive.skew import DeltaPoint, SkewMetrics, rr25_bfly25
@@ -176,6 +192,29 @@ como saber que a reta é paridade e não dois prints velhos (PETR4 2026-12-23:
 2 pares davam forward de 4372 ¢ contra spot 4267 ¢). Com 2 pares o vencimento
 fica sem forward; o OLS também precisa de 3 na banda (`forward.MIN_OLS_PAIRS`).
 """
+
+TWO_PAIR_CARRY_TOL = 0.02
+"""Desvio máximo (a.a.) entre o carry de um forward de 2 pares e o da curva.
+
+Com 3+ pares, o 3º ponto é a corroboração de que a reta é paridade. Com **2**
+pares essa corroboração não existe, então o âncora independente passa a ser o
+carry da curva: `ln(F/S)/T` do forward tem de ficar a ±2,0 p.p. a.a. de
+`−ln(DF)/T` (o carry com dividendo esperado zero). Fora disso o cruzamento é
+rejeitado e o vencimento cai no forward de carry (Fase A3).
+
+O 2,0 p.p. é **declarado antes da execução**, não calibrado no resultado (P-L).
+É um guarda estreito de propósito: o cruzamento de 2 pontos só entra quando o
+carry que ele implica é praticamente o da curva; qualquer desvio maior pode ser
+dividendo esperado, print velho ou strike torto, e a resposta barata é o carry
+rotulado. Não afrouxar sem medir quantos papéis passariam e com que erro de
+carry (ADR-020/066).
+"""
+
+_ORIGIN_FLAG_BY_METHOD: dict[str, str] = {
+    METHOD_TWO_PAIRS: FLAG_TWO_PAIRS,
+    METHOD_CARRY: FLAG_FROM_CARRY,
+}
+"""Flag que a linha carrega quando o forward daquele vencimento não é cruzamento cheio."""
 
 _RATE_SOURCE_PRIORITY: dict[str, int] = {"b3_reference": 0, "selic_flat": 1}
 """Precedência da curva por sessão: PRE da B3 manda; Selic plana é fallback (ADR-014)."""
@@ -903,10 +942,30 @@ class _Context:
             forward_methods[maturity] = "none"
             pairs = self._parity_chain(group, maturity)
             usable = _usable_pairs(pairs, spot)
+            log_df = log_df_by_maturity[maturity]
+            t_value = t_by_maturity[maturity]
             if len(usable) < MIN_FORWARD_PAIRS:
-                # Cruzamento com 2 pontos é ruído: sem corroboração, sem forward.
-                forwards[maturity] = None
-                forward_flags[maturity] = (FLAG_FORWARD_FEW_PAIRS,)
+                # Escada da Fase A: 2 pares com o carry da curva como âncora; abaixo
+                # disso (ou rejeitado o par de 2) o forward vem do carry da curva.
+                two_pair = forward_by_parity(pairs, spot=spot) if len(usable) == 2 else None
+                if (
+                    two_pair is not None
+                    and two_pair.forward is not None
+                    and two_pair.method == METHOD_CROSSING
+                    and _two_pair_carry_plausible(two_pair.forward, spot, t_value, log_df)
+                ):
+                    forwards[maturity] = two_pair.forward
+                    forward_methods[maturity] = METHOD_TWO_PAIRS
+                    forward_flags[maturity] = tuple(sorted(set(two_pair.flags) | {FLAG_TWO_PAIRS}))
+                    continue
+                carry = _carry_forward(spot, log_df, t_value)
+                if carry is not None:
+                    forwards[maturity] = carry
+                    forward_methods[maturity] = METHOD_CARRY
+                    forward_flags[maturity] = (FLAG_FROM_CARRY,)
+                else:
+                    forwards[maturity] = None
+                    forward_flags[maturity] = (FLAG_FORWARD_FEW_PAIRS,)
                 continue
             estimate = forward_by_parity(pairs, spot=spot)
             forward_value = estimate.forward
@@ -914,13 +973,13 @@ class _Context:
                 forwards[maturity] = None
                 forward_flags[maturity] = tuple(estimate.flags)
                 continue
-            log_df = log_df_by_maturity[maturity]
-            t_value = t_by_maturity[maturity]
             if (
                 log_df is not None
                 and t_value > 0.0
                 and not _carry_plausible(forward_value, spot, t_value, log_df)
             ):
+                # Número medido que a sanidade rejeitou: fica `null` + flag, nunca
+                # substituído pelo carry (Fase A, regra dura).
                 forwards[maturity] = None
                 outlier_maturities.add(maturity)
                 forward_flags[maturity] = (series_mod.FLAG_FORWARD_OUTLIER,)
@@ -959,10 +1018,9 @@ class _Context:
                 spot=spot,
                 t=t_by_maturity[option.maturity],
             )
-            extra = (
-                (series_mod.FLAG_FORWARD_OUTLIER,)
-                if option.maturity in outlier_maturities
-                else ()
+            extra = _maturity_series_flags(
+                forward_methods[option.maturity],
+                option.maturity in outlier_maturities,
             )
             evaluated.append(
                 evaluate_quote(
@@ -1168,6 +1226,7 @@ class _Context:
         if scale_today:
             flags.add(series_mod.FLAG_SCALE_EVENT)
         flags.update(atm.flags)
+        flags.update(_atm_bracket_origin_flags(atm, forward_methods))
         flags.update(skew.flags)
         if slope is None:
             flags.add(FLAG_NO_90D)
@@ -1359,14 +1418,91 @@ def _push_optional(bucket: deque[float], value: object) -> None:
         bucket.append(number)
 
 
+def _carry_forward(spot: float, log_df: float | None, t: float) -> float | None:
+    """Forward pelo carry da curva, com dividendo esperado zero: `F = S/DF`.
+
+    Último recurso da Fase A (A3): não vem de preço de opção, vem da curva da
+    sessão. **`log_df` é `ln DF` e é negativo** (`ln DF = −ln(1+r)·T`, ADR-065),
+    então `DF = exp(log_df)` e o forward sem provento é `S/DF = S·exp(−log_df)`
+    — nunca `S·exp(log_df)`, que daria um "forward" **abaixo** do spot (o
+    desconto, não o carry) e seria rejeitado pela própria `_carry_plausible`
+    (dividendo implícito de ~2r a.a.). `None` sem curva ou com `t <= 0` — nesse
+    caso o motivo do vencimento sem `F` continua `forward_few_pairs`.
+    """
+    if log_df is None or t <= 0.0 or not math.isfinite(spot) or spot <= 0.0:
+        return None
+    value = spot * math.exp(-log_df)
+    if not math.isfinite(value) or value <= 0.0:  # pragma: no cover - guarda de borda
+        return None
+    return value
+
+
+def _two_pair_carry_plausible(
+    forward: float,
+    spot: float,
+    t: float,
+    log_df: float | None,
+) -> bool:
+    """O carry de um forward de 2 pares bate com o da curva em ±`TWO_PAIR_CARRY_TOL`?
+
+    `ln(F/S)/T + ln(DF)/T = 0` quando `F` é exatamente o carry (q = 0); o desvio
+    é o carry implícito menos `r = −ln(DF)/T`. Sem curva, sem `t` ou sem preço o
+    cruzamento de 2 pares não tem âncora e não passa.
+    """
+    if log_df is None or t <= 0.0 or spot <= 0.0 or forward <= 0.0:
+        return False
+    implied = math.log(forward / spot) / t
+    curve = -log_df / t
+    return abs(implied - curve) <= TWO_PAIR_CARRY_TOL
+
+
+def _maturity_series_flags(method: str, outlier: bool) -> tuple[str, ...]:
+    """Flags do vencimento que a série herda: origem do forward e `forward_outlier`.
+
+    `forward_outlier` continua sendo o caso em que o forward de paridade existiu e
+    a sanidade de carry o rejeitou (a série fica sem IV, com o motivo).
+    """
+    flags: list[str] = []
+    if outlier:
+        flags.append(series_mod.FLAG_FORWARD_OUTLIER)
+    origin = _ORIGIN_FLAG_BY_METHOD.get(method)
+    if origin is not None:
+        flags.append(origin)
+    return tuple(flags)
+
+
+def _atm_bracket_origin_flags(
+    atm: Atm30d,
+    methods: Mapping[date, str],
+) -> tuple[str, ...]:
+    """Origem do forward das duas pontas do bracket de 30d do `iv_atm_30d`.
+
+    A IV do papel é ancorada no forward da ponta e da contra-ponta; se alguma
+    delas veio de 2 pares ou do carry, o consumidor precisa saber (a IV do papel
+    está ancorada em q = 0 quando a origem é `carry`). Sem `iv_atm_30d` não há
+    âncora para descrever: a lista sai vazia.
+    """
+    if atm.iv_atm_30d is None:
+        return ()
+    flags: list[str] = []
+    for expiry in (atm.front, atm.back):
+        if expiry is None:
+            continue
+        origin = _ORIGIN_FLAG_BY_METHOD.get(methods.get(expiry.maturity, "none"))
+        if origin is not None and origin not in flags:
+            flags.append(origin)
+    return tuple(flags)
+
+
 def _usable_pairs(pairs: Sequence[ParityQuote], spot: float) -> list[ParityQuote]:
     """Pares que a paridade aceita (mesmo filtro do `forward.py`).
 
     Put `E` (as puts da B3 são todas europeias), estilo conhecido e call
     americana só OTM (`strike > spot`, a mesma referência `F₀` do `forward.py`;
     ADR-070 — até o modelo 7 a americana ITM contava aqui quando não havia
-    provento **futuro** no lake, o que era look-ahead). O cruzamento de 2 pontos
-    só é aceito com **3 pares utilizáveis** na cadeia como corroboração.
+    provento **futuro** no lake, o que era look-ahead). Com **3+** pares o
+    cruzamento é aceito como sempre; com **2** ele só vale com o carry da curva
+    como âncora (`_two_pair_carry_plausible`); abaixo disso vem o carry.
     """
     return [
         pair

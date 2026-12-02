@@ -12,6 +12,17 @@ O POST é o mesmo do `open_interest.py` (`/bdi/table/export/csv`, corpo
 vem **UTF-8 com BOM** e o preâmbulo varia — o header é achado pelo conteúdo
 (`Data;Código IF`), nunca por posição fixa. Janela da fonte: **D-21**; não há
 backfill além dela (2026-09-01 já devolve `Nenhum resultado`).
+
+**Data sem publicação não é `bad_data`** (medido em 02/12/2026): o BDI responde
+200 com o header e uma única linha `Nenhum resultado` para a sessão que ainda não
+foi publicada — a sessão de 02/12 e a de 01/12 antes da publicação, enquanto a de
+01/12 publicada traz 2.979 linhas de posição. O `prepare` roda de madrugada, então
+acertar uma sessão antes de o BDI publicá-la é o caminho normal, não defeito de
+dado: nesse caso `LendingResult.published = False`, zero linha gravada (não se
+chama o escritor, que levantaria `bad_data: nenhuma linha para gravar`) e o dia
+continua pendente para o próximo ciclo — o aluguel de um dia não muda depois de
+publicado. O que **é** `bad_data` é o corpo com header e zero linha **sem** o
+marcador: aí o export mudou.
 """
 
 from __future__ import annotations
@@ -46,7 +57,13 @@ _HINT_NETWORK = (
 
 @dataclass(frozen=True, slots=True)
 class LendingResult:
-    """Resumo de uma coleta de aluguel."""
+    """Resumo de uma coleta de aluguel.
+
+    `published = False` com `errors` vazio é o caminho normal de P-N: a fonte
+    respondeu `Nenhum resultado` para a sessão (ainda não publicada ou fora da
+    janela D-21) e nada foi gravado. `rows = 0` com `published = True` é dado
+    torto e vem acompanhado de `bad_data`.
+    """
 
     refdate: date
     rows: int = 0
@@ -54,6 +71,7 @@ class LendingResult:
     balances: int = 0
     errors: tuple[SourceError, ...] = field(default_factory=tuple)
     path: Path | None = None
+    published: bool = True
 
     @property
     def ok(self) -> bool:
@@ -71,20 +89,38 @@ def fetch_lending(
     errors: list[SourceError] = []
     positions: dict[str, dict[str, object]] = {}
     balances: dict[str, dict[str, object]] = {}
+    #: Alguma tabela respondeu com dado? `False` = as duas responderam
+    #: `Nenhum resultado` (sessão ainda não publicada) — ver docstring do módulo.
+    published = False
 
     try:
         text = _post_table(date_ref, OPEN_POSITION_TABLE, client=client, retry_delays=retry_delays)
+        published = published or not _no_data_marker(text)
         positions = _parse_positions(text, date_ref)
     except SourceFailure as exc:
         errors.append(exc.error)
     try:
         text = _post_table(date_ref, LOAN_BALANCE_TABLE, client=client, retry_delays=retry_delays)
+        published = published or not _no_data_marker(text)
         balances = _parse_balances(text, date_ref)
     except SourceFailure as exc:
         errors.append(exc.error)
 
-    if not positions and not balances and errors:
-        return LendingResult(refdate=date_ref, errors=tuple(errors))
+    if not positions and not balances:
+        if not errors and not published:
+            log.info(
+                "aluguel %s: BDI sem dado publicado (%s) — nada a gravar, "
+                "dia continua pendente",
+                date_ref,
+                NO_DATA_MARKER,
+            )
+            return LendingResult(refdate=date_ref, published=False)
+        if not errors:
+            # Header presente, zero linha de dado e sem o marcador: não é
+            # "ainda não publicou", é export/parse torto. Falha explícita (regra 5),
+            # nunca o `bad_data: nenhuma linha para gravar` genérico do escritor.
+            errors.append(_empty_failure(date_ref))
+        return LendingResult(refdate=date_ref, errors=tuple(errors), published=published)
 
     rows: list[dict[str, object]] = []
     for ticker in sorted(set(positions) | set(balances)):
@@ -186,9 +222,33 @@ def _header_index(lines: list[str]) -> int | None:
     return None
 
 
+def _no_data_marker(text: str) -> bool:
+    """A fonte respondeu que não há dado publicado (marcador nas primeiras linhas).
+
+    Mensagem fixa da B3 ("Nenhum resultado"), independente da tabela: é o que
+    distingue "sessão ainda não publicada" de "export vazio/torto".
+    """
+    return any(NO_DATA_MARKER in line.lower() for line in _lines(text)[:20])
+
+
+def _empty_failure(date_ref: date) -> SourceError:
+    """`bad_data` do corpo com header e zero linha **sem** o marcador."""
+    return SourceError(
+        code="bad_data",
+        message=(
+            f"aluguel {date_ref}: o BDI respondeu com header e zero linha de dado, "
+            f"sem '{NO_DATA_MARKER}'"
+        ),
+        hint=(
+            "o export do BDI entrou vazio ou o layout mudou; confira "
+            "https://arquivos.b3.com.br/bdi/tabelas antes de confiar no arquivo"
+        ),
+    )
+
+
 def _parse_positions(text: str, date_ref: date) -> dict[str, dict[str, object]]:
     lines = _lines(text)
-    if not lines or any(NO_DATA_MARKER in line.lower() for line in lines[:20]):
+    if not lines or _no_data_marker(text):
         return {}
     index = _header_index(lines)
     if index is None:
@@ -227,7 +287,7 @@ def _parse_positions(text: str, date_ref: date) -> dict[str, dict[str, object]]:
 
 def _parse_balances(text: str, date_ref: date) -> dict[str, dict[str, object]]:
     lines = _lines(text)
-    if not lines or any(NO_DATA_MARKER in line.lower() for line in lines[:20]):
+    if not lines or _no_data_marker(text):
         return {}
     index = _header_index(lines)
     if index is None:

@@ -1844,6 +1844,7 @@ def screen(
         model_version=bundle.model_version,
         outside_universe=bundle.outside_universe,
         earnings_coverage_start=bundle.earnings_coverage_start,
+        coverage=bundle.coverage,
     )
     for line in render_screen_summary(
         summary, bundle.rows, max_rows=None if max_rows == 0 else max_rows
@@ -1925,6 +1926,14 @@ def struct(
         bool,
         typer.Option("--scenarios/--no-scenarios", help="grade de cenários (default: sim)"),
     ] = True,
+    liquid_only: Annotated[
+        bool,
+        typer.Option(
+            "--liquid-only/--no-liquid-only",
+            help="gate de liquidez §6.9 (default: só informa; com --liquid-only "
+            "perna de opção ilíquida é erro no_executable_legs)",
+        ),
+    ] = False,
     json_out: Annotated[
         bool, typer.Option("--json", help="imprime o envelope JSON em vez do resumo")
     ] = False,
@@ -1936,6 +1945,10 @@ def struct(
     estrutura especificada, com a sessão e o `model_version`. Usa o **mesmo**
     `payloads.structure_payload` do HTTP/MCP, então o número não divergência
     entre bordas. Data sem sessão e perna inválida saem com erro explícito (exit 1).
+
+    Fase D: o bloco `executability` sai em **todo** resultado (liquidez por perna,
+    motivo quando fora da §6.9, financeiro pedido × volume da sessão — proxy de
+    volume, não impacto estimado). `--liquid-only` transforma o marcador em gate.
     """
     try:
         settings = load_config(config)
@@ -1955,6 +1968,7 @@ def struct(
             "legs": _cli_legs(leg),
             "capital": capital,
             "scenarios": scenarios,
+            "liquid_only": liquid_only,
         }
         result = payloads.structure_payload(service, body)
     except SourceFailure as exc:
@@ -2025,6 +2039,35 @@ def _render_structure(payload: Mapping[str, Any], *, requested: bool = True) -> 
             f"  {item['kind']:<6} {item['ticker']:<10} {item['side']:<5}"
             f" {item['quantity']:>6} × {_fmt_number(item['price_brl'])}"
             f" = {_fmt_brl(item['premium_brl'])}"
+        )
+    execution = data.get("executability")
+    if execution:
+        lines += ["", "executabilidade"]
+        for item in execution.get("legs", []):
+            if item.get("is_liquid"):
+                liquidity = "líquida"
+            else:
+                liquidity = f"ilíquida ({item.get('reason') or 'sem motivo'})"
+            if item.get("size_fits_volume") is None:
+                size = "sem volume na sessão"
+            elif item["size_fits_volume"]:
+                size = "cabe"
+            else:
+                size = "ACIMA do volume"
+            lines.append(
+                f"  {item['kind']:<6} {item['ticker']:<10} {liquidity:<28}"
+                f" pedido {_fmt_brl(item['requested_brl']):>15}"
+                f" · volume {_fmt_brl(item['volume_brl']):>15} · {size}"
+            )
+        verdict = "sim" if execution.get("executable") else "NÃO"
+        lines.append(
+            f"  séries líquidas do papel  {execution.get('n_liquid_series', 0)}"
+            f" · executável: {verdict}"
+            " · proxy de volume da sessão, não impacto estimado"
+        )
+        lines.append(
+            "  flags                    "
+            + (", ".join(execution.get("flags") or []) or "—")
         )
     breakevens = ", ".join(_fmt_brl(value) for value in data["breakeven_brl"])
     band = (

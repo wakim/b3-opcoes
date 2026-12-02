@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import statistics
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
 from typing import TYPE_CHECKING
@@ -80,6 +80,15 @@ class ScreenSummary:
     rv_shock_dates: tuple[tuple[date, int], ...] = ()
     """`(pregão dominante, nº de papéis)` entre os sinalizados, do mais frequente."""
 
+    coverage: Mapping[str, object] | None = None
+    """Cobertura de métrica da sessão (`QueryService.coverage`, Fase 0).
+
+    Carrega os números do rodapé (`iv_atm_30d`, `is_liquid` e as séries do raw)
+    e a flag de sessão `iv_atm_coverage_low`. Vem do **mesmo** cálculo do
+    `health`; o resumo não recalcula nada. `None` quando o serviço não passou o
+    bloco (chamada antiga) — o rodapé então diz que a cobertura é indisponível.
+    """
+
 
 def aggregate(
     rows: Sequence[ScreenRow],
@@ -88,6 +97,7 @@ def aggregate(
     model_version: int,
     outside_universe: Sequence[str] = (),
     earnings_coverage_start: date | None = None,
+    coverage: Mapping[str, object] | None = None,
 ) -> ScreenSummary:
     """Agrega as linhas do painel (puro): contagens por motivo e medianas dos `ok`.
 
@@ -130,6 +140,7 @@ def aggregate(
                 key=lambda item: (-item[1], item[0]),
             )
         ),
+        coverage=coverage,
     )
 
 
@@ -181,6 +192,9 @@ def render_summary(
         f"VRP mediana {_pts(summary.vrp_median)} pts (n={summary.vrp_count}) · "
         f"taxa {_sources(summary.rate_sources)}",
     ]
+    coverage_line = _coverage_line(summary)
+    if coverage_line:
+        lines.append(coverage_line)
     if summary.outside_universe:
         lines.append(
             f"fora do universo com métrica (não entram): {len(summary.outside_universe)} — "
@@ -390,6 +404,8 @@ def render_markdown(summary: ScreenSummary, rows: Sequence[ScreenRow]) -> str:
                     f"- {row.underlying} — {REASON_TEXT.get(reason, reason)}\n"
                 )
         parts.append("\n")
+    parts.append("\n## Cobertura da sessão\n\n")
+    parts.append(_coverage_footer(summary))
     return "".join(parts)
 
 
@@ -533,6 +549,110 @@ def _sources(sources: Sequence[str]) -> str:
 def _escape(value: str) -> str:
     """Escapa o pipe que quebraria a célula da tabela Markdown."""
     return value.replace("|", "\\|")
+
+
+# --------------------------------------------------------------------------- #
+# Cobertura da sessão (Fase 0): os números do rodapé, sem recalcular nada
+# --------------------------------------------------------------------------- #
+
+
+def _coverage_fraction(
+    coverage: Mapping[str, object], item: str, numerator: str
+) -> tuple[int, int] | None:
+    """`(numerador, denominador)` de um item da cobertura, ou `None` com erro."""
+    block = coverage.get(item)
+    if not isinstance(block, Mapping):
+        return None
+    rows = block.get("rows")
+    count = block.get(numerator)
+    if not isinstance(rows, int) or not isinstance(count, int):
+        return None
+    return count, rows
+
+
+def _coverage_error(item: object) -> str:
+    """`erro <code>` de um item que não pôde ser lido (nunca número inventado)."""
+    if isinstance(item, Mapping):
+        error = item.get("error")
+        if isinstance(error, Mapping):
+            code = error.get("code")
+            if isinstance(code, str):
+                return f"erro {code}"
+    return "indisponível"
+
+
+def _coverage_share(fraction: tuple[int, int] | None) -> str:
+    """`7/171 (4,09%)` — numerador, denominador e a fração deles (nada arredondado no dado)."""
+    if fraction is None:
+        return "—"
+    count, rows = fraction
+    pair = f"{_number(float(count), 0)}/{_number(float(rows), 0)}"
+    if rows <= 0:
+        return pair
+    return f"{pair} ({_pct(100.0 * count / rows)})"
+
+
+def _coverage_numbers(coverage: Mapping[str, object]) -> str:
+    """`iv_atm_30d 7/171 (4,09%) · is_liquid 94/11 631 (0,81%) · série no raw 11 633`."""
+    underlying = _coverage_fraction(coverage, "underlying", "iv_atm_30d")
+    series = _coverage_fraction(coverage, "series", "is_liquid")
+    parts = [
+        "iv_atm_30d "
+        + (
+            _coverage_share(underlying)
+            if underlying is not None
+            else _coverage_error(coverage.get("underlying"))
+        ),
+        "is_liquid "
+        + (
+            _coverage_share(series)
+            if series is not None
+            else _coverage_error(coverage.get("series"))
+        ),
+    ]
+    raw = coverage.get("raw_series")
+    if isinstance(raw, int):
+        parts.append(f"séries de opção no raw {_number(float(raw), 0)}")
+    else:
+        parts.append("séries de opção no raw " + _coverage_error(raw))
+    return " · ".join(parts)
+
+
+def _coverage_line(summary: ScreenSummary) -> str:
+    """Linha do terminal com a cobertura da sessão (`""` quando o bloco não veio)."""
+    if not isinstance(summary.coverage, Mapping):
+        return ""
+    line = "cobertura  " + _coverage_numbers(summary.coverage)
+    if summary.coverage.get("iv_atm_coverage_low") is True:
+        line += " · flag iv_atm_coverage_low"
+    return line
+
+
+def _coverage_footer(summary: ScreenSummary) -> str:
+    """Rodapé do relatório: cobertura da sessão e a regra de ausência (Fase 0)."""
+    coverage = summary.coverage
+    missing = (
+        "Métrica ausente é `null` + flag (`no_30d_bracket`, `no_forward`, "
+        "`oi_unavailable`, …), nunca zero: a célula `—` da tabela não é IV de 0%.\n"
+    )
+    if not isinstance(coverage, Mapping):
+        return (
+            "- **Cobertura da sessão:** indisponível nesta execução; o bloco "
+            "`coverage` do `health` traz o código do erro.\n\n" + missing
+        )
+    lines = [
+        f"- **Cobertura da sessão {summary.session.isoformat()}:** "
+        + _coverage_numbers(coverage)
+        + "\n"
+    ]
+    if coverage.get("iv_atm_coverage_low") is True:
+        lines.append(
+            "- **Flag de sessão `iv_atm_coverage_low`:** esta sessão ficou abaixo do "
+            "piso declarado de 10% de cobertura de `iv_atm_30d` "
+            "(`IV_ATM_COVERAGE_LOW_PCT` no serviço de consulta).\n"
+        )
+    lines.append("\n" + missing)
+    return "".join(lines)
 
 
 __all__ = [

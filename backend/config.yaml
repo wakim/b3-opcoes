@@ -25,9 +25,63 @@ log_level: INFO
 # taxa efetiva). Ver ADR-065.
 # v7 (29/11/2026): teto de carry do forward acima da curva +5% → +6% a.a. (medido:
 # o excesso positivo é ruído transitório, sem quebra em 5). Ver ADR-066.
-model_version: 8
+# v8 (30/11/2026): gregas de spot fixo (Δ = N(d1), Γ/Θ/ρ com carry) e
+# american_call_itm por Δ > 0,85 no lugar do ex-dividendo futuro. Ver ADR-070.
+# v9 (02/12/2026): escada do forward (Fase A). Com 2 pares o cruzamento vale se o
+# carry ficar a ±2 p.p. a.a. do carry da curva (forward_method="two_pairs"); sem
+# isso o vencimento usa o carry da curva F = S/DF = S·exp(−ln DF)
+# (forward_method="carry", flag forward_from_carry). Forward de paridade
+# rejeitado por carry continua null.
+model_version: 9
 
 # Fonte do COTAHIST (medido em 22/11/2026 — ver AGENTS.md):
 # o padrão antigo arquivos.b3.com.br/dados/pregao/cotahist/ está morto (404);
 # a URL viva é bvmf.bmfbovespa.com.br/InstDados/SerHist/ e EXIGE User-Agent de browser.
 cotahist_base_url: "https://bvmf.bmfbovespa.com.br/InstDados/SerHist/"
+
+# --------------------------------------------------------------------------- #
+# Custo de execução (Fase C de docs/plano-cobertura-e-execucao.md).
+#
+# Só os emolumentos/liquidação/registro são tarifa da B3 e vêm da tabela oficial
+# (URL + data de acesso em `source`/`as_of` de cada bloco — é o que impede o número
+# de envelhecer em silêncio). Corretagem e slippage NÃO são tarifa de bolsa: são
+# parâmetros declarados, cada um com a procedência escrita.
+#
+# Alíquotas em % do financeiro da perna (0,037 = 0,037%); `quantity` das pernas é
+# em ações, 1 contrato = 100 ações. Bloco ausente ou `null` = custo `null` +
+# `cost_not_configured` (nunca zero).
+# --------------------------------------------------------------------------- #
+costs:
+  # Opções de ações/ETF/BDR — B3, "Tarifas de Ações e Fundos de Investimento →
+  # Opções de Ações", perfil "Pessoas físicas e demais investidores", operação
+  # regular (não day trade), sobre o **prêmio** da opção de cada investidor.
+  option:
+    source: "https://www.b3.com.br/pt_br/produtos-e-servicos/tarifas/listados-a-vista-e-derivativos/renda-variavel/tarifas-de-acoes-e-fundos-de-investimento/opcoes-de-acoes/"
+    as_of: 2026-12-02
+    negociacao_pct: 0.037
+    liquidacao_pct: 0.0275
+    registro_pct: 0.0695
+  # Ações/ETF/BDR à vista (perna de ação do builder) — B3, "… → À vista", tabela de
+  # operação regular, faixa de ADTV de 0 a 3 mi/mês, sobre o valor financeiro.
+  # A B3 chama a liquidação de CCP e o registro de TTA; o mapeamento é este.
+  stock:
+    source: "https://www.b3.com.br/pt_br/produtos-e-servicos/tarifas/listados-a-vista-e-derivativos/renda-variavel/tarifas-de-acoes-e-fundos-de-investimento/a-vista/"
+    as_of: 2026-12-02
+    negociacao_pct: 0.005
+    liquidacao_pct: 0.0224
+    registro_pct: 0.0026
+  # Corretagem por contrato de 100 ações. PREMISSA DECLARADA, não tarifa da B3 e
+  # não medição: 0,00 = "corretora sem corretagem por contrato". Troque pelo valor
+  # da sua nota (ou por `null` para o custo inteiro sair `null` + flag).
+  corretagem:
+    source: "declarado: premissa do dono (corretagem zero); NÃO é tarifa da B3"
+    as_of: 2026-12-02
+    brl_por_contrato: 0.0
+  # Slippage: PROXY, não medição de impacto. Fração do financeiro da perna:
+  # `fit_pct` quando o financeiro pedido cabe no volume financeiro da série na
+  # sessão, `excess_pct` quando não cabe. Não é zero no caso líquido.
+  slippage:
+    source: "declarado: proxy por volume (não medido); ajuste ao seu tamanho"
+    as_of: 2026-12-02
+    fit_pct: 0.05
+    excess_pct: 0.5

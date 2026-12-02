@@ -217,6 +217,8 @@ Paridade `C − P = DF·(F − K)`, apenas quotes **OTM** (call `K > F`, put `K 
 Forward = strike de cruzamento (`C = P`, interpolado). Sem cruzamento na grade → OLS de `(C−P)` contra `K` nos OTM com `|K−F₀|/F₀ ≤ 15%`, `F = K₀ − (C−P)_{K₀}/slope`.
 *Sanidade:* `F` OTM-only vs ITM-only não pode divergir mais de 0,5% do spot com sinal sistemático.
 
+**Escada do forward (F16, modelo 9):** com 3+ pares, vale o caminho acima. Com exatamente 2 pares, o cruzamento só entra se o carry implícito ficar a ±2,0 p.p. a.a. do carry da curva (`two_pairs`); abaixo disso, o vencimento usa o carry da curva (`carry`), rotulado. O forward de paridade rejeitado por `_carry_plausible` **não** é substituído. Ver §17.
+
 ### 6.3 IV e gregas
 Black-76 sobre `(F, K, T, DF, σ)`, inversão por Brent em `[1e-4, 5]`.
 *Sanidade:* recomputar com `r ± 100 bp`; `max|ΔIV| < 0,25`.
@@ -227,6 +229,8 @@ As gregas são de **opção de ação, com spot fixo** (ADR-070, modelo 8): o pr
 Por vencimento: IV no strike `K = F` por interpolação de variância total `w = σ²T` em `log(K/F)`.
 Entre vencimentos: interpolar `w` linearmente em `T`, avaliar em `T = 30/252`.
 *Sanidade:* nenhum salto > 2 vol points em dia de rolagem.
+
+**Escada do forward (F16, modelo 9):** o bracket de 30 dias usa o forward de cada ponta; quando a ponta de trás só fecha por `two_pairs` ou por `carry`, a linha do papel herda a flag correspondente. É o que devolveu cobertura nos degraus de calendário. Ver §17.
 
 ### 6.5 Realizada
 Yang-Zhang sobre OHLC, janelas de 20, 30 e 60 sessões, base 252. Detectar gap overnight compatível com provento e excluir da janela.
@@ -653,3 +657,230 @@ Estágio **9d** do `prepare` (depois do 9b) e comando `b3o stock-metrics` (`--da
 ### 15.13 Números de referência (sessão 2026-11-30, `STOCK_VERSION` 4)
 
 PETR4: `rsi14` 34,217978255121366 · `atr14_pct` 4,293650270262283 · `adx14` 41,676000475840546 · `bb_pct_b` 0,2745405674970411 · `beta_252` 0,47134729677129483 · `skew_252` −0,38306345097282224 · `max_drawdown_252_pct` −32,05428954423593 · `div_yield_ttm_pct` 7,152343007410949. VALE3: `rsi14` 38,12651497060501 · `beta_252` 0,3722727708275046 · `div_ttm_brl` 5,6124929550000004 · `div_yield_ttm_pct` 9,743911380208333. ITUB4: `rsi14` 59,37058720877259 · `beta_252` 1,0641812494165037 · `div_yield_ttm_pct` 7,081181519276184. BOVA11 × IBOV11: `beta_252` 0,9912750926495772. Tabela: 177.004 linhas, 728 sessões, 271 papéis, 269 linhas na última sessão (papel do universo sem negócio no dia não gera barra), `stock_version` 4; `close_adj_brl × close_brl` na prova do atalho: pior 7,1e-15. Flags do backfill da v4: `unexplained_gap=1243`, `window_short=66089`, `warmup_short=22754`, `flat_window=29`, `dividend_source_mismatch=12481`, `lending_unavailable=168331`, `benchmark_missing=100223`.
+
+---
+
+## 16. Cobertura da sessão (F16)
+
+**Problema que fecha:** a queda de `iv_atm_30d` de 57 para 7 papéis não aparecia em lugar nenhum. O `health` não tinha campo de cobertura e a sessão parecia normal.
+
+### 16.1 `QueryService.coverage(refdate)`
+
+Uma leitura por sessão (`refdate = ?`, partição do ano), devolvida no bloco `coverage` do `Health` e em `ScreenBundle`/`ScreenSummary` (rodapé do `b3o screen` e do markdown). Forma:
+
+```text
+coverage = {
+  session: "AAAA-MM-DD",
+  underlying: {rows, iv_atm_30d, vrp, forward_30d, days_to_liquidate} | {error: {code, message, hint}},
+  series:     {rows, is_liquid} | {error: ...},
+  raw_series: <int> | {error: ...},
+  iv_atm_coverage_pct: <float> | null,
+  iv_atm_coverage_low: <bool> | null,
+}
+```
+
+- `underlying` = `count(*)`, `count(iv_atm_30d)`, `count(vrp)`, `count(forward_30d)` e `count(days_to_liquidate)` de `metrics_underlying` na sessão.
+- `series` = `count(*)` e `count(*) FILTER (WHERE is_liquid)` de `metrics_series` na sessão.
+- `raw_series` = `count(DISTINCT ticker) FILTER (WHERE tpmerc IN ('070','080'))` do `raw_cotahist` da sessão — o denominador da grade do dia, **diferente** de `series.rows`.
+- `iv_atm_coverage_pct = 100 × iv_atm_30d / underlying.rows`, sem arredondar no cálculo (a serialização arredonda).
+
+**Falha explícita:** tabela ausente ou sem linha na sessão vira `{"error": ...}` **naquele item**, nunca `0`. `raw_series = 0` só é devolvido quando a sessão **existe** no COTAHIST e nenhuma linha é de opção; sessão ausente é `no_session`. Um item com erro deixa `iv_atm_coverage_pct`/`iv_atm_coverage_low` em `null`, com o código no item.
+
+**Piso declarado:** `IV_ATM_COVERAGE_LOW_PCT = 10.0` (% de linhas de papel com `iv_atm_30d`). `iv_atm_coverage_low = iv_atm_coverage_pct < 10.0`. O piso foi declarado **antes** de o modelo 9 rodar e **não** foi reajustado depois (P-L).
+
+**Cache:** o bloco entra **dentro** do cálculo cacheado do `health`, não é segunda varredura na borda. A chave do cache (`_health_key`) inclui o `stat` do `raw_cotahist` do ano, além dos sidecars de estado e das partições de métrica/curva — sem isso, chegar arquivo novo sem métrica nova devolveria cobertura velha.
+
+### 16.2 Números medidos (02/12/2026)
+
+Antes do modelo 9: 2026-12-01 **7/171 = 4,09%** (`iv_atm_coverage_low = true`), 2025-12-02 **7/164 = 4,27%** (flag `true`); `is_liquid` **94/11.631** e `raw_series` **11.633** em 01/12. Depois do modelo 9: 2026-12-01 **46/171**, 2026-11-30 **111/169**, 2025-12-02 **58/164**. O piso de 10% não foi alterado; a sessão de 2025 continua marcada.
+
+**O que nunca acontece:** cobertura ausente virar zero; `iv_atm_coverage_low` ser lido como julgamento de papel; `underlying.rows` ser comparado com `raw_series` como se fossem o mesmo denominador; a cobertura ser recalculada fora do cache do `health`.
+
+---
+
+## 17. Escada do forward (F16, modelo 9)
+
+`model_version` **8 → 9** (a única mudança de fórmula da F16). O domínio de `forward_method` em `metrics_term` passa a ser `crossing | ols | two_pairs | carry | none`.
+
+### 17.1 Regra, em ordem
+
+1. **3+ pares utilizáveis** — caminho antigo intacto: cruzamento E/E (com o guarda de DF implícito `[0,5; 1,5]`) e, sem cruzamento, OLS com `MIN_OLS_PAIRS = 3`; o resultado passa por `_carry_plausible` (ADR-020/066). Forward de paridade rejeitado por carry → `null` + `forward_outlier`.
+2. **Exatamente 2 pares** — o cruzamento é tentado, mas só vale se o carry que ele implica ficar a **±`TWO_PAIR_CARRY_TOL = 0,02`** (2,0 p.p. a.a.) do carry da curva:
+
+   ```text
+   implied = ln(F / S) / t
+   curve   = −ln(DF) / t          # r contínuo da curva, dividendo zero
+   |implied − curve| ≤ 0,02       # a.a.
+   ```
+
+   Aceito: `forward_method = "two_pairs"`, flag `forward_two_pairs`. Sem curva, sem `t` ou preço inválido, o teste falha e o passo 3 decide.
+3. **0 ou 1 par, ou 2 rejeitado** — carry da curva, com dividendo esperado **zero**:
+
+   ```text
+   F = S / DF = S · exp(−ln DF)
+   forward_method = "carry"        flag forward_from_carry
+   ```
+
+   `log_df` é **negativo**; `F > S` é o esperado. Sem curva ou `t ≤ 0`, o vencimento continua `null` + `forward_few_pairs`.
+
+**Regra dura:** um forward de paridade que **existiu** e foi rejeitado por `_carry_plausible` **não** é substituído pelo carry — vira `null` + `forward_outlier`. A escada só preenche o vazio de **falta de par**, nunca "conserta" um número medido que a sanidade recusou.
+
+### 17.2 Propagação e bracket de 30d
+
+A `SeriesRow` herda `forward_two_pairs`/`forward_from_carry` do vencimento (`_maturity_series_flags`), e a linha do papel herda a origem das **duas pontas** do bracket de `iv_atm_30d` (`_atm_bracket_origin_flags`) — se qualquer ponta veio de carry, a IV do papel está ancorada em `q = 0` e a flag diz isso. Sem `iv_atm_30d`, não há âncora para descrever e a lista sai vazia.
+
+**A2 não foi necessária:** `atm_interpolate_30d` já usava o vizinho válido mais próximo; o que faltava era o forward da ponta, não a escolha do vencimento.
+
+### 17.3 O que mudou (restatements honestos)
+
+Backfill integral: **729 sessões, 545,5 s**, tudo `model_version = 9`. `metrics_term` **707.428** linhas por método: `carry` **566.114**, `crossing` **76.716**, `none` **42.818**, `ols` **17.230**, `two_pairs` **4.550**. `metrics_series` **7.850.808** linhas, **5.931.470** com IV; `no_30d_bracket` continua em **63.469** papel-sessões.
+
+Cobertura de `iv_atm_30d`: mediana de papéis **31 → 84** (piso acordado ≥ 80), pior sessão **5 → 40** (2025-03-10, 40/150), **zero** sessões com ≤ 10 (antes 74), máximo **127**. Por ano: 2024 mediana **77**, 2025 **84**, 2026 **96**. O degrau de calendário de 2025-12-02 subiu **7 → 58/164**.
+
+Ficaram **idênticos**: `iv_atm_30d`, `vrp`, rank/percentil, `rr25` e a IV das séries existentes. Mudaram em **poucos papéis**, porque o bracket de 30/90 dias passou a incluir vencimento que ganhou forward: `ts_slope_30_90` (VALE3 −3,231139 → −2,835436), `forward_30d`/`implied_div_yield_30d` (BBDC4), `exp_move_1s` e o straddle do termo; `rr25` de HAPV3 virou `null` porque `skew_maturity = atm.front` passou a apontar para vencimento sem 5 strikes na banda. Isso é coberto pela regra do `model_version`: fórmula mudou → versão nova + backfill, sem misturar modelos.
+
+**O que nunca acontece:** IV extrapolada (`iv_extrapolated` segue bloqueando); carry com dividendo diferente de zero; 2 pares aceitos sem a âncora de carry; forward de paridade rejeitado trocado por carry; `model_version` misturado no rank.
+
+---
+
+## 18. Dados da sessão (F16)
+
+### 18.1 OI (open interest)
+
+O BDI publica com atraso de publicação, não em D-1 garantido. Medido em 02/12/2026: o OI de **2026-12-01 já estava publicado** (38.434 séries, 3.041.224 bytes) — o `prepare` de 01/12 às 22:42 rodou antes da publicação. As sessões de **02/12** e **28/11** respondiam `Nenhum resultado` no momento da verificação.
+
+**Decisão (dono):** OI defasado continua `null` + `oi_unavailable`. **Não** se usa a última data disponível: não existe `oi_lag_sessions`, e `days_to_liquidate` não atravessa sessão. O `health` diz a última data do OI em `oi_available_dates`; a ausência é explícita.
+
+**Ordem importa:** o OI pode publicar **depois** do `metrics` da noite. Medido em 02/12/2026: `days_to_liquidate` ficou **0/171 em 01/12** e **169/169 em 30/11** logo após o backfill, porque a métrica de 01/12 foi calculada antes de o OI entrar. Um único `b3o metrics --date 2026-12-01` (7 s) trouxe **171/171**, com `iv_atm_30d` inalterado (46/171): o incremental do `prepare` só calcula sessões **posteriores** à última com métrica, então a sessão que já existe precisa do `--date`; isso não é OI inexistente.
+
+### 18.2 `lending` (aluguel)
+
+`Nenhum resultado` **não é `bad_data`**. A fonte devolve 200 com header e uma linha `Nenhum resultado` tanto para sessão ainda não publicada quanto para fora da janela D-21. Nesse caso `LendingResult.published = False`, **nada é gravado**, o dia fica pendente e o `prepare` seguinte tenta de novo.
+
+O que **é** `bad_data` é o corpo com header e zero linha de dado **sem** o marcador — aí o export/parse mudou. A distinção está em `_no_data_marker` (primeiras 20 linhas, case-insensitive), não em posição fixa de header.
+
+**Critério de aceitação pendente:** duas sessões seguidas sem `bad_data` de `lending`. Na medição de 02/12/2026 havia uma sessão; falta a segunda.
+
+### 18.3 `macro_calendar`
+
+A data do IPCA de referência **12/2026** foi corrigida de 2027-01-14 para **2027-01-12**, lida em 02/12/2026 na página oficial do IBGE (calendário de divulgações do IPCA; a página geral do portal listava só até 11/12/2026). `valid_until` passou a **2027-01-12**; de 02/12/2026 até lá são **41 dias**.
+
+O `stale` é `(valid_until − hoje).days < 60` (recalculado fora do cache, porque depende do relógio) e continua **`true`**: 41 < 60. O limiar de 60 dias não é atingível sem uma data oficial de fevereiro/2027, que o IBGE ainda não publica. **Pendência do dono:** esperar a publicação ou rever o limiar; a regra não muda até a decisão.
+
+**O que nunca acontece:** data de calendário inventada ou inferida; `Nenhum resultado` tratado como dado torto; OI de outra sessão usado como se fosse a atual; zero silencioso no lugar de `null` + flag.
+
+---
+
+## 19. Custo de execução (F16)
+
+### 19.1 Módulo e config
+
+`backend/src/b3o/derive/cost.py` é **puro** (sem I/O, sem DuckDB, sem numpy): `round_trip_cost(legs, config) -> CostBreakdown`. A tabela vem de `config.yaml → costs:` (`CostConfig`/`FeeRates`), validada em `config.py`; `source` e `as_of` são **obrigatórios** para a tarifa ser usada. Sem o bloco, a config vazia devolve `total_brl = null` + `cost_not_configured` — nunca zero. `load_cost_config` lê só o bloco para a API; YAML torto vira `bad_config`, não custo zero.
+
+Convenções de entrada (`CostInput`): `price_brl` **por ação** em R$ (opção: `mid` gravado ÷ `quote_factor`; ação: fechamento); `quantity` em **ações**; `volume_brl` é o volume **financeiro da série na sessão** (`raw.volume / 100`); `quote_factor` é informativo porque o preço já é por ação. `quantity <= 0`, `kind`/`side` inválido e preço não finito são `ValueError` (erro de forma, não dado ausente).
+
+### 19.2 Componentes e fórmulas
+
+| Componente | Base | Opção | Ação/ETF/BDR |
+|---|---|---:|---:|
+| `emolumentos_negociacao_brl` | financeiro da perna | 0,0370% | 0,00500% |
+| `emolumentos_liquidacao_brl` | financeiro da perna | 0,0275% | 0,02240% (CCP) |
+| `registro_brl` | financeiro da perna | 0,0695% | 0,0026% (TTA) |
+| `corretagem_brl` | `quantity / 100 × R$` | R$ 0,00 (premissa) | R$ 0,00 (premissa) |
+| `spread_brl` | `(ask − bid) × quantity` | book dos dois lados | book dos dois lados |
+| `slippage_brl` | financeiro da perna | 0,05% (cabe) / 0,50% (não cabe) | idem |
+
+- **Financeiro da perna** = `price_brl × quantity`; `notional_brl` no `LegCost` mostra a conta. `quote_factor` **não** entra de novo.
+- **Ida e volta = 2 travessias** (`ROUND_TRIP_CROSSINGS = 2`): emolumentos, corretagem e slippage duas vezes; spread **cheio** × quantidade (metade na entrada, metade na saída). `one_way_total_brl` publica a travessia única. Premissa declarada: encerramento ao mesmo financeiro da abertura (não há preço de saída no EOD).
+- **Spread:** só com `bid > 0`, `ask > 0` e `ask > bid`; senão `None` + `no_book` (book de um lado ou cruzado não tem metade de spread).
+- **Slippage:** proxy declarado, não medição de impacto; `notional <= volume_brl` → `fit_pct`, senão `excess_pct`; volume ausente → `None` + `volume_missing`. Não é zero no caso líquido.
+- **Total:** `total_brl = 2 × one_way_total_brl`; é `None` quando **qualquer** componente é desconhecido (`cost_incomplete`), nunca a soma parcial. `total_pct_of_premium = 100 × total / premium_brl`, com `premium_brl = Σ |preço × quantidade|` das pernas de **opção**; estrutura só de ação tem `no_premium`.
+- `config` viaja no breakdown (`cost.config`) com `source`/`as_of` de cada componente — número sem procedência envelhece em silêncio.
+
+### 19.3 Onde aparece
+
+`structure_eval` devolve `cost` e os líquidos derivados na borda: `net_premium_with_cost_brl` (bruto + total), `net_max_loss_brl` (perda + total), `net_max_gain_brl` (ganho − total) e `net_payoff` (cada ponto do payoff − total). O `payoff` bruto continua visível. Sem `total_brl`, todo `net_*` é `null`. O CLI `b3o struct` e a tool `structure_eval` herdam o mesmo payload.
+
+### 19.4 Prova (PETR4, 01/12/2026)
+
+PETRL44, 100 ações, prêmio R$ 88,00: **R$ 7,32384** = spread **R$ 7,00** + tarifas **R$ 0,23584** (0,06512 + 0,04840 + 0,12232) + slippage **R$ 0,088**; **8,3225%** do prêmio; conta à mão campo a campo com diferença **0**. PETRA454 (`bid = 0`): `spread_brl = null`, `total_brl = null`, flags `["cost_incomplete", "no_book"]`. Estrutura só de ação: total calculado, percentual `null` + `no_premium`. Config ausente: `total = null` + `cost_not_configured`.
+
+**O que nunca acontece:** custo estimado sem tabela; spread de um lado virando metade do book; slippage apresentado como impacto medido; total parcial publicado como total; `null` virando zero; exercício e IR cobrados (fora do escopo).
+
+---
+
+## 20. Executabilidade (F16)
+
+O bloco `executability` acompanha **todo** `structure_eval` e o `POST /api/structure`/tool/CLI. Forma:
+
+```text
+executability = {
+  all_legs_liquid: bool,
+  executable: bool,
+  n_liquid_series: int,
+  legs: [{ticker, kind, is_liquid, reason, quantity_requested,
+          requested_brl, volume_brl, size_fits_volume, flags}],
+  flags: [ ... ],
+}
+```
+
+- `is_liquid` é o marcador **gravado** da série (§6.9, `metrics_series`): o `structure_eval` não recalcula a regra. A perna de ação é sempre `is_liquid = true` (o que se mede nela é o volume).
+- `n_liquid_series` = número de séries de opção do papel na sessão com `is_liquid` verdadeiro. É a mesma verdade que o `chain`/`screen` leem; não é `n_liquid_strikes` do termo.
+- `requested_brl = price_brl × quantity`; `volume_brl = raw.volume / 100`; `size_fits_volume = requested_brl <= volume_brl` (`None` sem volume).
+- `executable = all_legs_liquid and not (tem opção and n_liquid_series == 0)`.
+- `reason` só existe na perna de opção fora da regra, na ordem: `strike_zero`, `not_in_session`, `few_trades_5d`, `no_book`, `wide_spread`, `no_trade_today`, `illiquid_unknown`. Ele **explica** a flag já gravada (`no_trade_5d`, `one_sided`, `wide_spread`); não refaz o limiar de spread nem a janela de 5 negócios.
+
+**Gate `liquid_only`** (default **`false`**, campo do corpo do `POST /api/structure` e parâmetro da tool/CLI): quando `true`, perna de opção fora da §6.9 ou papel com `n_liquid_series = 0` e estrutura com opção → `SourceFailure code="no_executable_legs"`, **HTTP 409**. Papel sem série líquida **só bloqueia quando há perna de opção**: estrutura só de ação do mesmo papel continua executável. Com o gate desligado, a estrutura é avaliada com `illiquid_leg` e o bloco informa.
+
+**`size_above_volume`** é flag por perna e no agregado; **não bloqueia** (proxy de volume da sessão, não impacto estimado). `volume_missing` acompanha quando a sessão não traz volume para o ticker.
+
+**Prova (01/12/2026):** PETR4 tem **6 séries líquidas entre 603** (`PETRA45`, `PETRL436`, `PETRL44`, `PETRL464`, `PETRM427`, `PETRX653`); o gate aceita exatamente essas. ITUB4 tem **340 séries / 0 líquidas** → `no_executable_legs` quando há perna de opção.
+
+**O que nunca acontece:** estrutura com perna ilíquida sem `illiquid_leg`; gate ligado por default; `size_above_volume` bloqueando; papel sem série líquida bloqueando estrutura só de ação; lista vazia sem motivo.
+
+---
+
+## 21. Motor de estratégia (F16)
+
+`backend/src/b3o/derive/strategy.py` é **puro** e **não grava nada**: `strategy_version = 1` é a versão da matemática on-demand (como `structure_version`), nunca entra no `model_version`. Nesta fase não há rota HTTP, tool MCP nem CLI do motor: ele é biblioteca provada por `scripts/f16_strategy_proof.py`.
+
+### 21.1 Entrada e trilha
+
+- `LegSpec(ticker, kind, side, qty, quote_factor, maturity, style, option_side, strike_brl)`; `qty` em **ações**, 1 contrato = 100 é só rótulo (nada é multiplicado por 100).
+- `PositionSpec(legs, underlying, session, label)`: todas as opções no **mesmo vencimento**; ticker repetido é `ValueError` (duas pernas da mesma série se anulariam).
+- `PositionPath(sessions, spot_brl, legs)`: sessões estritamente crescentes, `spot_brl` do papel por sessão e uma `LegPath` por **opção** (a perna de ação é marcada pelo spot, uma fonte de preço só). `LegPoint(close_brl, iv_pct, delta, t)`; `close_brl = None` = não negociou.
+
+### 21.2 Marcação e P&L
+
+- `daily_pnl(spec, path, cost_entry_brl=None, cost_exit_brl=None, hedge_delta=False)` → `PnlPath` com `PnlRow` por sessão: `mark_brl = Σ sign×qty×marca`, `gross_pnl_brl` = variação da marca (+ P&L do hedge), `cost_brl` (entrada na 1ª, saída na última), `net_pnl_brl = gross − cost`, `delta`, `hedge_shares`, `hedge_pnl_brl`, `flags`.
+- O dia de entrada vale **0** por construção (posição aberta no fechamento). `cost_missing` deixa `net_pnl_brl = null`; custo de saída sem entrada é `ValueError` (meia travessia não descreve a ida e volta); sem `cost_exit_brl`, a saída custa o mesmo que a entrada (premissa declarada).
+- **Perna sem negócio:** última marca + `mark_stale` (nunca zero, nunca salto); spot ausente → `spot_stale`. Sessão depois do vencimento marca pelo **intrínseco** no spot da última sessão ≤ vencimento (`settled_at_expiry`; `settlement_spot_stale` se esse spot veio de marca velha).
+- **Hedge de delta opcional:** `shares = −Σ sign×qty×Δ` (ação com Δ = 1), rebalanceado no fechamento; `hedge_mode = "delta_zero_cost"` e `hedge_cost_brl = 0.0` **declarados** (não há tabela de futuro na Fase C). Δ ausente numa sessão não rebalanceia e levanta `hedge_delta_missing`.
+- **Vencimento:** `pnl_at_expiry(spec, path, spot_brl=None)` = `valor_terminal(s) − prêmio_líquido`, na **mesma ordem de pernas** de `derive/structure.py` — por isso a comparação com o `payoff` do `structure_eval` fecha em `0.0`, não em `1e-12`. `expiry_reached = False` → `before_expiry`.
+
+### 21.3 Métricas e capacidade
+
+`metrics(trades, capital_brl=None)` → `PnlMetrics`:
+
+- **Sharpe** = média/desvio-padrão **amostral** (`n−1`) da série diária líquida concatenada × `√252`; dias com líquido desconhecido ficam fora e levantam `net_incomplete`.
+- **Drawdown** = pior recuo da curva de P&L líquido acumulado (R$, começa em 0); `max_drawdown_pct` só com `capital_brl` (senão `null`, nunca zero).
+- **P5** = 5º percentil (interpolação linear) do P&L líquido **por trade**; **hit rate** = fração de trades com líquido > 0 (empate não conta); **turnover** = Σ financeiro bruto de entrada; **capacidade** = menor `volume / financeiro` entre os trades.
+- Amostra curta é declarada: `sample_short` com menos de 5 trades ou 20 dias; `no_trades` para lista vazia; `sharpe_unavailable`, `zero_variance`, `p5_unavailable`, `turnover_unavailable`, `capacity_unavailable` conforme o insumo.
+
+`capacity(spec, prices_brl, volumes_brl)` → `Capacity(ratio, limiting_ticker, legs, flags)`: `ratio = volume_brl / (preço × qty)` por perna, limitado pela menor; proxy declarado, não impacto. Volume ausente → `None` + `volume_missing`.
+
+`position_vega_brl(spec, vega_by_ticker)` = `Σ sign×qty×vega` (ação = 0; vega ausente numa opção → `None`). `cost_breakeven_vol_points(cost_brl, vega_brl, qty=1)` = `custo / |vega × qty|`, em **pontos de vol**; custo/vega ausente ou vega zero → `null` + `no_cost`/`no_vega`/`vega_zero`.
+
+### 21.4 Baselines canônicas
+
+`BASELINE_FAMILIES = ("covered_call", "long_straddle", "short_straddle")` (ordem alfabética, nunca por atratividade). `atm_leg`/`atm_straddle` usam a mesma chave do `_atm_row` (`|Δ|` mais perto de 0,5, desempate pelo strike perto do forward/spot); o straddle exige call e put no **mesmo strike** e minimiza `max(|Δc − ½|, |Δp + ½|)`. Sem par completo → `ValueError`. A baseline é a posição **incondicional** da família: não escolhe entrada, não ordena e não pontua. `BASELINES` mapeia família → construtor.
+
+### 21.5 Prova e limites (01/12/2026)
+
+Sessão PETR4 01/12, spot 41,79, forward 18/12 42,18222222222223; cinco formas (coberta, put caixa, trava de alta, trava de baixa, straddle) comparadas ponto a ponto com `structure.evaluate`: **todos os pontos publicados com diferença `0.0`** (43/43, 43/43, 44/44, 44/44, 44/44 pontos; breakevens com resíduo ≤ 4,55e-13, que é o float da raiz). Os números de 19/11 do AGENTS reproduzem (coberta 4.109,00 / 41,09 / 4.109 / 207; put caixa −72 / 40,19 / 4.019 / 72).
+
+Posição estática: 100 PETRL44 de 30/11 (0,79) a 01/12 (0,88) → bruto **9,00**, custos **1,64536 + 3,66192**, líquido **3,69272** (mão = motor). Perna sem negócio: PETRA543 em 30/11 marca 61,00 com `mark_stale` e P&L 0. Pós-vencimento: PETRW439W4 em 30/11 marca o intrínseco 177,00 com `settled_at_expiry`. Break-even: put caixa **3,5558106272030536 pts**, straddle **6,655181363331618 pts**. Baseline ATM de 01/12: K **42,41** (`PETRL447`/`PETRX447`), capacidade do straddle vendido **9.679,546762589927×**. Painel de 3 trades: `sample_short`, `cost_missing`, `net_incomplete`, `capacity_unavailable` — amostra declarada, nenhum número inventado.
+
+**Resolução:** 1 ¢ de inconsistência entre call e put custa ~0,21 ponto de vol no ATM de 20 dias (ADR-018); por isso `VOL_RESOLUTION_PTS = 1.0`: resultado medido por fechamento tem resolução de **1 ponto de vol**, e isso precisa ser dito junto do número.
+
+**Uso do histórico:** 2024–2026 só para **validação descritiva**. Nenhuma regra foi escolhida olhando resultado; não há nota, ranking, score, sugestão, `signal_class` nem probabilidade. Reabrir hipótese exige ADR e amostra fora da amostra (ADR-023/024).

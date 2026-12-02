@@ -620,6 +620,11 @@ async def main_async() -> int:
             "net_premium_high_brl",
             "net_premium_brl",
             "premium_brl",
+            # Fase C (custo): o denominador do percentual é o prêmio de opção e a
+            # flag diz "sem prêmio" — nome de campo, não vocabulário predicativo.
+            "net_premium_with_cost_brl",
+            "total_pct_of_premium",
+            "no_premium",
         ):
             text_all = text_all.replace(field, "campo")
         check(

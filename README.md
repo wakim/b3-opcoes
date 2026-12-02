@@ -138,7 +138,7 @@ B3_MCP_ALLOWED_HOSTS=desktop-vlp5tqv.tail5745cb.ts.net,desktop-vlp5tqv.tail5745c
 ```powershell
 pwsh scripts/https-cert.ps1
 podman compose up -d app
-tailscale serve --bg --https=8443 https+insecure://127.0.0.1:8083
+tailscale serve --bg --https=8443 http://127.0.0.1:8083
 # URL: https://desktop-vlp5tqv.tail5745cb.ts.net:8443
 ```
 

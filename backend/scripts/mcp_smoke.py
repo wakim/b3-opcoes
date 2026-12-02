@@ -6,11 +6,11 @@ contra o servidor `app` no ar. O que ele prova, com saída colada:
 1. `tools/list` traz `health`, `screen`, `underlying`, `chain`, `series`, `events`,
    `positions`, `structure_eval` e `context` (F15), cada uma com "Use quando" e
    "Não use para" e sem vocabulário preditivo;
-2. `screen` de 19/11 devolve 289/163/126, IV mediana 31,404 e VRP −32,511
-   (n=32, modelo 8 — EGIE3/ENEV3/HAPV3/TAEE11 perdem o forward do 2º vencimento
-   pelo mínimo de pares, ADR-070; 31,112/−32,511 n=36 no modelo 7; n=34 no 6,
+2. `screen` de 19/11 devolve 289/163/126, IV mediana 34,915 e VRP −42,398
+   (n=83, modelo 9 — a escada do forward da F16 subiu a cobertura; 31,404/−32,511
+   n=32 no modelo 8, 31,112/−32,511 n=36 no modelo 7; n=34 no 6,
    31,146/−32,477 n=36 no modelo 5 e 31,43/−30,66 n=35 no modelo 2 — conferidas
-   no Parquet em 29/11/2026), com no máximo 60
+   no Parquet em 29/11/2026 e re-medidas em 02/12/2026), com no máximo 60
    linhas e `truncated` coerente;
 3. `underlying PETR4` traz spot 42,67, IV 31,40 (modelo 6 em diante; 31,43 até o 5),
    88/782 séries, 25 vencimentos;
@@ -188,8 +188,9 @@ def verify_context(body: dict[str, Any], health: dict[str, Any]) -> None:
         json.dumps(meta),
     )
     check(
-        body.get("as_of_session") is not None and body.get("model_version") == 8,
-        "context envelope com as_of_session e model_version 8",
+        body.get("as_of_session") is not None
+        and body.get("model_version") == (health.get("data") or {}).get("model_version"),
+        "context envelope com as_of_session e model_version do health",
         f"{body.get('as_of_session')}/{body.get('model_version')}",
     )
 
@@ -206,13 +207,13 @@ def verify_screen(body: dict[str, Any]) -> None:
         json.dumps(summary["by_reason"]),
     )
     check(
-        abs(summary["iv_median"] - 31.404339) < 0.01 and summary["iv_count"] == 32,
-        "screen IV mediana 31,404 (n=32, modelo 8)",
+        abs(summary["iv_median"] - 34.914575) < 0.01 and summary["iv_count"] == 83,
+        "screen IV mediana 34,915 (n=83, modelo 9)",
         f"{summary['iv_median']} n={summary['iv_count']}",
     )
     check(
-        abs(summary["vrp_median"] + 32.510636) < 0.01 and summary["vrp_count"] == 32,
-        "screen VRP mediana −32,511 (n=32, modelo 8)",
+        abs(summary["vrp_median"] + 42.397561) < 0.01 and summary["vrp_count"] == 83,
+        "screen VRP mediana −42,398 (n=83, modelo 9)",
         f"{summary['vrp_median']} n={summary['vrp_count']}",
     )
     check(
@@ -484,6 +485,10 @@ def verify_limits_and_banned() -> None:
         "net_premium_high_brl",
         "net_premium_brl",
         "premium_brl",
+        # Fase C (custo): mesmo precedente dos nomes acima — campo do contrato.
+        "net_premium_with_cost_brl",
+        "total_pct_of_premium",
+        "no_premium",
     ):
         text = text.replace(field, "campo")
     hits = sorted(set(BANNED.findall(text)))

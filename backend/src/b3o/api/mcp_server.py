@@ -93,8 +93,11 @@ TOOL_STRUCTURE = (
     "(spot × IV × dias). Use quando já tiver as pernas (opções e ação, quantidade em ações) "
     "e quiser os números daquela estrutura na sessão. Não use para escolher, comparar ou "
     "ordenar estruturas: a tool só avalia a que você deu, sem sugestão e sem probabilidade. "
-    "Para ver strikes e vencimentos antes de montar as pernas, use `chain`. Antes de "
-    "comentar exposição já existente, consulte `positions`."
+    "O bloco `executability` mostra, por perna, o marcador de liquidez (§6.9), o motivo "
+    "quando fora da regra e o financeiro pedido contra o volume da sessão (proxy de volume, "
+    "não impacto estimado); `liquid_only=true` recusa perna de opção ilíquida com "
+    "`no_executable_legs`. Para ver strikes e vencimentos antes de montar as pernas, use "
+    "`chain`. Antes de comentar exposição já existente, consulte `positions`."
 )
 TOOL_CONTEXT = (
     "Contexto descritivo de um papel numa sessão EOD: preço ajustado por proventos, "
@@ -251,6 +254,7 @@ def structure_eval(
     date: str | None = None,
     capital: float | None = None,
     scenarios: bool = True,
+    liquid_only: bool = False,
 ) -> dict[str, Any]:
     """Avalia a estrutura dada (payoff, breakevens, capital, gregas e cenários)."""
     body = {
@@ -259,6 +263,7 @@ def structure_eval(
         "date": date,
         "capital": capital,
         "scenarios": scenarios,
+        "liquid_only": liquid_only,
     }
     return _safe(lambda: payloads.structure_payload(get_service(), body))
 

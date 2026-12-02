@@ -46,6 +46,9 @@ _STATUS_BY_CODE = {
     "position_closed": 409,
     "position_id_conflict": 409,
     "decision_id_conflict": 409,
+    # Fase D: a estrutura pedida não passa no gate de liquidez (§6.9) — conflito
+    # entre o pedido e o que a sessão permite executar, não erro interno.
+    "no_executable_legs": 409,
     "method_not_allowed": 405,
     "frontend_missing": 503,
     "glossary_missing": 503,

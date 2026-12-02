@@ -11,7 +11,7 @@ campo preditivo é exposto (`signal_class` não é lido).
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from datetime import date
 from typing import Any
 
@@ -76,6 +76,7 @@ def screen_payload(
         model_version=bundle.model_version,
         outside_universe=bundle.outside_universe,
         earnings_coverage_start=bundle.earnings_coverage_start,
+        coverage=bundle.coverage,
     )
     page = bundle.rows[start:start + limit]
     rows = [jsonable(row) for row in page]
@@ -106,6 +107,7 @@ def screen_payload(
                 {"date": day.isoformat(), "count": count}
                 for day, count in summary.rv_shock_dates
             ],
+            "coverage": summary.coverage,
         },
         "rows": rows,
     }
@@ -642,8 +644,31 @@ def prices_payload(
     return payload
 
 
-STRUCTURE_KEYS = frozenset({"underlying", "date", "legs", "capital", "scenarios"})
-"""Campos aceitos no corpo do `POST /api/structure` (contrato onda-j §2)."""
+STRUCTURE_KEYS = frozenset(
+    {"underlying", "date", "legs", "capital", "scenarios", "liquid_only"}
+)
+"""Campos aceitos no corpo do `POST /api/structure` (contrato onda-j §2 + Fase D)."""
+
+
+def _net(value: float | None, total: float | None, *, sign: int) -> float | None:
+    """Bruto ± custo de ida e volta; `None` quando qualquer um dos dois falta.
+
+    `sign=+1` para o que o custo **aumenta** (prêmio pago, perda máxima) e `-1`
+    para o que ele **reduz** (ganho máximo). Sem `total`, devolve `None`: um número
+    líquido sem custo seria o bruto disfarçado (contrato da Fase C).
+    """
+    if value is None or total is None:
+        return None
+    return value + sign * total
+
+
+def _net_payoff(points: Iterable[Any], total: float | None) -> list[dict[str, float]] | None:
+    """Payoff deslocado por `−total`, ponto a ponto (o custo sai inteiro do P&L)."""
+    if total is None:
+        return None
+    return [
+        {"spot_brl": point.spot_brl, "pnl_brl": point.pnl_brl - total} for point in points
+    ]
 
 
 def structure_payload(
@@ -657,6 +682,21 @@ def structure_payload(
 
     Forma do corpo (contrato §2): `{underlying?, date?, legs, capital?, scenarios?}`;
     campo desconhecido é `bad_request` (não se ignora parâmetro em silêncio).
+
+    Fase C: `data.cost` é o custo de **ida e volta** (`derive/cost.py`) com os
+    componentes nomeados (`emolumentos_negociacao_brl`, `emolumentos_liquidacao_brl`,
+    `registro_brl`, `corretagem_brl`, `spread_brl`, `slippage_brl`), `total_brl` e
+    `total_pct_of_premium`, com `configured`/`flags`/`legs` e a tabela usada em
+    `cost.config` (fonte + `as_of` de cada componente). `data.payoff` continua
+    **bruto**; `data.net_payoff`, `net_premium_with_cost_brl`, `net_max_loss_brl` e
+    `net_max_gain_brl` são bruto − `total_brl` (`None` quando não há total).
+
+    Fase D: `data.executability` acompanha **toda** resposta — por perna o marcador
+    `is_liquid` (§6.9 gravado), o motivo quando fora da regra, o financeiro pedido e
+    o volume da sessão (`proxy de volume, não impacto estimado`); no agregado
+    `all_legs_liquid`, `executable`, `n_liquid_series` e `flags`. `liquid_only`
+    (default `false`) torna o marcador um **gate**: perna de opção ilíquida ou papel
+    sem série líquida vira erro `no_executable_legs` com `code/message/hint`.
     """
     if not isinstance(body, Mapping):
         raise request_error(
@@ -687,14 +727,26 @@ def structure_payload(
             f"scenarios inválido ({scenarios!r})",
             "scenarios é booleano (true/false); omitido vale true",
         )
+    liquid_only = body.get("liquid_only", False)
+    if not isinstance(liquid_only, bool):
+        raise request_error(
+            f"liquid_only inválido ({liquid_only!r})",
+            "liquid_only é booleano (true/false); omitido vale false (só informa)",
+        )
     detail = service.structure_eval(
         body.get("legs"),
         underlying=underlying,
         date=_as_date(raw_date),
         capital=body.get("capital"),
         scenarios=scenarios,
+        liquid_only=liquid_only,
     )
     result = detail.result
+    # Custo de ida e volta (Fase C): o payoff de `result` é **bruto** e continua
+    # visível; `net_*` é bruto − `cost.total_brl`, calculado sem arredondar (a borda
+    # arredonda 6 casas no `jsonable`). Sem total (não configurado / sem book / sem
+    # volume), todo `net_*` é `None` — nunca o bruto disfarçado de líquido.
+    total = None if detail.cost is None else detail.cost.total_brl
     data = {
         "underlying": detail.underlying,
         "structure_version": result.structure_version,
@@ -717,6 +769,12 @@ def structure_payload(
         "gamma": result.gamma,
         "theta_brl": result.theta_brl,
         "vega_brl": result.vega_brl,
+        "cost": detail.cost,
+        "executability": detail.executability,
+        "net_premium_with_cost_brl": _net(result.net_premium_brl, total, sign=1),
+        "net_max_loss_brl": _net(result.max_loss_brl, total, sign=1),
+        "net_max_gain_brl": _net(result.max_gain_brl, total, sign=-1),
+        "net_payoff": _net_payoff(result.payoff, total),
         "payoff": [jsonable(point) for point in result.payoff],
         "scenarios": (
             None

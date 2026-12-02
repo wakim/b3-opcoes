@@ -49,10 +49,12 @@ from pathlib import Path
 import duckdb
 import yaml
 
+from b3o.config import load_cost_config
 from b3o.derive.adjust import CashEvent, ScaleEvent, adjust_bars
 from b3o.derive.calendar import business_days, trading_sessions
 from b3o.derive.conventions import SESSIONS_PER_YEAR, log_df_interp_or_none
 from b3o.derive.corporate_events import dividend_dates, event_factor_series, scale_factors
+from b3o.derive.cost import CostBreakdown, CostConfig, CostInput, round_trip_cost
 from b3o.derive.dist import implied_div_pv
 from b3o.derive.dividends import declared_ahead, dividend_ttm, projected
 from b3o.derive.iv_site import iv_site
@@ -111,6 +113,25 @@ PREPARE_STATE_VERSION = 1
 
 _HINT_DATA_DIR = "confira B3_DATA_DIR (no container é /data) e se o lake já rodou b3o prepare"
 _HINT_PREPARE = "rode `b3o prepare` para popular o lake antes de consultar"
+
+IV_ATM_COVERAGE_LOW_PCT = 10.0
+"""Piso declarado da cobertura de `iv_atm_30d` por sessão (Fase 0 do plano de cobertura).
+
+**Antes da Fase A (modelo 8, medido em 02/12/2026 nas 729 sessões de 2024–2026):**
+`iv_atm_30d` tinha mínimo 5, mediana 31 e máximo 78 papéis por sessão; **74
+sessões tinham ≤ 10 papéis** com IV. O penhasco era **7/171 = 4,1 %**
+(2026-12-01) contra **57/169 = 33,7 %** no pregão anterior (2026-11-30).
+O piso de **10 %** foi declarado sobre essa medição — acima do penhasco com folga
+e abaixo da mediana histórica (~18 %) — e **não foi reajustado** depois.
+
+**Depois do modelo 9 (backfill integral, 545 s):** mediana **84**, mínimo **40**
+(2025-03-10, 40/150), máximo 127, **zero** sessões com ≤ 10; 01/12 **46/171 =
+26,9 %**, 30/11 **111/169 = 65,7 %**, 2025-12-02 **58/164 = 35,4 %**. Nenhuma
+sessão histórica aciona a flag hoje; ela continua como guarda para o degrau do
+calendário, e quantas sessões caem abaixo é **consequência** da medição, não
+critério (P-L).
+"""
+
 _POSITION_KEYS = frozenset(
     {"client_position_id", "underlying", "date", "notes", "capital_limit_brl", "legs", "prediction"}
 )
@@ -692,6 +713,17 @@ class Health:
     expected_last_session: str | None = None
     """Última sessão exigível hoje (estritamente antes de hoje, calendário B3)."""
 
+    coverage: object = None
+    """Cobertura de métrica da **última sessão** (Fase 0): `QueryService.coverage`.
+
+    `underlying` (`metrics_underlying`: linhas e quantas têm `iv_atm_30d`, `vrp`,
+    `forward_30d`, `days_to_liquidate`), `series` (`metrics_series`: linhas e
+    `is_liquid`) e `raw_series` (séries distintas de opção no `raw_cotahist`).
+    Item sem tabela/linha na sessão vira `{"error": …}`, nunca zero; a flag de
+    sessão `iv_atm_coverage_low` compara `iv_atm_30d / rows` com
+    `IV_ATM_COVERAGE_LOW_PCT` e anda junto com `iv_atm_coverage_pct`.
+    """
+
     f15: object = None
     """Bloco da F15 (contexto do papel): `metrics_stock`, proventos, aluguel, PTAX
     e agenda macro (contrato §7). `macro_calendar.stale` é recalculado fora do
@@ -715,6 +747,7 @@ class Health:
             "oi_unavailable": self.oi_unavailable,
             "earnings_coverage": self.earnings_coverage,
             "universe": self.universe,
+            "coverage": self.coverage,
             "unexplained_gap": self.unexplained_gap,
             "last_error": self.last_error,
             "rss_peak_mib": self.rss_peak_mib,
@@ -998,6 +1031,13 @@ class ScreenBundle:
     rows: list[ScreenRow]
     outside_universe: list[str]
     earnings_coverage_start: date | None = None
+    coverage: dict[str, object] | None = None
+    """Cobertura de métrica da sessão (`QueryService.coverage`) — o rodapé do relatório.
+
+    É a **mesma** leitura do `health` (uma consulta por tabela, filtrada pela
+    sessão), não uma segunda varredura: o resumo do `screen` e o bloco `coverage`
+    do `health` não podem discordar.
+    """
 
 
 @dataclass(frozen=True, slots=True)
@@ -1047,7 +1087,7 @@ class TermRow:
     atm_side: str | None
     forward_brl: float | None
     forward_method: str
-    """`crossing` | `ols` | `none` (o que a paridade conseguiu)."""
+    """`crossing` | `ols` | `two_pairs` | `carry` | `none` (o que produziu o forward)."""
     exp_move_1s: float | None
     """Fração do spot (0,06 = 6%)."""
     n_strikes: int
@@ -1565,6 +1605,59 @@ class StructureLegInput:
 
 
 @dataclass(frozen=True, slots=True)
+class LegExecutability:
+    """Executabilidade de **uma** perna resolvida (Fase D) — informativo, não impacto.
+
+    `is_liquid` é o marcador gravado da série (§6.9, `metrics_series`): a perna de
+    ação é sempre `True` (o gate é da grade de opções; o que se mede nela é o
+    volume). `reason` só existe quando a perna de opção está fora da regra e diz
+    **qual** critério falhou (`strike_zero`, `not_in_session`, `few_trades_5d`,
+    `no_book`, `wide_spread`, `no_trade_today`); `None` na perna líquida.
+
+    `requested_brl` é o financeiro pedido (`price_brl × quantity`, preço já por
+    ação) e `volume_brl` o volume financeiro **da série na sessão**
+    (`raw_cotahist.volume / 100`). `size_fits_volume` compara os dois — é **proxy
+    de capacidade da sessão, não impacto estimado**: um pedido acima do volume
+    negociado no dia não é ordem impossível, é ordem que exige mais de um dia.
+    `None` quando a sessão não traz volume para o ticker (`volume_missing`).
+    """
+
+    ticker: str
+    kind: str
+    """`option` | `stock`."""
+
+    is_liquid: bool
+    reason: str | None
+    quantity_requested: int
+    requested_brl: float
+    volume_brl: float | None
+    size_fits_volume: bool | None
+    flags: list[str]
+
+
+@dataclass(frozen=True, slots=True)
+class Executability:
+    """Bloco `executability` do `structure_eval` (Fase D) — sempre presente.
+
+    `all_legs_liquid` é `all(leg.is_liquid)` das pernas **resolvidas** e é a mesma
+    verdade que a flag `illiquid_leg` de `StructureResult` (uma perna, um lugar).
+    `executable` é o veredito do **gate de liquidez**: todas as pernas líquidas e,
+    quando a estrutura tem opção, o papel com ao menos uma série líquida na sessão
+    (`n_liquid_series > 0`). Estrutura só de ação não depende da grade de opções.
+
+    `size_above_volume` **não** bloqueia (`proxy de volume, não impacto estimado`):
+    pedido maior que o volume do dia continua executável ao longo de mais sessões.
+    """
+
+    all_legs_liquid: bool
+    executable: bool
+    n_liquid_series: int
+    """Séries do papel com `is_liquid` gravado na sessão (filtro `refdate`)."""
+    legs: list[LegExecutability]
+    flags: list[str]
+
+
+@dataclass(frozen=True, slots=True)
 class StructureEval:
     """Resultado do `structure_eval` + a sessão e o modelo que o produziram (F4.2).
 
@@ -1572,6 +1665,15 @@ class StructureEval:
     (perna ilíquida, cenários indisponíveis e o motivo, `capital_over`) sem virar
     número novo. `model_version` é o das tabelas derivadas — `structure_version`
     viaja dentro de `result` e nunca entra nele (contrato §0.6).
+
+    `cost` é o custo de **ida e volta** da estrutura (Fase C, `derive/cost.py`):
+    componentes separados + `total_brl`, sempre presente como objeto — quando a
+    tabela não está configurada ou falta book/volume, os componentes são `None`
+    com a flag e o total é `None` (nunca zero silencioso). O payoff de `result`
+    continua **bruto**; o líquido é `pnl − cost.total_brl` (na borda).
+
+    `executability` é o bloco da Fase D (gate de liquidez por perna + proxy de
+    volume): sempre presente no resultado, inclusive quando a estrutura passa.
     """
 
     underlying: str
@@ -1579,6 +1681,8 @@ class StructureEval:
     model_version: int
     result: StructureResult
     notes: list[str]
+    executability: Executability
+    cost: CostBreakdown | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -2373,6 +2477,7 @@ class QueryService:
             rows=rows,
             outside_universe=sorted(set(metrics) - set(universe)),
             earnings_coverage_start=earnings_coverage_start,
+            coverage=self.coverage(session),
         )
 
     def search_tickers(self, q: str = "", max_rows: int | None = None) -> TickerSearch:
@@ -3769,6 +3874,7 @@ class QueryService:
         date: date | None = None,
         capital: float | None = None,
         scenarios: bool = True,
+        liquid_only: bool = False,
     ) -> StructureEval:
         """Avalia **a estrutura dada** (contrato onda-j §2/§4) — descritivo.
 
@@ -3792,7 +3898,24 @@ class QueryService:
         Erros: `bad_legs`/`bad_request` (forma), `no_session`, `ticker_not_found`,
         `metrics_missing`, `expiry_not_found`, `underlying_mismatch`,
         `maturity_mismatch` — sempre `SourceFailure` com dica útil.
+
+        Fase D: o bloco `executability` acompanha **todo** resultado — por perna o
+        marcador `is_liquid` (§6.9, gravado), o motivo quando fora da regra e o
+        proxy de volume (financeiro pedido × volume da sessão; **não** é impacto
+        estimado). `liquid_only=True` transforma o marcador em **gate**: perna de
+        opção ilíquida (ou papel sem nenhuma série líquida) vira erro
+        `no_executable_legs`, nunca uma estrutura sem aviso. O default `False`
+        mantém o contrato antigo (estrutura sai com `illiquid_leg`).
         """
+        if not isinstance(liquid_only, bool):
+            raise SourceFailure(
+                SourceError(
+                    code="bad_request",
+                    message=f"liquid_only inválido ({liquid_only!r}): esperado booleano",
+                    hint="use liquid_only=true para exigir séries líquidas (§6.9) "
+                    "ou omita para avaliar a estrutura com o marcador",
+                )
+            )
         parsed = _parse_structure_legs(legs)
         capital_brl = _parse_structure_capital(capital)
         if date is not None and not isinstance(date, dt.date):
@@ -3984,13 +4107,113 @@ class QueryService:
             capital_brl=capital_brl,
             scenarios=scenarios,
         )
+        # Book/volume da sessão lido **uma vez** (Fase C e Fase D usam o mesmo):
+        # nada de segunda leitura por ticker e nada reconstituído de `qty × avg`.
+        books = self._session_books(session, [leg.ticker for leg in structure_legs])
+        executability = _structure_executability(
+            structure_legs,
+            books=books,
+            rows=by_ticker,
+            n_liquid_series=sum(1 for row in rows if row.is_liquid),
+        )
+        if liquid_only:
+            _require_executable_legs(paper, session, executability)
+        cost_config, cost_problem = _cost_config()
+        cost = round_trip_cost(
+            self._structure_cost_legs(structure_legs, books),
+            cost_config,
+        )
         return StructureEval(
             underlying=paper,
             as_of_session=session,
             model_version=self.derived_model_version() or MODEL_VERSION,
             result=result,
-            notes=_structure_notes(result),
+            notes=(
+                _structure_notes(result)
+                + _cost_notes(cost, cost_problem)
+                + _executability_notes(executability)
+            ),
+            executability=executability,
+            cost=cost,
         )
+
+    def _structure_cost_legs(
+        self, legs: Sequence[StructureLeg], books: Mapping[str, _StructureBook]
+    ) -> list[CostInput]:
+        """Pernas resolvidas → `CostInput` (preço da sessão + book + volume de cada uma).
+
+        O volume financeiro vem do `raw_cotahist` **da sessão**, filtrado por
+        `refdate` e pelo punhado de tickers da estrutura (`_session_books`) — nunca
+        reconstituído a partir de `qty × avg` (o `volume` do arquivo é a fonte da
+        verdade, com o `FATCOT` já aplicado; AGENTS). Sem linha ou sem oferta, o
+        campo desce `None` e a flag do custo (`volume_missing`/`no_book`) aparece no
+        `CostBreakdown`; nada é inferido. O `books` é o mesmo objeto que a Fase D
+        usa — uma leitura por estrutura.
+        """
+        inputs: list[CostInput] = []
+        for leg in legs:
+            book = books.get(leg.ticker)
+            inputs.append(
+                CostInput(
+                    ticker=leg.ticker,
+                    side=leg.side,
+                    quantity=leg.quantity,
+                    kind=leg.kind,
+                    price_brl=leg.price_brl,
+                    bid_brl=None if book is None else book.bid_brl,
+                    ask_brl=None if book is None else book.ask_brl,
+                    volume_brl=None if book is None else book.volume_brl,
+                    quote_factor=1 if book is None else book.quote_factor,
+                )
+            )
+        return inputs
+
+    def _session_books(
+        self, session: date, tickers: Sequence[str]
+    ) -> dict[str, _StructureBook]:
+        """Book de fechamento + volume financeiro de cada ticker na sessão (1 query).
+
+        Lê o `raw_cotahist` do ano **filtrado por `refdate`** e pelos tickers da
+        estrutura — não varre o ano. Repete a regra do `_chain_rows`: linha de maior
+        volume por ticker, `best_bid`/`best_ask` `<= 0` viram `None` (ausência de
+        oferta, não preço zero) e o preço por ação divide pelo `quote_factor`.
+        `volume` do arquivo é financeiro em centavos → `volume_brl = volume / 100`.
+        `trades` é a contagem do dia (informativa: a regra §6.9 já está gravada em
+        `metrics_series`; aqui ela só explica o motivo da perna fora da regra).
+        """
+        wanted = sorted({ticker for ticker in tickers if ticker})
+        if not wanted:
+            return {}
+        paths = self._partitions(session.year)
+        if not paths:
+            return {}
+        marks = ", ".join("?" for _ in wanted)
+        rows = self._fetch(
+            "SELECT ticker, best_bid, best_ask, volume, quote_factor, trades,"
+            "       row_number() OVER (PARTITION BY ticker ORDER BY volume DESC) AS rn"
+            " FROM read_parquet(?)"
+            f" WHERE refdate = ? AND ticker IN ({marks})"
+            "   AND tpmerc IN ('010', '020', '070', '080')",
+            paths,
+            session,
+            *wanted,
+        )
+        books: dict[str, _StructureBook] = {}
+        for row in rows:
+            if int(row[6]) != 1:
+                continue
+            factor = int(row[4]) if row[4] else 1
+            bid = None if row[1] is None or int(row[1]) <= 0 else float(row[1]) / factor / 100.0
+            ask = None if row[2] is None or int(row[2]) <= 0 else float(row[2]) / factor / 100.0
+            volume = None if row[3] is None else float(row[3]) / 100.0
+            books[str(row[0])] = _StructureBook(
+                bid_brl=bid,
+                ask_brl=ask,
+                volume_brl=volume,
+                quote_factor=factor,
+                trades=None if row[5] is None else int(row[5]),
+            )
+        return books
 
     # --------------------------- diário (F7) ----------------------------- #
 
@@ -5495,6 +5718,123 @@ class QueryService:
 
     # ------------------------------ health ------------------------------ #
 
+    def coverage(self, refdate: date) -> dict[str, object]:
+        """Cobertura de métrica de **uma sessão** (Fase 0): numerador e denominador.
+
+        Três itens, cada um lido só na sessão (`refdate = ?`, partição do ano):
+
+        - `underlying` — linhas de `metrics_underlying` e quantas têm
+          `iv_atm_30d`, `vrp`, `forward_30d` e `days_to_liquidate`;
+        - `series` — linhas de `metrics_series` e quantas têm `is_liquid`;
+        - `raw_series` — séries distintas de opção (`tpmerc in ('070','080')`) no
+          `raw_cotahist` da sessão: o denominador da grade do dia.
+
+        Tabela ausente **ou sem linha na sessão** vira `{"error": {code, message,
+        hint}}` **naquele item**: sessão sem `metrics_underlying` não é "nenhum
+        papel com IV" (zero silencioso). `iv_atm_coverage_pct` é
+        `100 × iv_atm_30d / underlying.rows` sem arredondar (a serialização
+        arredonda) e `iv_atm_coverage_low` compara com
+        `IV_ATM_COVERAGE_LOW_PCT`; sem denominador os dois são `None` e o erro
+        está no item `underlying`.
+        """
+        try:
+            counts = self._coverage_underlying(refdate)
+        except SourceFailure as exc:
+            counts = None
+            underlying: object = _error_item(exc)
+        else:
+            underlying = dict(counts)
+        try:
+            series: object = self._coverage_series(refdate)
+        except SourceFailure as exc:
+            series = _error_item(exc)
+        try:
+            raw_series: object = self._coverage_raw_series(refdate)
+        except SourceFailure as exc:
+            raw_series = _error_item(exc)
+        pct: float | None = None
+        low: bool | None = None
+        if counts is not None:
+            pct = 100.0 * counts["iv_atm_30d"] / counts["rows"]
+            low = pct < IV_ATM_COVERAGE_LOW_PCT
+        return {
+            "session": refdate.isoformat(),
+            "underlying": underlying,
+            "series": series,
+            "raw_series": raw_series,
+            "iv_atm_coverage_pct": pct,
+            "iv_atm_coverage_low": low,
+        }
+
+    def _coverage_underlying(self, refdate: date) -> dict[str, int]:
+        """Contagens de `metrics_underlying` na sessão; ausência é `SourceFailure`."""
+        table = "metrics_underlying"
+        paths = self._partitions_for(table, refdate.year)
+        if not paths:
+            raise _coverage_missing_failure(refdate, table)
+        rows = self._fetch(
+            "SELECT count(*), count(iv_atm_30d), count(vrp), count(forward_30d), "
+            "count(days_to_liquidate) FROM read_parquet(?) WHERE refdate = ?",
+            paths,
+            refdate,
+        )
+        total, iv, vrp, forward, dtl = (int(value) for value in rows[0])
+        if total == 0:
+            raise _coverage_missing_failure(refdate, table)
+        return {
+            "rows": total,
+            "iv_atm_30d": iv,
+            "vrp": vrp,
+            "forward_30d": forward,
+            "days_to_liquidate": dtl,
+        }
+
+    def _coverage_series(self, refdate: date) -> dict[str, int]:
+        """Linhas de `metrics_series` na sessão e quantas estão líquidas (§6.9)."""
+        table = "metrics_series"
+        paths = self._partitions_for(table, refdate.year)
+        if not paths:
+            raise _coverage_missing_failure(refdate, table)
+        rows = self._fetch(
+            "SELECT count(*), count(*) FILTER (WHERE is_liquid) "
+            "FROM read_parquet(?) WHERE refdate = ?",
+            paths,
+            refdate,
+        )
+        total, liquid = (int(value) for value in rows[0])
+        if total == 0:
+            raise _coverage_missing_failure(refdate, table)
+        return {"rows": total, "is_liquid": liquid}
+
+    def _coverage_raw_series(self, refdate: date) -> int:
+        """Séries distintas de opção (`070`/`080`) no `raw_cotahist` da sessão.
+
+        `0` só é devolvido quando a sessão **tem** linha no COTAHIST e nenhuma é
+        de opção (fato); sessão ausente do raw é `no_session`, nunca `0`.
+        """
+        paths = self._partitions(refdate.year)
+        if not paths:
+            raise _missing_lake_failure(self.data_dir)
+        rows = self._fetch(
+            "SELECT count(*), count(DISTINCT ticker) FILTER (WHERE tpmerc IN ('070', '080')) "
+            "FROM read_parquet(?) WHERE refdate = ?",
+            paths,
+            refdate,
+        )
+        total, series = (int(value) for value in rows[0])
+        if total == 0:
+            raise SourceFailure(
+                SourceError(
+                    code="no_session",
+                    message=f"sessão {refdate.isoformat()} não existe no lake",
+                    hint=(
+                        "a data não está no COTAHIST ingerido: use uma sessão do lake "
+                        "ou rode `b3o prepare`"
+                    ),
+                )
+            )
+        return series
+
     def health(self) -> Health:
         """`Health` do lake, recalculado só quando um arquivo que o alimenta mudou.
 
@@ -5506,6 +5846,10 @@ class QueryService:
         conhecidos; listar diretório no bind 9p custa segundos, `stat` de caminho
         conhecido custa milissegundos. `expected_last_session` depende de hoje e é
         refeito a cada chamada. O conteúdo é o mesmo do cálculo direto.
+
+        O bloco `coverage` entra **dentro** deste cálculo (não é uma segunda
+        varredura na borda) e lê `metrics_underlying`/`metrics_series` do ano da
+        última sessão e o `raw_cotahist` dela — os três estão na chave.
         """
         expected = _expected_last_session(date.today())
         expected_value = expected.isoformat() if expected else None
@@ -5557,6 +5901,12 @@ class QueryService:
                     "lending",
                 ):
                     paths.append(self.data_dir / table / f"year={year}" / "part-0.parquet")
+                # `coverage.raw_series` lê o COTAHIST da sessão: sem este `stat`, um
+                # prepare que só trouxe o bruto (métrica incremental falhou) deixaria
+                # o bloco cacheado com o denominador velho.
+                paths.append(
+                    self.data_dir / "raw_cotahist" / f"year={year}" / "part-0.parquet"
+                )
         paths.append(self.data_dir / "corporate_actions" / "part-0.parquet")
         paths.append(Path(__file__).resolve().parent.parent / "data" / "macro_calendar.yaml")
         key: list[object] = [tuple(years) if isinstance(years, list) else None]
@@ -5616,6 +5966,12 @@ class QueryService:
         unexplained_gap = self._unexplained_gap(sessions)
         model_version, ingest_version, mismatch, source, note = self._model_versions(state)
 
+        coverage: object
+        if last_session is None:
+            coverage = lake_error or _missing_lake_item(self.data_dir)
+        else:
+            coverage = self.coverage(last_session)
+
         return Health(
             last_session=last_session_value,
             age_sessions=age_sessions,
@@ -5632,6 +5988,7 @@ class QueryService:
             oi_unavailable=oi_unavailable,
             earnings_coverage=earnings_coverage,
             universe=self._universe(prepare),
+            coverage=coverage,
             unexplained_gap=unexplained_gap,
             last_error=prepare.last_error,
             rss_peak_mib=prepare.rss_peak_mib,
@@ -6340,6 +6697,20 @@ def _missing_lake_item(data_dir: Path) -> dict[str, object]:
     return _error_item(_missing_lake_failure(data_dir))
 
 
+def _coverage_missing_failure(refdate: date, table: str) -> SourceFailure:
+    """Erro explícito de tabela/sessão ausente na cobertura (nunca `0` de IV)."""
+    return SourceFailure(
+        SourceError(
+            code="metrics_missing",
+            message=f"sem {table} para a sessão {refdate.isoformat()}",
+            hint=(
+                "o `b3o metrics` (ou o prepare) não gravou esta sessão: rode "
+                f"`b3o metrics --date {refdate.isoformat()}` e consulte de novo"
+            ),
+        )
+    )
+
+
 def _missing_lake_failure(data_dir: Path) -> SourceFailure:
     """Mesmo erro de lake ausente, como `SourceFailure` (para `raise`, não para o health)."""
     return SourceFailure(
@@ -6914,6 +7285,103 @@ def _parse_structure_capital(capital: object) -> float | None:
     return value
 
 
+@dataclass(frozen=True, slots=True)
+class _StructureBook:
+    """Book de fechamento + volume financeiro de um ticker na sessão (custo, Fase C).
+
+    `trades` é a contagem de negócios do dia na linha do COTAHIST (5 dígitos, pode
+    truncar acima de 99.999 — AGENTS): serve só para explicar `no_trade_today`,
+    nunca para a regra de liquidez (essa é a flag gravada).
+    """
+
+    bid_brl: float | None
+    ask_brl: float | None
+    volume_brl: float | None
+    quote_factor: int
+    trades: int | None = None
+
+
+COST_CONFIG_ENV = "B3_CONFIG"
+"""Caminho do `config.yaml` que traz o bloco `costs:` (o mesmo da API)."""
+
+_COST_CONFIG_CACHE: dict[tuple[str, int, int], tuple[CostConfig, str | None]] = {}
+"""Cache do `costs:` por `(caminho, mtime_ns, tamanho)` — não relê a cada estrutura."""
+
+
+def _cost_config() -> tuple[CostConfig, str | None]:
+    """Tabela de custo do `config.yaml`; ausência/erro vira config vazia + razão.
+
+    O `structure_eval` **não pode** derrubar a consulta porque a tabela de custo
+    está ausente ou torta: devolve a config vazia (tudo `None` → `cost_not_configured`
+    no breakdown) e a razão em texto para a `notes`. Um YAML inválido é reportado
+    como `bad_config` em vez de virar custo zero.
+    """
+    path = Path(os.environ.get(COST_CONFIG_ENV, "config.yaml"))
+    try:
+        stat = path.stat()
+    except OSError:
+        return CostConfig(), f"config.yaml não encontrado em {path}"
+    key = (str(path.resolve()), stat.st_mtime_ns, stat.st_size)
+    cached = _COST_CONFIG_CACHE.get(key)
+    if cached is not None:
+        return cached
+    try:
+        config = load_cost_config(path)
+    except SourceFailure as exc:
+        result: tuple[CostConfig, str | None] = (CostConfig(), exc.message)
+    else:
+        result = (config, None)
+    if len(_COST_CONFIG_CACHE) > 8:
+        _COST_CONFIG_CACHE.clear()
+    _COST_CONFIG_CACHE[key] = result
+    return result
+
+
+def _cost_notes(cost: CostBreakdown | None, problem: str | None) -> list[str]:
+    """Explica o custo em voz alta (convenção, motivo da ausência), sem número novo."""
+    if cost is None:
+        return []
+    notes: list[str] = []
+    if not cost.configured:
+        notes.append(
+            "cost: tabela de custo não configurada (config.yaml → costs:)"
+            + (f" — {problem}" if problem else "")
+            + "; custo e P&L líquido ficam null + cost_not_configured"
+        )
+        return notes
+    no_book = [leg.ticker for leg in cost.legs if "no_book" in leg.flags]
+    no_volume = [leg.ticker for leg in cost.legs if "volume_missing" in leg.flags]
+    if no_book:
+        notes.append(
+            "cost: "
+            + ", ".join(no_book)
+            + " sem os dois lados do book na sessão — metade do spread não estimada "
+            "(no_book) e o total fica null"
+        )
+    if no_volume:
+        notes.append(
+            "cost: sem volume financeiro da sessão em "
+            + ", ".join(no_volume)
+            + " — slippage não estimado (volume_missing) e o total fica null"
+        )
+    if cost.total_brl is not None:
+        share = (
+            f" = {cost.total_pct_of_premium:.4f}% do prêmio bruto de opção "
+            f"R$ {cost.premium_brl:.2f}"
+            if cost.premium_brl is not None
+            else ""
+        )
+        notes.append(
+            f"cost: ida e volta R$ {cost.total_brl:.2f}"
+            f" ({cost.crossings} travessias: abertura + encerramento no mesmo "
+            "financeiro; spread metade na entrada e metade na saída)"
+            + share
+            + " — o payoff e o breakeven de `result` são brutos; o líquido é "
+            "pnl − custo (o breakeven líquido se lê no `net_payoff`)"
+        )
+    return notes
+
+
 def _structure_df(t: float | None, curve: Sequence[tuple[int, float]]) -> float | None:
     """DF do vencimento na sessão (`du = round(t × 252)`); `None` sem curva.
 
@@ -6929,6 +7397,174 @@ def _structure_df(t: float | None, curve: Sequence[tuple[int, float]]) -> float 
         return 1.0
     log_df = log_df_interp_or_none(du, curve)
     return None if log_df is None else math.exp(log_df)
+
+
+def _structure_executability(
+    legs: Sequence[StructureLeg],
+    *,
+    books: Mapping[str, _StructureBook],
+    rows: Mapping[str, ChainRow],
+    n_liquid_series: int,
+) -> Executability:
+    """Bloco `executability` da Fase D a partir das pernas **já resolvidas**.
+
+    Nada é recalculado: `is_liquid` vem da `ChainRow` (§6.9 gravada), o volume e o
+    book do mesmo `_session_books` que o custo usa e `n_liquid_series` da contagem
+    das linhas do papel na sessão. `size_fits_volume` é **proxy de capacidade da
+    sessão** (financeiro pedido × volume financeiro da série); não é impacto, não
+    é preço de saída e não bloqueia nada — `liquid_only` só olha o marcador §6.9.
+    """
+    items: list[LegExecutability] = []
+    for leg in legs:
+        book = books.get(leg.ticker)
+        volume = None if book is None else book.volume_brl
+        requested = leg.price_brl * leg.quantity
+        fits = None if volume is None else requested <= volume
+        flags: list[str] = []
+        if fits is False:
+            flags.append("size_above_volume")
+        if volume is None:
+            flags.append("volume_missing")
+        items.append(
+            LegExecutability(
+                ticker=leg.ticker,
+                kind=leg.kind,
+                is_liquid=leg.is_liquid,
+                reason=_executability_reason(leg, rows.get(leg.ticker), book),
+                quantity_requested=leg.quantity,
+                requested_brl=requested,
+                volume_brl=volume,
+                size_fits_volume=fits,
+                flags=flags,
+            )
+        )
+    all_legs_liquid = all(leg.is_liquid for leg in legs)
+    # Só estrutura com opção depende da grade de opções: perna de ação em papel
+    # sem série líquida continua executável (o gate é da §6.9, não do volume).
+    option_blocked = any(leg.kind == "option" for leg in legs) and n_liquid_series == 0
+    flags = []
+    if not all_legs_liquid:
+        # A mesma condição que a flag `illiquid_leg` de `StructureResult` usa: uma
+        # perna, uma verdade (Fase D, "nenhum caminho sem flag").
+        flags.append("illiquid_leg")
+    if option_blocked:
+        flags.append("no_executable_legs")
+    if any(item.size_fits_volume is False for item in items):
+        flags.append("size_above_volume")
+    if any(item.volume_brl is None for item in items):
+        flags.append("volume_missing")
+    return Executability(
+        all_legs_liquid=all_legs_liquid,
+        executable=all_legs_liquid and not option_blocked,
+        n_liquid_series=n_liquid_series,
+        legs=items,
+        flags=flags,
+    )
+
+
+def _executability_reason(
+    leg: StructureLeg, row: ChainRow | None, book: _StructureBook | None
+) -> str | None:
+    """Motivo da perna de opção fora da §6.9, na ordem da própria regra.
+
+    O veredito é `ChainRow.is_liquid` (gravado); este texto só **explica** qual
+    critério falhou, lendo as flags que o pipeline já gravou (`no_trade_5d`,
+    `one_sided`, `wide_spread`) — o limiar de spread e a janela de 5 negócios não
+    são recalculados aqui. Devolve `None` na perna líquida e na perna de ação.
+    """
+    if leg.kind != "option" or leg.is_liquid:
+        return None
+    if leg.strike_brl is None or leg.strike_brl <= 0.0:
+        return "strike_zero"
+    if book is None:
+        return "not_in_session"
+    flags = set() if row is None else set(row.flags)
+    if "no_trade_5d" in flags:
+        return "few_trades_5d"
+    if book.bid_brl is None or book.ask_brl is None or "one_sided" in flags:
+        return "no_book"
+    if "wide_spread" in flags:
+        return "wide_spread"
+    if book.trades is not None and book.trades <= 0:
+        return "no_trade_today"
+    return "illiquid_unknown"
+
+
+def _require_executable_legs(
+    paper: str,
+    session: date,
+    executability: Executability,
+) -> None:
+    """Gate da Fase D (`liquid_only=True`): perna de opção fora da §6.9 bloqueia.
+
+    Erro explícito `no_executable_legs` — nunca lista vazia nem estrutura aceita
+    em silêncio. Papel sem nenhuma série líquida tem mensagem própria (não é a
+    mesma coisa que "a perna pedida não está entre as líquidas").
+    """
+    blocked = [
+        item for item in executability.legs if item.kind == "option" and not item.is_liquid
+    ]
+    if not blocked:
+        if executability.executable:
+            return
+        raise SourceFailure(
+            SourceError(
+                code="no_executable_legs",
+                message=(
+                    f"a estrutura de {paper} em {session.isoformat()} não passa no "
+                    "gate de liquidez (§6.9)"
+                ),
+                hint="confira `executability.legs` (motivo por perna) ou use liquid_only=false",
+            )
+        )
+    if executability.n_liquid_series == 0:
+        message = (
+            f"{paper} não tem nenhuma série líquida em {session.isoformat()} "
+            "(regra §6.9): nenhuma perna de opção é executável"
+        )
+    else:
+        message = (
+            "liquid_only=true e a estrutura tem perna de opção fora da regra de "
+            "liquidez (§6.9): "
+            + ", ".join(f"{item.ticker} ({item.reason})" for item in blocked)
+        )
+    raise SourceFailure(
+        SourceError(
+            code="no_executable_legs",
+            message=message,
+            hint=(
+                "use séries com is_liquid=true (`chain` com liquidity=strict) ou "
+                "liquid_only=false para ver a estrutura com a flag illiquid_leg"
+            ),
+        )
+    )
+
+
+def _executability_notes(executability: Executability) -> list[str]:
+    """Explica o bloco `executability` em voz alta — sem recalcular nada."""
+    notes = [
+        "executability: proxy de volume da sessão (financeiro pedido × volume "
+        "financeiro da série) — não é impacto estimado"
+    ]
+    has_options = any(item.kind == "option" for item in executability.legs)
+    if has_options and executability.n_liquid_series == 0:
+        notes.append(
+            "no_executable_legs: o papel não tem nenhuma série líquida na sessão "
+            "(n_liquid_series = 0, §6.9)"
+        )
+    above = [item.ticker for item in executability.legs if item.size_fits_volume is False]
+    if above:
+        notes.append(
+            "size_above_volume: financeiro pedido acima do volume da sessão em "
+            + ", ".join(above)
+            + " (proxy de capacidade da sessão, não impacto estimado)"
+        )
+    missing = [item.ticker for item in executability.legs if item.volume_brl is None]
+    if missing:
+        notes.append(
+            "volume_missing: a sessão não traz volume para " + ", ".join(missing)
+        )
+    return notes
 
 
 def _structure_notes(result: StructureResult) -> list[str]:
@@ -6978,8 +7614,10 @@ __all__ = [
     "EarningsRow",
     "EventRow",
     "EventsDetail",
+    "Executability",
     "Health",
     "HistoryRow",
+    "LegExecutability",
     "OptionDay",
     "PrepareState",
     "QueryService",

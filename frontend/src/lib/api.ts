@@ -52,6 +52,34 @@ export class ApiError extends Error {
   }
 }
 
+/** Item de cobertura que não pôde ser lido: o erro mora **no item**, nunca vira 0. */
+export interface CoverageError {
+  error: ApiErrorBody
+}
+
+export interface CoverageUnderlying {
+  rows: number
+  iv_atm_30d: number
+  vrp: number
+  forward_30d: number
+  days_to_liquidate: number
+}
+
+export interface CoverageSeries {
+  rows: number
+  is_liquid: number
+}
+
+/** Cobertura de métrica da sessão (F16, Fase 0) — `health.coverage` e `screen.summary.coverage`. */
+export interface Coverage {
+  session: string
+  underlying: CoverageUnderlying | CoverageError
+  series: CoverageSeries | CoverageError
+  raw_series: number | CoverageError
+  iv_atm_coverage_pct: number | null
+  iv_atm_coverage_low: boolean | null
+}
+
 async function request<T>(path: string, init: RequestInit): Promise<Envelope<T>> {
   let response: Response
   try {
@@ -162,6 +190,8 @@ export interface Health {
   earnings_coverage: unknown
   last_error: unknown
   as_of: string | null
+  /** Cobertura de métrica da última sessão (F16, Fase 0); item com erro não é zero. */
+  coverage?: Coverage
   /** Só no HTTP (ADR-044): `false` = escritas abertas, sem token. */
   writes_require_token?: boolean
 }
@@ -181,6 +211,8 @@ export interface ScreenSummary {
   /** Papéis `ok` com a flag `rv_shock_day` (ADR-035). */
   rv_shock_count: number
   rv_shock_dates: { date: string; count: number }[]
+  /** Cobertura da sessão (F16, Fase 0); `null` quando o serviço não passou o bloco. */
+  coverage: Coverage | null
 }
 
 export interface ScreenRow {
@@ -265,7 +297,8 @@ export interface Term {
   atm_ticker: string | null
   atm_side: string | null
   forward_brl: number | null
-  forward_method: 'crossing' | 'ols' | 'none'
+  /** `two_pairs`/`carry` são a escada da F16 (modelo 9); a origem vem com flag. */
+  forward_method: 'crossing' | 'ols' | 'two_pairs' | 'carry' | 'none'
   exp_move_1s: number | null
   n_strikes: number
   n_liquid_strikes: number
@@ -540,6 +573,89 @@ export interface StructureLegResult {
   [key: string]: unknown
 }
 
+/** Tarifas de uma classe, em % do financeiro da perna (F16, Fase C). */
+export interface CostFeeRates {
+  negociacao_pct: number | null
+  liquidacao_pct: number | null
+  registro_pct: number | null
+  source: string | null
+  as_of: string | null
+}
+
+/** Tabela `config.yaml → costs:` que produziu o custo (procedência declarada). */
+export interface CostConfig {
+  option: CostFeeRates
+  stock: CostFeeRates
+  corretagem_brl_por_contrato: number | null
+  corretagem_source: string | null
+  corretagem_as_of: string | null
+  slippage_fit_pct: number | null
+  slippage_excess_pct: number | null
+  slippage_source: string | null
+  slippage_as_of: string | null
+}
+
+/** Custo de UMA travessia de uma perna; `null` = componente desconhecido (com flag). */
+export interface CostLeg {
+  ticker: string
+  kind: 'option' | 'stock' | string
+  side: string
+  quantity: number
+  price_brl: number
+  quote_factor: number
+  notional_brl: number
+  volume_brl: number | null
+  spread_half_brl: number | null
+  emolumentos_negociacao_brl: number | null
+  emolumentos_liquidacao_brl: number | null
+  registro_brl: number | null
+  corretagem_brl: number | null
+  slippage_brl: number | null
+  crossing_total_brl: number | null
+  flags: string[]
+}
+
+/** Custo de IDA E VOLTA da estrutura (2 travessias), por componente nomeado. */
+export interface CostBreakdown {
+  crossings: number
+  configured: boolean
+  config: CostConfig
+  premium_brl: number | null
+  one_way_total_brl: number | null
+  emolumentos_negociacao_brl: number | null
+  emolumentos_liquidacao_brl: number | null
+  registro_brl: number | null
+  corretagem_brl: number | null
+  spread_brl: number | null
+  slippage_brl: number | null
+  total_brl: number | null
+  total_pct_of_premium: number | null
+  legs: CostLeg[]
+  flags: string[]
+}
+
+/** Executabilidade de uma perna (F16, Fase D) — informativo, não impacto. */
+export interface LegExecutability {
+  ticker: string
+  kind: 'option' | 'stock' | string
+  is_liquid: boolean
+  reason: string | null
+  quantity_requested: number
+  requested_brl: number
+  volume_brl: number | null
+  size_fits_volume: boolean | null
+  flags: string[]
+}
+
+/** Bloco da Fase D: sempre presente no `structure_eval`. */
+export interface Executability {
+  all_legs_liquid: boolean
+  executable: boolean
+  n_liquid_series: number
+  legs: LegExecutability[]
+  flags: string[]
+}
+
 export interface Structure {
   underlying: string
   structure_version: number
@@ -563,6 +679,15 @@ export interface Structure {
   theta_brl: number
   vega_brl: number
   payoff: Array<{ spot_brl: number; pnl_brl: number }>
+  /** F16, Fase C: custo de ida e volta decomposto (nunca zero silencioso). */
+  cost: CostBreakdown
+  /** F16, Fase D: liquidez por perna + proxy de volume da sessão. */
+  executability: Executability
+  /** Bruto ± custo; `null` quando não há `cost.total_brl`. */
+  net_premium_with_cost_brl: number | null
+  net_max_loss_brl: number | null
+  net_max_gain_brl: number | null
+  net_payoff: Array<{ spot_brl: number; pnl_brl: number }> | null
   scenarios: Array<{
     spot_brl: number
     iv_shift_pts: number
@@ -591,6 +716,8 @@ export interface StructureRequest {
   legs: StructureLegInput[]
   capital?: number
   scenarios?: boolean
+  /** F16, Fase D: `true` transforma o marcador de liquidez em gate (409). */
+  liquid_only?: boolean
 }
 
 // ---------------------------------------------------------------------------

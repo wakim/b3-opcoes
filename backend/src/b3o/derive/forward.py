@@ -31,6 +31,11 @@ Regras do contrato (Onda D §1) e o que cada uma protege
   Slope `≤ 0` ou menos de `MIN_OLS_PAIRS` pares → `none` + flag.
 - **Nunca se inventa forward**: sem par utilizável, `ForwardResult(None, "none", 0, …)`
   com a flag do motivo (regra 5 do AGENTS).
+- **Escada do pipeline (Fase A do plano de cobertura, modelo 9)**: este módulo só
+  produz `crossing`/`ols`/`none`. Quem chama (`metrics/pipeline.py`) decide a
+  aceitação de um cruzamento de **2 pares** contra o carry da curva (método
+  `two_pairs`) e, quando nem isso fecha, o forward por **carry** (`carry`). Os
+  rótulos moram aqui para o domínio de `forward_method` ser um só.
 
 Sem I/O, sem numpy: só `math`, `collections.abc` e `dataclasses`.
 """
@@ -59,7 +64,29 @@ só mata bracket que não é paridade, não discute a taxa do dia.
 
 METHOD_CROSSING = "crossing"
 METHOD_OLS = "ols"
+METHOD_TWO_PAIRS = "two_pairs"
+"""Cruzamento de **exatamente 2 pares**, aceito só com o carry da curva como âncora.
+
+O módulo não decide isso: quem monta a cadeia é quem conhece a curva e o `t`
+(`metrics/pipeline.py`, escada A1). O rótulo mora aqui para o vocabulário do
+forward ficar num lugar só (`store.metrics.FORWARD_METHODS`).
+"""
+
+METHOD_CARRY = "carry"
+"""Último recurso (Fase A3): `F = S/DF = S·exp(−ln DF)`, com dividendo esperado zero.
+
+Não vem de preço de opção — é o carry da curva. Existe para a ponta do bracket
+não desaparecer por falta de par; o consumidor é avisado pela flag
+`forward_from_carry` (série, termo e papel) de que a IV está ancorada em `q = 0`.
+"""
+
 METHOD_NONE = "none"
+
+FLAG_TWO_PAIRS = "forward_two_pairs"
+"""Forward aceito com 2 pares (Fase A1): sem o 3º par, a âncora é o carry da curva."""
+
+FLAG_FROM_CARRY = "forward_from_carry"
+"""Forward veio do carry da curva (Fase A3), não da paridade: `q` implícito é 0."""
 
 FLAG_NO_PAIRS = "no_pairs"
 FLAG_NO_OTM_CROSSING = "no_otm_crossing"
@@ -99,7 +126,7 @@ class ForwardResult:
     """Forward em **centavos**; `None` quando não há estimativa honesta."""
 
     method: str
-    """`"crossing"` | `"ols"` | `"none"`."""
+    """`"crossing"` | `"ols"` | `"none"` — o pipeline acrescenta `"two_pairs"`/`"carry"`."""
 
     n_pairs: int
     """Pares que entraram na estimativa escolhida (cruzamento: 2; OLS: a amostra)."""

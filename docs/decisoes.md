@@ -1352,3 +1352,75 @@ Em qualquer outro caso: adote o default, registre, siga.
 - **Revisar em:** F18.0.
 - **Revisão F18.1 (03/12/2026, sondagem `data/out/f18-fontes-2026-12-03.json`):** S1 `ok`, mantida com limite: o status do BDI é por capítulo e `Republished` não é ausência — a prova de publicação é a página 1 da tabela com `pageCount > 0`, sondada no ciclo do `prepare-watch`.
 - **Revisão F18.2 (03/12/2026):** o export CSV do BDI ficou preso para a sessão **02/12** (`ReadTimeout` em 3 tentativas de 120 s e numa sonda de 240 s), enquanto a **mesma tabela** pela página JSON respondeu 39 páginas de 1.000 linhas em **37 s** com os mesmos valores do CSV já gravado (3 séries conferidas). O importador passou a ter um plano B de **transporte** (página JSON → mesmos `OIRow`/`save_open_interest`); o `0` do JSON vira `null` porque o CSV escreve `-` (medido: zero zeros numéricos no lake inteiro). O caminho normal continua o CSV do `prepare`.
+
+## ADR-106 — ficha de entrada: preço executável no `ask`/`bid`, ordem por métrica é apresentação
+
+- **Data:** 2026-12-03 · **Status:** ratificada pelo dono (D1 e D4); implementação nas F19.1–F19.3 · **Custo de reverter:** barato
+- **Contexto:** a ficha de entrada precisa de um preço que o usuário poderia ter pago/recebido na sessão, não de um meio de book largo e velho (ADR-017); e o funil pede ordem por métrica sem transformar ordem em recomendação.
+- **Decisão (D1):** `entry_price_brl` = **`ask` da série** (quem compra paga o ask); sem book (`ask` ausente ou `≤ 0`) → **`close`** com a flag **`entry_from_close`**; no **lado vendido** o preço de entrada é o **`bid`**, pela mesma regra de ausência. A ficha não usa `mid` para inverter nada e não consulta preço vivo.
+- **Decisão (D4):** a ordem da ficha **por métrica** é permitida como **apresentação** (estende a ADR-098/F18.13 ao `entry_sheet`), com `sort` neutro (`ticker`, `maturity`) ou por métrica e **`meta.sort_note`** fixa na resposta. `p_itm_rn` continua fora das chaves de ordem (ADR-099).
+- **Por quê:** o book de fechamento da B3 é largo e frequentemente de um lado só; usar o `close` sem aviso fingiria execução. Ordenar é o que o usuário faria à mão; o limite está em não criar nota.
+- **Consequência:** a ficha pode ter `entry_price_brl` nulo + flag quando não há `ask`/`bid` nem `close`; a nota de apresentação viaja em toda resposta ordenada por métrica.
+- **Proibido, em todas as letras:** preço vivo; campo chamado sinal, nota, alvo ou chance de lucro; chamar série de "barata" ou "cara" como julgamento; ordem que classifique papel por mérito; `p_itm_rn` como chave de ordem.
+- **Revisar em:** F19.15 ou se o dono mudar a convenção de preço de entrada.
+
+## ADR-107 — MCP pode gravar só filtro salvo, pela mesma `QueryService`; filtro é lista de condições ligadas por E
+
+- **Data:** 2026-12-03 · **Status:** ratificada pelo dono (D2 e D3); implementação nas F19.4–F19.6 · **Custo de reverter:** médio
+- **Contexto:** a regra histórica era "Diário é HTTP-only" e o lake é imutável; o dono pediu para salvar filtros também pelo agente, sem abrir escrita de negócio no MCP.
+- **Decisão (D2):** o MCP **PODE gravar**, mas **somente filtro salvo**, pela tool **`filter_save`**, chamando a **mesma `QueryService`** do `POST /api/filters`. O **PostgreSQL segue append-only** (editar filtro = nova versão, `archived_at` nunca apaga a anterior); o **lake segue `read_only`**. Nenhuma outra tool MCP escreve.
+- **Decisão (D3):** a linguagem do filtro é uma **lista de condições `{field, op, value}` ligadas por E**; `op ∈ {<, <=, >, >=, =, between, in}`; `field` **só da lista branca do contrato `f19.md`**, com nível `underlying` ou `series`; **sem OU e sem expressão livre na v1**. Campo fora da lista branca → `400` listando os válidos.
+- **Por quê:** uma camada de consulta (regra 3 do `AGENTS.md`); gravar pelo mesmo serviço mantém HTTP e MCP com a mesma validação e o mesmo jsonb.
+- **Consequência:** as ferramentas de leitura (`filters`) continuam sem efeito colateral; `filter_save` é a única exceção de escrita via MCP e não toca em `metrics_*`.
+- **Proibido, em todas as letras:** qualquer gravação via MCP que não seja filtro salvo; `UPDATE`/`DELETE` em `saved_filter` ou em `filter_hit`; escrita no lake; condição com OU, expressão livre, campo de métrica fora da lista branca; tool de escrita do Diário.
+- **Revisar em:** F19.15 ou se o dono pedir OU/expressão livre (pedido novo sai da F19 — ver `PLAN.md`).
+
+## ADR-108 — histórico condicional só com pré-registro commitado antes, base ao lado e sem taxa de acerto
+
+- **Data:** 2026-12-03 · **Status:** ratificada pelo dono (D5); implementação nas F19.7–F19.9 · **Custo de reverter:** médio
+- **Contexto:** a F1b reprovou o sinal de VRP e o portão ficou fechado (ADR-023); medir o filtro do dono no histórico sem pré-registro repetiria o erro de olhar o resultado antes da hipótese.
+- **Decisão:** `docs/preregistro/f19-<filtro>.md` com estruturas fixas, entrada no fechamento da sessão do acerto, saída fixa declarada, deduplicação e `n` mínimo é **commitado antes** de qualquer execução; a amostra é **2024–2025 (desenvolvimento) × 2026 (fora da amostra)**; a saída é a **distribuição do P&L líquido de custo** (n, mediana, quartis, pior, melhor, `void`) por estrutura, **lado a lado com a base incondicional** das mesmas estruturas nos mesmos papéis. A tool MCP `filter_history` **só lê** o arquivo gravado (não roda sob demanda) e traz o sha do pré-registro e a nota "distribuição passada, não previsão".
+- **Por quê:** é a única forma de o histórico informar sem virar confirmação; a base incondicional impede que um recorte pareça bom só porque o período foi bom.
+- **Consequência:** mudar parâmetro depois de ver o resultado exige pré-registro novo e amostra nova (P-L); nenhuma classe do portão F1b é reaproveitada.
+- **Proibido, em todas as letras:** taxa de acerto como classe, "melhor filtro", nota ou alvo; otimizar limiar no mesmo dado; rodar `filter-history` sob demanda pelo MCP; usar dado posterior à sessão do acerto.
+- **Revisar em:** a cada pré-registro novo e no fecho F19.
+
+## ADR-109 — fallback de vencimento para `iv_atm_30d` depende do gatilho medido na sondagem S9
+
+- **Data:** 2026-12-03 · **Status:** ratificada pelo dono (D6); **gatilho S9 medido na regra estrita: NÃO PASSOU (15 < 20)**; F19.10 **cortada pelo dono em 03/12/2026** · **Custo de reverter:** caro (backfill)
+- **Contexto:** só 48 dos 166 papéis com métrica em 02/12/2026 têm `iv_atm_30d`; o dono condicionou a mudança de cobertura a um ganho mensurável, não a uma estimativa.
+- **Decisão:** se — e somente se — a sondagem S9 mostrar **ganho ≥ 20 papéis distintos em 02/12/2026**, a F19.10 grava `iv_atm_30d` com fallback para o vencimento de **`|t − 30/252|` mínimo com cruzamento ATM e ≥ 5 strikes**, `iv_atm_maturity` e a flag `iv_atm_fallback_maturity`, em **`model_version` 11 + backfill integral**. As papel-sessões que já tinham `iv_atm_30d` ficam iguais (`EXCEPT ALL` 0/0). Se S9 não der o gatilho, **F19.10 não roda, nada sobe de versão** e o item é cortado no contrato.
+- **Por quê:** a regra 6 do `AGENTS.md` manda subir versão e recalcular tudo quando a fórmula muda; o gatilho evita backfill sem ganho.
+- **Revisão F19.0 e decisão do dono (03/12/2026, `data/out/f19-fontes-2026-12-03.json`, script `backend/scripts/f19_probe.py`, sem `b3o`):** a medição tem três leituras; **a estrita é a que vale**:
+
+  | Leitura | Papéis em 02/12/2026 | Papel-sessões 2024/2025/2026 | Gatilho ≥ 20 |
+  |---|---:|---|---|
+  | estrita (`forward_method ∈ {crossing, two_pairs}`, cruzamento do ATM, ≥ 5 strikes) | **15** | 1.434 / 1.712 / 1.453 | **NÃO PASSA** |
+  | forward por qualquer método (`carry`/`ols` incluídos) | 66 | 7.258 / 7.553 / 6.775 | passa |
+  | sem exigir forward (strike ATM com IV, ≥ 5 strikes) | 66 | 7.474 / 7.785 / 7.055 | passa |
+
+  Os 15 da regra estrita estão **contidos** nos 66 (`|estrita ∩ ampla| = 15`, `|estrita − ampla| = 0`). **Correção registrada:** a redação anterior afirmava que "a variante de 15 também passava" e que "o veredito não mudava" — isso era **falso**: 15 é menor que 20. O dono escolheu a leitura estrita e **cortar o item, sem baixar o limiar** (P-L). Na leitura não autorizada, 118 papel-sessões de 02/12 tinham IV nulo e um exemplo conferido à mão era ABCB4 (15/01/2027, F 2513,530592 ¢, 12 strikes, `w₀` 0,007112259 → 25,300263%).
+- **Consequência:** **F19.10 NÃO roda**, nada sobe de versão e **`model_version` fica em 10**; o item entra na seção de cortes do `docs/contratos/f19.md` com a razão numérica. Nenhum campo de `metrics_*` muda neste pacote.
+- **Proibido, em todas as letras:** subir `model_version` sem backfill integral; mexer em fórmula gravada fora da F19.10; ajustar o limiar de 5 strikes ou o gatilho de 20 papéis depois de ver o resultado (P-L); reescrever o veredito como "passou".
+- **Revisar em:** só com decisão nova do dono, pré-registro e nova sondagem em dado fora da amostra — nunca rebaixando o limiar no mesmo dado.
+
+## ADR-110 — `liquidity_tier` A/B/C calculado na leitura; `is_liquid` não muda
+
+- **Data:** 2026-12-03 · **Status:** ratificada pelo dono (D7); implementação na F19.11 · **Custo de reverter:** barato
+- **Contexto:** a regra de série líquida da spec §6.9 (`spread_pct ≤ 10`, book dos dois lados, ≥ 5 negócios em 5 sessões) é estrita e deixa poucas séries; o dono quer faixas para o funil sem redefinir o que já está gravado.
+- **Decisão:** **`liquidity_tier` A** = `is_liquid` (o campo gravado, inalterado); **B** = ≥ 1 negócio em 5 sessões, book dos dois lados e spread ≤ 20%; **C** = resto. Calculado **na leitura** (sem `model_version`, sem gravação em `metrics_*`) e exposto em `chain`, `series`, `entry_sheet` e `liquid`. O default da ficha é `tier ≤ B`.
+- **Por quê:** o dono pediu faixas de apresentação/filtro, não uma nova definição de liquidez oficial.
+- **Consequência:** uma série do tier B ou C não é `is_liquid`; os consumidores antigos que filtram por `is_liquid` não mudam.
+- **Proibido, em todas as letras:** reescrever `is_liquid`; gravar `liquidity_tier` em Parquet; usar o tier como recomendação, nota ou classificação de mérito.
+- **Revisar em:** F19.15; mudar os limites do tier B exige decisão nova do dono.
+
+## ADR-111 — IV relativa: contra BOVA11 já; contra setor só com fonte sondada
+
+- **Data:** 2026-12-03 · **Status:** ratificada pelo dono (D8); BOVA11 implementado na F19.12, **setor autorizado pelo dono em 03/12/2026** para a F19.13 · **Custo de reverter:** barato
+- **Contexto:** "IV abaixo da rv20" foi usado na conversa sem lembrar que o F1b reprovou exatamente esse sinal; IV relativa é descrição de posição, não julgamento de caro/barato.
+- **Decisão:** `iv_rel_bova_pts` = IV ATM 30d do papel − a do BOVA11, e `iv_rel_bova_pct_252` = percentil do próprio diferencial, no `screen?include=relative` e no `context`. Contra **setor** só se a sondagem S10 achar fonte **oficial** de classificação setorial; **se S10 falhar, o item de setor é cortado e registrado**. Nunca derivar setor de nome ou ticker.
+- **Revisão F19.0 (03/12/2026, `data/out/f19-fontes-2026-12-03.json`):** S10 = **`partial`** (não `fail`). Fonte encontrada e respondendo: `GetDownloadIndustryClassification/<b64>` da SPA de Empresas Listadas da B3 → HTTP **200**, **16.114 bytes**, XLSX com **353 códigos**, **11 setores**, colunas `SETOR / SUBSETOR / SEGMENTO / EMISSOR / CÓDIGO / SEGMENTO DE NEGOCIAÇÃO`. Cobertura: **163/269** papéis do `prepare_state`; **45/48** papéis com IV em 02/12 (sem setor: **BOVA11, IBOV11, SMAL11** — ETF/índice, que a fonte de empresas não classifica); **6 setores** com ≥ 3 papéis com IV. A URL estática é de **15/09/2022**; a oficial declara atualização semanal e **veda coleta automatizada**.
+- **Autorização do dono (03/12/2026):** S10 é `partial`, não `fail`; o dono **autorizou explicitamente a coleta automatizada** da classificação setorial da B3, **aceitando o risco** de a página oficial vedar coleta automatizada inclusive por IA. Fonte: `GET https://sistemaswebb3-listados.b3.com.br/listedCompaniesProxy/CompanyCall/GetDownloadIndustryClassification/<b64 de {"language":"pt-br"}>` (XLSX em `application/octet-stream`, **353 códigos**, **11 setores**, código = **raiz de 4 letras**, `PETR` cobre PETR3/PETR4). Periodicidade: **semanal**, acompanhando a atualização declarada pela fonte. Cobertura medida: **163/269** papéis do `prepare_state`, **45/48** dos que têm IV em 02/12, **6 setores** com ≥ 3 papéis com IV. **A data do snapshot tem de aparecer na resposta** (`sector_snapshot_on`). Nada de setor é derivado de nome ou de ticker; papel sem setor sai `null` + flag (ETF/índice, ex.: BOVA11, IBOV11, SMAL11), nunca setor inventado.
+- **Consequência:** a parte BOVA11 segue e a F19.13 está autorizada a gravar o mapa papel→setor no lake e a expor `iv_rel_sector_pts` contra a mediana do setor com ≥ 3 papéis mapeados **e com IV**. A autorização cobre a coleta; não autoriza reescrever o que a fonte publicou.
+- **Proibido, em todas as letras:** inventar setor; derivar setor de nome ou ticker; publicar a IV relativa sem a data do snapshot; tratar "IV relativa negativa" como "barato"; usar a classe de sinal do portão F1b.
+- **Revisar em:** se a fonte mudar de endereço, de formato ou parar de responder (re-sondar antes de reativar); a autorização de coleta automatizada é do dono e pode ser revogada.

@@ -460,7 +460,8 @@ class PrepareState:
     """Todas as falhas de fonte do último prepare (estágio + erro)."""
 
     f15_failures: tuple[dict[str, str], ...] = ()
-    """Falhas das fontes novas da F15 (`corporate_actions`, `fx`, `lending`).
+    """Falhas das fontes auxiliares fora do caminho crítico (`corporate_actions`,
+    `fx`, `lending` da F15; `trades_bdi` da F18.3).
 
     Campo separado de `failures` de propósito: uma fonte nova fora do ar não pode
     forçar o `prepare-watch` a reconstruir o ano a cada hora (contrato §9.2). O
@@ -1004,7 +1005,12 @@ DAYS_WINDOW_TRADES = 5
 """Sessões da soma `trades_5d` (a janela da regra §6.9)."""
 
 TRADES_FIELD_CAP = 99_999
-"""O campo `trades` do COTAHIST tem 5 dígitos e trunca acima disso (AGENTS)."""
+"""Teto do campo `trades` do COTAHIST era 5 dígitos — mas ele **perde o dígito**
+dos cem mil (não satura; AGENTS/F18.0). A flag `trades_truncated` agora compara
+com `trades_full` do BDI e exige `trades_full ≥ TRADES_TRUNCATED_MIN`."""
+
+TRADES_TRUNCATED_MIN = 100_000
+"""Piso de `trades_full` para a flag `trades_truncated` (contrato f18 §3.2)."""
 
 @dataclass(frozen=True, slots=True)
 class ScreenRow:
@@ -1260,7 +1266,9 @@ class ChainRow:
     volume_brl: float | None = None
     """Financeiro da série na sessão (`raw.volume / 100`, FATCOT já aplicado); `None` + `no_trade` (F17.2)."""
     trades: int | None = None
-    """Negócios da série na sessão; `99999` é teto do campo de 5 dígitos (`trades_truncated`)."""
+    """Negócios da série na sessão (COTAHIST); acima de 100 mil pode estar truncado."""
+    trades_full: int | None = None
+    """Negócios sem truncamento (`trades_bdi`, BDI); `None` + `trades_full_unavailable`."""
     trades_5d: int | None = None
     """Soma de negócios nas 5 sessões do lake que terminam na sessão (0 é contagem real)."""
     oi_qty: int | None = None
@@ -1277,8 +1285,9 @@ class ChainRow:
     ex_div_amount_brl: float | None = None
     """Soma bruta (JCP bruto) desses proventos; `None` quando `ex_div_before_expiry` não é `true`."""
     flow_flags: list[str] = field(default_factory=list)
-    """Flags dos campos F17.2 (`no_trade`, `oi_unavailable`, `oi_change_unavailable`,
-    `trades_truncated`, `corporate_actions_unavailable`); `flags` guarda só o que já existia."""
+    """Flags dos campos F17.2/F18.3 (`no_trade`, `oi_unavailable`, `oi_change_unavailable`,
+    `trades_truncated`, `trades_full_unavailable`, `corporate_actions_unavailable`);
+    `flags` guarda só o que já existia."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -1310,12 +1319,16 @@ class LiquidSeriesRow:
     maturity: date
     volume_brl: float
     trades: int
-    spread_brl: float | None
-    spread_pct: float | None
-    iv_pct: float | None
-    delta: float | None
-    is_liquid: bool
-    flags: list[str]
+    trades_full: int | None = None
+    """Negócios sem truncamento (`trades_bdi`, F18.3); `None` + `trades_full_unavailable`."""
+    flow_flags: list[str] = field(default_factory=list)
+    """Flags de fluxo da F18.3 (`trades_full_unavailable`, `trades_truncated`)."""
+    spread_brl: float | None = None
+    spread_pct: float | None = None
+    iv_pct: float | None = None
+    delta: float | None = None
+    is_liquid: bool = True
+    flags: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1548,7 +1561,9 @@ class SeriesDetail:
     volume_brl: float | None = None
     """Financeiro da série na sessão (`raw.volume / 100`, FATCOT já aplicado); `None` + `no_trade` (F17.2)."""
     trades: int | None = None
-    """Negócios da série na sessão; `99999` é teto do campo de 5 dígitos (`trades_truncated`)."""
+    """Negócios da série na sessão (COTAHIST); acima de 100 mil pode estar truncado."""
+    trades_full: int | None = None
+    """Negócios sem truncamento (`trades_bdi`, BDI); `None` + `trades_full_unavailable`."""
     trades_5d: int | None = None
     """Soma de negócios nas 5 sessões do lake que terminam na sessão (0 é contagem real)."""
     oi_qty: int | None = None
@@ -1565,8 +1580,9 @@ class SeriesDetail:
     ex_div_amount_brl: float | None = None
     """Soma bruta (JCP bruto) desses proventos; `None` quando `ex_div_before_expiry` não é `true`."""
     flow_flags: list[str] = field(default_factory=list)
-    """Flags dos campos F17.2 (`no_trade`, `oi_unavailable`, `oi_change_unavailable`,
-    `trades_truncated`, `corporate_actions_unavailable`); `flags` guarda só o que já existia."""
+    """Flags dos campos F17.2/F18.3 (`no_trade`, `oi_unavailable`, `oi_change_unavailable`,
+    `trades_truncated`, `trades_full_unavailable`, `corporate_actions_unavailable`);
+    `flags` guarda só o que já existia."""
 
 
 ALL_CONTEXT_SECTIONS: tuple[str, ...] = (
@@ -1890,6 +1906,31 @@ class QueryService:
             return []
         rows = self._fetch("SELECT DISTINCT refdate FROM read_parquet(?) ORDER BY 1", paths)
         return [row[0] for row in rows]
+
+    def trades_bdi_dates(self) -> list[date]:
+        """Datas com negócios do BDI gravados (`trades_bdi`); vazio se nunca baixou."""
+        paths = self._partitions_for("trades_bdi", None)
+        if not paths:
+            return []
+        rows = self._fetch("SELECT DISTINCT refdate FROM read_parquet(?) ORDER BY 1", paths)
+        return [row[0] for row in rows]
+
+    def trades_bdi_on(self, refdate: date) -> dict[str, int]:
+        """`{ticker: trades_full}` da sessão (F18.3); vazio quando não há linha no dia.
+
+        Ausência é honesta: o consumidor expõe `trades_full = null` +
+        `trades_full_unavailable`. A tabela é lida por partição do **ano** da
+        sessão; nenhuma reconstrução de COTAHIST.
+        """
+        paths = self._partitions_for("trades_bdi", refdate.year)
+        if not paths:
+            return {}
+        rows = self._fetch(
+            "SELECT ticker, trades_full FROM read_parquet(?) WHERE refdate = ?",
+            paths,
+            refdate,
+        )
+        return {str(ticker): int(trades) for ticker, trades in rows}
 
     def metrics_last_session(self) -> date | None:
         """Maior `refdate` de `metrics_underlying`; `None` quando a tabela não existe.
@@ -3154,6 +3195,7 @@ class QueryService:
             },
         )
         result: list[LiquidSeriesRow] = []
+        trades_map = self.trades_bdi_on(session)
         for row in fetched:
             factor = int(row[10]) if row[10] else 1
             bid = None if row[8] is None or int(row[8]) <= 0 else float(row[8]) / factor / 100.0
@@ -3165,6 +3207,13 @@ class QueryService:
                 mid_book = (bid + ask) / 2.0
                 if mid_book > 0:
                     spread_pct = (ask - bid) / mid_book * 100.0
+            trades = int(row[7])
+            full = trades_map.get(str(row[1]))
+            flow_flags: list[str] = []
+            if full is None:
+                flow_flags.append("trades_full_unavailable")
+            elif full >= TRADES_TRUNCATED_MIN and trades != full:
+                flow_flags.append("trades_truncated")
             result.append(
                 LiquidSeriesRow(
                     underlying=str(row[0]),
@@ -3174,7 +3223,9 @@ class QueryService:
                     strike_brl=float(row[4]) / 100.0,
                     maturity=row[5],
                     volume_brl=int(row[6]) / 100.0,
-                    trades=int(row[7]),
+                    trades=trades,
+                    trades_full=full,
+                    flow_flags=flow_flags,
                     spread_brl=spread_brl,
                     spread_pct=spread_pct,
                     iv_pct=None if row[11] is None else float(row[11]),
@@ -5975,6 +6026,9 @@ class QueryService:
         before_5d = lake[-6] if len(lake) >= 6 else None
         oi_dates = [day for day in (session, before_1d, before_5d) if day is not None]
         oi = self.open_interest_totals(oi_dates)
+        # F18.3: negócios sem truncamento do BDI (tabela nova, sem model_version).
+        # Ausência no dia (fora da janela D-21 ou tabela nunca baixada) é `None` + flag.
+        trades_full = self.trades_bdi_on(session)
 
         result: dict[str, dict[str, object]] = {}
         for ticker in wanted:
@@ -5983,13 +6037,18 @@ class QueryService:
             today = days.get(session)
             volume_brl: float | None = None
             trades: int | None = None
+            full = trades_full.get(ticker)
             if today is None:
                 flags.append("no_trade")
             else:
                 trades, volume = today
                 volume_brl = volume / 100.0
-                if trades >= TRADES_FIELD_CAP:
-                    flags.append("trades_truncated")
+            if full is None:
+                flags.append("trades_full_unavailable")
+            elif full >= TRADES_TRUNCATED_MIN and trades is not None and trades != full:
+                # O COTAHIST perde o dígito dos cem mil (não satura): a flag agora
+                # tem prova, não um teto de 5 dígitos que nunca disparava (F18.0).
+                flags.append("trades_truncated")
             oi_now = oi.get(session, {}).get(ticker)
             oi_refdate: date | None = None
             change_1d: int | None = None
@@ -6008,6 +6067,7 @@ class QueryService:
             result[ticker] = {
                 "volume_brl": volume_brl,
                 "trades": trades,
+                "trades_full": full,
                 "trades_5d": sum(item[0] for item in days.values()),
                 "oi_qty": oi_now,
                 "oi_refdate": oi_refdate,
@@ -7117,6 +7177,7 @@ class QueryService:
                     "fx",
                     "lending",
                     "open_interest",
+                    "trades_bdi",
                 ):
                     paths.append(self.data_dir / table / f"year={year}" / "part-0.parquet")
                 # `coverage.raw_series` lê o COTAHIST da sessão: sem este `stat`, um
@@ -7224,11 +7285,11 @@ class QueryService:
                 if state is not None and state.updated_at is not None
                 else None
             ),
-            f15=self._f15_health(prepare, last_session),
+            f15=self._f15_health(prepare, last_session, sessions),
         )
 
     def _f15_health(
-        self, prepare: PrepareState, last_session: date | None
+        self, prepare: PrepareState, last_session: date | None, sessions: Sequence[date]
     ) -> dict[str, object]:
         """Bloco `f15` do health (contrato §7): tabelas novas + agenda macro."""
         last, versions = metrics_stock_state(self.data_dir)
@@ -7264,6 +7325,21 @@ class QueryService:
                 (row["refdate"] for row in fx if row.get("refdate")),
                 default=None,
             )
+        }
+        # F18.3: negócios do BDI (sem truncamento). `missing_recent` mostra a
+        # lacuna dentro da janela D-21 — ausência de tabela/coluna é visível, não zero.
+        trades_dates = self.trades_bdi_dates()
+        trades_last = max(trades_dates) if trades_dates else None
+        known = set(trades_dates)
+        result["trades_bdi"] = {
+            "last_refdate": trades_last.isoformat() if trades_last else None,
+            "rows_last": len(self.trades_bdi_on(trades_last)) if trades_last else 0,
+            "sessions_with_data": len(trades_dates),
+            "missing_recent": [
+                day.isoformat()
+                for day in sessions[-LATE_OI_LOOKBACK_SESSIONS:]
+                if day not in known
+            ],
         }
         macro, note = self._context_macro()
         if note:

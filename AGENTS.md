@@ -526,6 +526,17 @@ Resultado em `data/out/f18-fontes-2026-12-03.json`, script `backend/scripts/f18_
 - **Recalcular sessão antiga pode tirar `t_estimated` de série cujo vencimento virou calendário real.** Medido ao reparar 11/05 em 03/12: `IBOVX166W1` e `IBOVX163W1` (vencimento 02/12) perderam a flag `t_estimated` e **nenhum valor mudou** — em 11/05 o 02/12 era futuro e o `t` foi estimado; hoje ele é sessão do lake. É efeito da passagem do tempo, não do OI. Por isso a prova da F18.2 compara a **sessão reparada**, não a partição inteira depois de outros reparos.
 - **A fila do OI tardio pode terminar numa sessão que a fonte não tem.** Depois de 12/02 e 11/05, `oi_pending_session` foi para **2026-11-04**, onde o BDI responde `pageCount 0`: a sessão fica pendente (P-N) e é sondada a cada ciclo (consulta barata) até sair da janela D-21. Não é laço nem erro; nunca force a data.
 
+## Armadilhas da F18.3 (negócios sem truncamento, medidas em 03/12/2026)
+
+- **O export CSV de `ConsolidatedTradesEquities` aceita INTERVALO e o header muda com ele.** Dia único = 20 colunas, **sem** `Data do negócio` (a data é a pedida); intervalo = 21 colunas com `Data do negócio` em **`DD/MM/YYYY`** na primeira. Achar o header pelo conteúdo (`Instrumento financeiro`/`Data do negócio`), nunca por posição; ler as colunas por nome. 2 dias = 127.667 linhas em ~15 s; 1 dia = 64.316 linhas/5,0 MB em ~5–9 s.
+- **A tabela lista TODOS os instrumentos, não só os negociados.** 27/11: 64.315 tickers únicos, **48.545** com `TradQty` nulo. Linha nula é ausência (não zero) e não entra no lake; o total gravado no dia é ~15,7 mil. Zero numérico no CSV aparece como `0` (contagem real) — diferente do OI, onde o CSV escreve `-` e o JSON escreve `0`.
+- **A página JSON é o plano B e é lenta:** 65 páginas de 1.000 em ~67 s para 27/11 (take 2.000/5.000 devolve corpo não-JSON, como no OI). O CSV é o caminho normal.
+- **`trades_full` de papel à vista pode diferir do COTAHIST `010` porque o BDI soma mercados.** PETR4 em 27/11: **93.549** no BDI × 93.525 no `010`; VALE3 79.462 × 79.343. Em opção bate exato (PETRL44 829, PETRL436 332, PETRX449 268). O critério da F18.3 é a série de opção abaixo de 100 mil; B3SA3/BOVA11 são a prova do truncamento (113.724 × 13.698; 120.834 × 20.793).
+- **A primeira carga é a janela inteira e roda também no atalho "nada novo" do watch.** Se ficasse só no caminho normal, um watch que responde 304 nunca carregaria a tabela. Depois da primeira carga, a sessão nova é a única faltante e a checagem é local (sem rede).
+- **Data da fonte que não vem no arquivo fica pendente e é re-tentada.** O export de um intervalo só traz as datas que têm linha; `dates_without_data` registra as pedidas que faltaram. O `health.f15.trades_bdi.missing_recent` mostra a lacuna dentro das 21 sessões — ausência de tabela não vira zero.
+- **O `trades_truncated` agora tem prova, não teto.** `trades_full ≥ 100.000` **e** `trades ≠ trades_full`; sem `trades_full` a flag não é calculável e o campo leva `trades_full_unavailable`. A regra antiga (`trades = 99999`) nunca disparava porque o COTAHIST perde o dígito dos cem mil.
+- **A partição `trades_bdi` entrou na chave do cache do `/api/health`** (bloco `f15.trades_bdi` lê a última data e as linhas dela). Sem o `stat`, o bloco ficaria velho depois do prepare.
+
 ## Armazenamento
 
 - Parquet + DuckDB, particionado por `year`, escrita atômica (`tmp/` → `os.replace`).

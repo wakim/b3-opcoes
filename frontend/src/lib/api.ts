@@ -401,8 +401,10 @@ export interface ChainRow {
   roundtrip_vol_pts?: number | null
   /** F17.2 — volume financeiro da sessão em R$ (`raw.volume / 100`); `null` + `no_trade`. */
   volume_brl?: number | null
-  /** F17.2 — negócios da sessão; `trades_truncated` quando vale 99.999 (campo de 5 dígitos). */
+  /** F17.2 — negócios da sessão (COTAHIST); acima de 100 mil pode estar truncado. */
   trades?: number | null
+  /** F18.3 — negócios sem truncamento (`trades_bdi`, BDI); `null` + `trades_full_unavailable`. */
+  trades_full?: number | null
   /** F17.2 — soma de negócios nas 5 sessões que terminam na sessão (0 é contagem real). */
   trades_5d?: number
   /** F17.2 — posição em aberto na unidade do ativo-objeto (ações); `null` + `oi_unavailable`. */
@@ -413,7 +415,7 @@ export interface ChainRow {
   /** F17.2 — provento em dinheiro declarado entre a sessão e o vencimento (sem olhar o futuro). */
   ex_div_before_expiry?: boolean | null
   ex_div_amount_brl?: number | null
-  /** F17.2 — flags dos campos de fluxo/provento (`no_trade`, `oi_unavailable`, `oi_change_unavailable`, `trades_truncated`, `corporate_actions_unavailable`); `flags` guarda só o que já existia. */
+  /** F17.2/F18.3 — flags dos campos de fluxo/provento (`no_trade`, `oi_unavailable`, `oi_change_unavailable`, `trades_truncated`, `trades_full_unavailable`, `corporate_actions_unavailable`); `flags` guarda só o que já existia. */
   flow_flags?: string[]
 }
 
@@ -484,6 +486,11 @@ export interface LiquidRow {
   /** Volume financeiro do lake, já em reais — nunca reconstituído no frontend. */
   volume_brl: number
   trades: number
+  /** F18.3 — negócios sem truncamento (`trades_bdi`); `null` + `trades_full_unavailable`. */
+  trades_full?: number | null
+  /** F18.3 — flags de fluxo (`trades_full_unavailable`, `trades_truncated`). */
+  flow_flags?: string[]
+  flags?: string[]
   spread_brl: number | null
   spread_pct: number | null
   iv_pct: number | null
@@ -533,8 +540,10 @@ export interface SeriesDetail {
   roundtrip_vol_pts?: number | null
   /** F17.2 — volume financeiro da sessão em R$ (`raw.volume / 100`); `null` + `no_trade`. */
   volume_brl?: number | null
-  /** F17.2 — negócios da sessão; `trades_truncated` quando vale 99.999 (campo de 5 dígitos). */
+  /** F17.2 — negócios da sessão (COTAHIST); acima de 100 mil pode estar truncado. */
   trades?: number | null
+  /** F18.3 — negócios sem truncamento (`trades_bdi`, BDI); `null` + `trades_full_unavailable`. */
+  trades_full?: number | null
   /** F17.2 — soma de negócios nas 5 sessões que terminam na sessão (0 é contagem real). */
   trades_5d?: number
   /** F17.2 — posição em aberto na unidade do ativo-objeto (ações); `null` + `oi_unavailable`. */
@@ -545,7 +554,7 @@ export interface SeriesDetail {
   /** F17.2 — provento em dinheiro declarado entre a sessão e o vencimento (sem olhar o futuro). */
   ex_div_before_expiry?: boolean | null
   ex_div_amount_brl?: number | null
-  /** F17.2 — flags dos campos de fluxo/provento (`no_trade`, `oi_unavailable`, `oi_change_unavailable`, `trades_truncated`, `corporate_actions_unavailable`); `flags` guarda só o que já existia. */
+  /** F17.2/F18.3 — flags dos campos de fluxo/provento (`no_trade`, `oi_unavailable`, `oi_change_unavailable`, `trades_truncated`, `trades_full_unavailable`, `corporate_actions_unavailable`); `flags` guarda só o que já existia. */
   flow_flags?: string[]
   last: SeriesPoint
   history: SeriesPoint[]

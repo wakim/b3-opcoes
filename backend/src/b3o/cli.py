@@ -86,6 +86,7 @@ from b3o.ingest.open_interest import fetch_open_interest, fetch_open_interest_wi
 from b3o.ingest.parse import KEPT_MARKETS, CotahistRow, iter_cotahist
 from b3o.ingest.rates import fetch_rates_di
 from b3o.ingest.selic import backfill_selic_flat
+from b3o.ingest.trades_bdi import fetch_trades_bdi
 from b3o.ingest.validate import ValidationReport, validate_cotahist
 from b3o.journal_eval import evaluate_predictions
 from b3o.metrics.backtest import run_backtest
@@ -120,6 +121,12 @@ WATCH_INTERVAL_MINUTES = 60
 
 OI_WINDOW_SESSIONS = 10
 """Quantas sessões recentes do lake entram na janela do OI (a fonte guarda 20)."""
+
+TRADES_BDI_SESSIONS = 21
+"""Janela da fonte de negócios do BDI (`limitDate = D-21`, F18.3)."""
+
+TRADES_BDI_CHUNK = 5
+"""Sessões por export de negócios (o export aceita intervalo; 5 dias ~25 MB)."""
 
 LIQUIDITY_SESSIONS = DAYS_WINDOW + TRADES_WINDOW
 """Recorte lido do lake para a liquidez: 20 sessões + a janela de 5 dos negócios."""
@@ -324,8 +331,15 @@ def run_prepare(
                     config, check_service, None, client, stamp
                 )
                 lines.extend(late_lines)
+                # F18.3: a primeira carga de negócios do BDI é grande (~21
+                # sessões); no atalho ela só roda quando ainda falta sessão.
+                _trades_summary, trades_error, trades_lines = _load_trades_bdi(
+                    data_dir, check_service, None, client, quiet=True
+                )
+                lines.extend(trades_lines)
                 if oi_late_summary is not None:
                     _save_oi_late_state(data_dir, oi_late_summary)
+                _record_aux_failure(data_dir, trades_error)
                 return PrepareResult(
                     exit_code=0,
                     lines=lines,
@@ -489,6 +503,14 @@ def run_prepare(
             lines.append(f"oi         FALHOU: {oi_error.error.message}")
         else:
             lines.append(_oi_line(oi_summary or {}))
+
+        # 8a. Negócios do BDI sem truncamento (F18.3): tabela nova, sem métrica.
+        _trades_summary, trades_error, trades_lines = _load_trades_bdi(
+            data_dir, service, lake_sessions, client
+        )
+        if trades_error is not None:
+            f15_failures.append(trades_error)
+        lines.extend(trades_lines)
 
         # 8b. PTAX (F15.12): uma chamada ao SGS para o intervalo do lake; falha
         #     vai para `f15_failures`, não derruba o prepare nem força o rebuild.
@@ -1158,6 +1180,88 @@ def _load_open_interest(
     return oi_map, summary, error
 
 
+def _load_trades_bdi(
+    data_dir: Path,
+    service: QueryService,
+    sessions: list[date] | None,
+    client: httpx.Client,
+    *,
+    quiet: bool = False,
+) -> tuple[dict[str, object], StageFailure | None, list[str]]:
+    """Negócios sem truncamento do BDI (`trades_bdi`, F18.3, contrato §3.2).
+
+    Preenche as sessões da janela D-21 que ainda não têm linha, em blocos de até
+    `TRADES_BDI_CHUNK` sessões **do calendário** (o export aceita intervalo; um
+    bloco não atravessa uma lacuna grande da lista de faltantes — datas esparsas
+    viram blocos próprios). A primeira carga pega as 21 sessões disponíveis; daí
+    em diante só a sessão nova falta. Falha fica em `f15_failures` (fonte
+    auxiliar): não derruba o prepare nem força o rebuild do ano.
+    """
+    calendar = list(sessions) if sessions is not None else service.lake_calendar()
+    window = calendar[-TRADES_BDI_SESSIONS:]
+    known = set(service.trades_bdi_dates())
+    missing = [day for day in window if day not in known]
+    summary: dict[str, object] = {
+        "window": len(window),
+        "missing": len(missing),
+        "fetched": [],
+        "with_data": 0,
+        "without_data": 0,
+        "rows": 0,
+    }
+    if not missing:
+        line = (
+            []
+            if quiet
+            else [
+                f"negócios   em dia ({len(known & set(window))} sessão(ões) do BDI "
+                f"na janela de {len(window)})"
+            ]
+        )
+        return summary, None, line
+
+    index = {day: position for position, day in enumerate(calendar)}
+    chunks: list[list[date]] = []
+    current: list[date] = []
+    for day in missing:
+        if current and index[day] - index[current[-1]] > TRADES_BDI_CHUNK:
+            chunks.append(current)
+            current = []
+        current.append(day)
+    if current:
+        chunks.append(current)
+
+    rows = 0
+    with_data = 0
+    without_data = 0
+    fetched: list[str] = []
+    for chunk in chunks:
+        result = fetch_trades_bdi(chunk, client=client, data_dir=data_dir)
+        if result.error is not None:
+            summary["fetched"] = fetched
+            summary["rows"] = rows
+            return summary, StageFailure("trades_bdi", result.error), [
+                f"negócios   FALHOU: {result.error.message}"
+            ]
+        rows += len(result.rows)
+        with_data += len(result.dates_with_data)
+        without_data += len(result.dates_without_data)
+        fetched.extend(day.isoformat() for day in result.dates_with_data)
+
+    summary.update(
+        {
+            "fetched": fetched,
+            "with_data": with_data,
+            "without_data": without_data,
+            "rows": rows,
+        }
+    )
+    detail = f"negócios   {with_data} sessão(ões) do BDI · {rows} ticker(s)"
+    if without_data:
+        detail += f" · {without_data} sem dado (fica pendente)"
+    return summary, None, [detail]
+
+
 def _late_open_interest(
     config: Config,
     service: QueryService,
@@ -1273,6 +1377,29 @@ def _late_open_interest(
         f"OI importado ({len(result.rows)} série(s)) e metrics recalculada "
         f"({metrics.underlyings} papel(is))"
     ]
+
+
+def _record_aux_failure(data_dir: Path, failure: StageFailure | None) -> None:
+    """Atualiza o `trades_bdi` em `f15_failures` no ciclo que pula a reconstrução.
+
+    O atalho do watch não monta o `PrepareState` inteiro; sem isto uma falha da
+    fonte de negócios não apareceria no `health`. Remove a entrada antiga do
+    estágio e grava a atual — ou nenhuma, quando ele voltou a funcionar. As
+    outras fontes de `f15_failures` são preservadas.
+    """
+    previous = load_prepare_state(data_dir)
+    if previous.cotahist is None and not previous.universe:
+        return
+    rest = tuple(item for item in previous.f15_failures if item.get("stage") != "trades_bdi")
+    wanted = rest if failure is None else (*rest, failure.to_dict())
+    if tuple(previous.f15_failures) == wanted:
+        return
+    try:
+        save_prepare_state(data_dir, replace(previous, f15_failures=wanted))
+    except OSError as exc:  # diagnóstico não derruba o serviço
+        logging.getLogger(__name__).warning(
+            "negócios: sidecar não gravado (%s); o health fica sem a falha", exc
+        )
 
 
 def _save_oi_late_state(data_dir: Path, summary: dict[str, object]) -> None:

@@ -1070,23 +1070,31 @@ Esta parte descreve o que a F17 acrescentou para responder, numa leitura, **o qu
 
 ## Negócios da sessão (`trades`)
 
-**O que é** — número de negócios da série na sessão (campo `trades` do COTAHIST). Sem negócio: `null` + `no_trade`.
+**O que é** — número de negócios da série na sessão (campo `trades` do COTAHIST). Sem negócio: `null` + `no_trade`. Acima de 100 mil pode estar truncado: a referência sem truncamento é `trades_full` (F18.3).
 
 **Erro comum** — comparar com outra fonte em série muito negociada: o campo da B3 tem 5 dígitos e, acima de 99.999, **perde o dígito dos cem mil** (B3SA3 em 27/11/2026: 113.724 negócios gravados como 13.698). Um número baixo pode ser um número truncado, e o valor não mostra isso.
 
 **No painel** — PETRL436 em 01/12/2026: **423** negócios; PETRL44: **836**.
 
+## Negócios sem truncamento (`trades_full`)
+
+**O que é** — `Quantidade de negócios` da tabela `ConsolidatedTradesEquities` do BDI ("Resumo de ações"), por instrumento e sessão, na tabela `trades_bdi` (F18.3, `source = bdi_consolidated`). A fonte cobre **D-21** e é acumulada pelo `prepare`: o histórico anterior à primeira carga não existe e não é reconstruído. `trades_full = null` + `trades_full_unavailable` quando a sessão não tem linha; `trades` (COTAHIST) continua no campo dele e `trades_5d` continua somando `trades`, sem misturar fontes.
+
+**Erro comum** — usar `trades_full` como se fosse a mesma contagem do COTAHIST em todos os casos. Em opção as duas batem; no papel à vista o BDI soma mercados (PETR4 em 27/11/2026: **93.549** × 93.525 do `010`). E ler `trades_full` de sessão sem linha como zero: é `null` com flag.
+
+**No painel** — B3SA3 em 27/11/2026: **113.724** no BDI contra 13.698 no COTAHIST; BOVA11 **120.834** contra 20.793; PETRL44 **829** (igual nos dois).
+
 ## Negócios truncados (`trades_truncated`)
 
-**O que é** — flag prevista para série cujo `trades` do COTAHIST está truncado. Hoje ela só liga quando `trades` vale exatamente 99.999 — e **isso não acontece**: medido em 03/12/2026, o campo de 5 dígitos não para em 99.999, ele perde o dígito dos cem mil (BBAS3 156.015 → 55.992; SMAL11 107.953 → 7.952). Portanto a ausência da flag **não** garante que a contagem está certa.
+**O que é** — flag de `trades` que agora tem prova: liga quando **`trades_full` existe**, é **≥ 100.000** e **`trades ≠ trades_full`** (contrato F18 §3.2). Sem `trades_full` a flag **não é calculável** — aí a sessão leva `trades_full_unavailable` e um `trades` baixo pode estar truncado sem aviso.
 
-**Erro comum** — tratar `trades` sem a flag como exato em série muito negociada, ou usá-lo para comparar liquidez entre séries muito ativas. Prefira `volume_brl`, que não trunca. A F18.3 vai trazer a contagem sem truncamento do BDI (só nas sessões que a fonte cobre) e refazer a flag a partir dela.
+**Erro comum** — tratar `trades` sem a flag como exato em série muito negociada, ou usá-lo para comparar liquidez entre séries muito ativas. Prefira `volume_brl`, que não trunca. A regra antiga (`trades = 99999`) nunca disparava: o campo não satura em 99.999, ele perde o dígito dos cem mil.
 
 **No painel** — mesma limitação do papel à vista (B3SA3 em 27/11/2026 grava 13.698 negócios contra 113.724 do BDI).
 
 ## Negócios em 5 sessões (`trades_5d`)
 
-**O que é** — soma de `trades` do ticker nas 5 sessões do lake que terminam na sessão (a mesma janela da regra de série líquida da §6.9). Sessão sem linha conta zero: é contagem real, por isso o campo nunca é `null`.
+**O que é** — soma de `trades` do ticker nas 5 sessões do lake que terminam na sessão (a mesma janela da regra de série líquida da §6.9). Sessão sem linha conta zero: é contagem real, por isso o campo nunca é `null`. Soma **só** `trades` do COTAHIST — `trades_full` não entra (fontes não se misturam).
 
 **Erro comum** — ler zero como "dado ausente". Zero quer dizer que a série não negociou nas 5 sessões; o preço de fechamento que sobra pode ser antigo (`mark_stale` nas estruturas).
 
@@ -1118,7 +1126,7 @@ Esta parte descreve o que a F17 acrescentou para responder, numa leitura, **o qu
 
 ## Ausência de OI (`oi_unavailable`, `oi_change_unavailable`)
 
-**O que é** — `oi_unavailable`: a série (ou o papel) não tem posição em aberto publicada na sessão. `oi_change_unavailable`: falta o OI de um dos dois dias da diferença. Os campos derivados saem `null`, nunca zero. Na `chain` e na `series` essas flags (e `no_trade`, `trades_truncated`, `corporate_actions_unavailable`) ficam em `flow_flags`; `flags` guarda só o que já existia.
+**O que é** — `oi_unavailable`: a série (ou o papel) não tem posição em aberto publicada na sessão. `oi_change_unavailable`: falta o OI de um dos dois dias da diferença. Os campos derivados saem `null`, nunca zero. Na `chain` e na `series` essas flags (e `no_trade`, `trades_truncated`, `trades_full_unavailable`, `corporate_actions_unavailable`) ficam em `flow_flags`; `flags` guarda só o que já existia.
 
 **Erro comum** — concluir "sem posição em aberto". É falta de **publicação** ou de linha, não ausência de contratos; a sessão pode ser completada depois que o BDI publica — desde a F18.2 (ADR-105) o próprio `prepare-watch` sonda a página 1 da tabela do BDI a cada ciclo e, quando o dia aparece (`pageCount > 0`), importa o OI e roda `metrics --date` uma vez. O `health` mostra a sessão na fila em `oi_pending_session` e o status do capítulo do BDI em `oi_bdi_status` (informativo: o status é por capítulo e `Republished` com errata não quer dizer que falta dado; a prova é a página 1).
 

@@ -499,6 +499,19 @@ Medido nesta máquina em 22/11/2026 — não redescubra:
 - **Paginar a `chain` por strike para checar série específica não alcança o dinheiro**: `liquidity=all&delta_min=0&delta_max=1` ordena por strike e a 1ª página de 60 traz PETRL271, PETRL291… (ITM profundo). Para pegar PETRL436/PETRX436/PETRL44 use `sort=liquidity` (e `include_without_delta=true`).
 - **O `brief` bate campo a campo com as rotas individuais** (`brief_smoke.py`, 30/30, 03/12/2026): lista e ordem de `liquid` = `screen?sort=n_liquid_series` (29 papéis, soma 93), 87 eventos de `event_moves` = `context?sections=event_moves` nos campos que o brief mantém, 3,07 s e 52.222 B. `positions` está vazia (0 posições abertas): a conferência de `positions.open` compara listas vazias — não prova o formato de uma posição real.
 
+## Armadilhas da F18.0 (sondagem de fontes, medidas em 03/12/2026)
+
+Resultado em `data/out/f18-fontes-2026-12-03.json`, script `backend/scripts/f18_probe.py` (`--only S1,S2`; no Git Bash, `MSYS_NO_PATHCONV=1`).
+
+- **O BDI tem API JSON além do CSV:** `GET /bdi/table/classifications`, `GET /bdi/table/workdays?date=` (30 sessões), `GET /bdi/download/status?dateRef=D` e `POST /bdi/table/{Name}/{D}/{D}/{page}/{take}` com corpo `{}` (página 1 traz `pageCount` = nº de linhas e `table.configuration.SLA`). O GET em `/table/{Name}/{D}/1` devolve o HTML do SPA e o GET paginado responde 405.
+- **O status do BDI é por capítulo, não por tabela:** `OpenPositionsEquities` mora em "Derivativos de bolsa" (id 34), `ConsolidatedTradesEquities` em "Resumo de ações" (id 21). `Republished`/errata **não** é ausência: 02/12 tinha 38.886 linhas de OI com status `Republished`. SLA declarado: OI 21:00; negócios 08:00 do dia seguinte. Janela `limitDate` = D-21 (21 sessões).
+- **O `trades` do COTAHIST trunca por MÓDULO 100.000, não satura em 99.999:** B3SA3 27/11 = 113.724 no BDI e 13.698 no COTAHIST. Um teste "`trades < 99.999` está certo" não detecta o truncamento — a maior diferença entre os papéis "abaixo de 99.999" é +100.071. Fora disso, 14.954 de 15.358 tickers comuns são iguais; dos 386 diferentes com valor nos dois, mediana +3 negócios (+0,08%), 8 negativos; 18 sem valor na tabela. Fonte sem truncamento: CSV `ConsolidatedTradesEquities` (`TradQty`), só nas 21 sessões da janela.
+- **IPCA (IBGE):** `?produto=` no endpoint geral não filtra (216 itens de todos os produtos) — filtre por `produto_id` em cada item. De 2027 só existe 12/01/2027.
+- **Payroll:** a API do BLS não tem data de release; `bls.gov/schedule` e o calendário do DOL dão 403. Cortado; não derivar por "primeira sexta-feira".
+- **IPE da CVM chega com atraso:** em 03/12 o ZIP anual tinha a última `Data_Entrega` em 28/11 (`Last-Modified` 29/11). Só metadados + link, sem corpo.
+- **Preço "vivo" não tem hora confiável:** `cotacao.b3.com.br` → `Msg.dtTm` é a hora da resposta (= cabeçalho `Date`). brapi sem token: só 4 ações (BOVA11 e opções dão 401) e `regularMarketTime` idêntico para papéis diferentes (snapshot em lote de ~1 min).
+- **S8 (skew) estoura a memória se juntar o ano inteiro:** `metrics_series` × `raw_cotahist` × `metrics_term` com `ORDER BY` passa de 1,5 GB no DuckDB e, com 1,2 GB e `app`+`db` no ar, travou a VM em `quiesce`. Processe **um mês por vez** (grupo = sessão × papel, o corte não parte grupo): 21,6 s, `app` parada. Reprodução da regra atual exata (10.330/10.330 papel-sessões com `rr25`, diferença 0); usar o vencimento mais próximo de 30/252 com `rr25` calculável sobe a cobertura de **8,74% para 16,9%** (+9.649; 2024 7,2→13,4%, 2025 8,8→17,2%, 2026 10,4→20,3%).
+
 ## Armazenamento
 
 - Parquet + DuckDB, particionado por `year`, escrita atômica (`tmp/` → `os.replace`).

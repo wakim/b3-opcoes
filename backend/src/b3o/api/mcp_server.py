@@ -52,10 +52,17 @@ TOOL_SCREEN = (
     "explícito. `include_stock=true` acrescenta a cada linha da página o bloco `stock` "
     "(retorno de 20 sessões, RSI14 e distância do topo de 252 sessões, com stock_version e "
     "flags) lido de metrics_stock. Use quando quiser ler o que o dado diz no dia para o "
-    "universo inteiro. "
-    "Não use para prever retorno: não há classe de sinal nem nota; a ordem é alfabética e "
-    "o recorte de linhas não indica preferência. Antes de comentar exposição de um papel, "
-    "consulte `positions`."
+    "universo inteiro. Recortes (F17): `has_options=true` só papéis com opção, "
+    "`min_liquid_series=N` só papéis com ao menos N séries líquidas, `sort=ticker` (padrão) "
+    "ou `sort=n_liquid_series` (contagem de séries líquidas, decrescente), `fields=a,b` só "
+    "essas colunas e `include=fronts,vol_clean,skew_pct,changes`: IV do vencimento semanal e "
+    "do mensal mais próximos com os pulados, vol realizada contra rv20 com a sessão em que o "
+    "dia de choque sai de cada janela, percentis de risk reversal, borboleta e inclinação do "
+    "termo, e a diferença desde a sessão anterior (IV ATM, risk reversal, séries líquidas, "
+    "posição em aberto). Filtros valem antes da paginação (`meta.total` é o total filtrado). "
+    "Não use para prever retorno: não há classe de sinal nem nota; a ordem é por ticker ou "
+    "por contagem de séries líquidas e o recorte de linhas não indica preferência. Antes de "
+    "comentar exposição de um papel, consulte `positions`."
 )
 TOOL_UNDERLYING = (
     "Leitura de um papel: resumo da sessão, estrutura a termo por vencimento, smile de um "
@@ -73,13 +80,18 @@ TOOL_CHAIN = (
     "Use quando precisar ver strikes e vencimentos disponíveis. `offset` pagina depois "
     "dos filtros; `include_without_delta` conserva séries sem delta; `sort=liquidity` "
     "ordena por vencimento, pernas líquidas no strike, strike e lado, só para apresentação. "
-    "Não use para histórico (use series) nem para o resumo do papel (use underlying)."
+    "Cada série traz o fluxo da sessão: `volume_brl` (R$), `trades` e `trades_5d` "
+    "(negócios na sessão e em 5 sessões), `oi_qty` (posição em aberto em ações, `null` com "
+    "`oi_unavailable` se o OI da sessão não foi publicado) com `oi_change_1d_qty` e "
+    "`oi_change_5d_qty`, e `ex_div_before_expiry`/`ex_div_amount_brl` (provento em dinheiro "
+    "já declarado antes do vencimento). Não use para histórico (use series) nem para o resumo do papel (use underlying)."
 )
 TOOL_SERIES = (
     "Identidade, última linha e histórico de uma série (ticker + vencimento): preço, IV, "
     "delta e gregas da sessão. Use quando precisar acompanhar uma série específica; "
-    "``date`` opcional corta a leitura numa sessão histórica do lake. Não use para a "
-    "cadeia inteira (use chain)."
+    "``date`` opcional corta a leitura numa sessão histórica do lake. Traz também o fluxo "
+    "da sessão (`volume_brl`, `trades`, `trades_5d`, `oi_qty`, variações de OI e "
+    "`ex_div_before_expiry`). Não use para a cadeia inteira (use chain)."
 )
 TOOL_EVENTS = (
     "Vencimentos listados, eventos de ajuste de strike (provento, escala ou indeterminado) "
@@ -107,8 +119,11 @@ TOOL_CONTEXT = (
     "próprio histórico. Use quando precisar situar um papel antes de comentar uma opção "
     "ou estrutura. Não use para prever preço nem para escolher operação: nenhum campo é "
     "alvo ou probabilidade. `sections=event_moves` (só por nome) traz o movimento que a "
-    "estrutura a termo atribui até Copom/Fomc/IPCA/resultado e os movimentos realizados nas "
-    "ocorrências anteriores. Para a cadeia use `chain`; para IV, skew e termo use "
+    "estrutura a termo atribui até Copom/Fomc/IPCA/resultado (`implied_move_pct`, `null` "
+    "com `no_excess_variance`, `no_base_interval` ou `no_event_bracket` quando a estrutura "
+    "não separa o evento) e os movimentos realizados nas ocorrências anteriores. "
+    "`sections=changes` traz a diferença desde a sessão anterior (fechamento, IV ATM, "
+    "risk reversal, rv20, volume relativo, novos proventos e ajustes de strike). Para a cadeia use `chain`; para IV, skew e termo use "
     "`underlying`."
 )
 TOOL_POSITIONS = (

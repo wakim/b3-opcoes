@@ -194,6 +194,30 @@ export interface Health {
   coverage?: Coverage
   /** Só no HTTP (ADR-044): `false` = escritas abertas, sem token. */
   writes_require_token?: boolean
+  /** Sessões com OI publicado (BDI); a sessão mais recente pode faltar até a publicação. */
+  oi_available_dates?: string[]
+  f15?: F15Health
+}
+
+export interface MacroCalendarKind {
+  /** Última data do tipo na agenda macro (YAML). */
+  covered_until: string | null
+}
+
+/** F17.7 — calendário macro pela última sessão do lake, com cobertura por tipo. */
+export interface MacroCalendarHealth {
+  valid_until: string | null
+  next_event: string | null
+  stale: boolean | null
+  by_kind?: Record<'copom' | 'fomc' | 'ipca', MacroCalendarKind>
+  /** Presente quando `valid_until < sessão`. */
+  error?: ApiErrorBody
+}
+
+export interface F15Health {
+  macro_calendar?: MacroCalendarHealth
+  f15_failures?: unknown[]
+  [key: string]: unknown
 }
 
 export interface ScreenSummary {
@@ -213,6 +237,8 @@ export interface ScreenSummary {
   rv_shock_dates: { date: string; count: number }[]
   /** Cobertura da sessão (F16, Fase 0); `null` quando o serviço não passou o bloco. */
   coverage: Coverage | null
+  /** F17.1 — só quando algum filtro foi usado; `summary` continua do universo inteiro. */
+  filter?: ScreenFilter
 }
 
 export interface ScreenRow {
@@ -248,6 +274,11 @@ export interface ScreenRow {
   /** Pregão que mais pesa na variância de 30 pregões; flag `rv_shock_day` a partir de 50%. */
   rv_shock_date: string | null
   rv_shock_share_pct: number | null
+  /** F17: blocos opcionais (`include=` no screen; sempre presentes em `underlying.summary`). */
+  fronts?: Fronts
+  vol_clean?: VolClean
+  skew_pct?: SkewPct
+  changes?: ScreenChanges
 }
 
 export interface ScreenData {
@@ -364,6 +395,22 @@ export interface ChainRow {
   iv_fwd_sensitivity_pts: number | null
   /** IV no padrão dos sites (F11.3, ADR-063), % a.a.; `null` + flag; só referência. */
   iv_site_pct: number | null
+  /** Custo de ida e volta em pontos de vol (F16); `null` + flag sem custo/vega. */
+  roundtrip_vol_pts?: number | null
+  /** F17.2 — volume financeiro da sessão em R$ (`raw.volume / 100`); `null` + `no_trade`. */
+  volume_brl?: number | null
+  /** F17.2 — negócios da sessão; `trades_truncated` quando vale 99.999 (campo de 5 dígitos). */
+  trades?: number | null
+  /** F17.2 — soma de negócios nas 5 sessões que terminam na sessão (0 é contagem real). */
+  trades_5d?: number
+  /** F17.2 — posição em aberto na unidade do ativo-objeto (ações); `null` + `oi_unavailable`. */
+  oi_qty?: number | null
+  oi_refdate?: string | null
+  oi_change_1d_qty?: number | null
+  oi_change_5d_qty?: number | null
+  /** F17.2 — provento em dinheiro declarado entre a sessão e o vencimento (sem olhar o futuro). */
+  ex_div_before_expiry?: boolean | null
+  ex_div_amount_brl?: number | null
 }
 
 export interface ChainData {
@@ -478,6 +525,22 @@ export interface SeriesDetail {
   iv_fwd_sensitivity_pts: number | null
   /** IV no padrão dos sites na última linha da série (F11.3). */
   iv_site_pct: number | null
+  /** Custo de ida e volta em pontos de vol (F16); `null` + flag sem custo/vega. */
+  roundtrip_vol_pts?: number | null
+  /** F17.2 — volume financeiro da sessão em R$ (`raw.volume / 100`); `null` + `no_trade`. */
+  volume_brl?: number | null
+  /** F17.2 — negócios da sessão; `trades_truncated` quando vale 99.999 (campo de 5 dígitos). */
+  trades?: number | null
+  /** F17.2 — soma de negócios nas 5 sessões que terminam na sessão (0 é contagem real). */
+  trades_5d?: number
+  /** F17.2 — posição em aberto na unidade do ativo-objeto (ações); `null` + `oi_unavailable`. */
+  oi_qty?: number | null
+  oi_refdate?: string | null
+  oi_change_1d_qty?: number | null
+  oi_change_5d_qty?: number | null
+  /** F17.2 — provento em dinheiro declarado entre a sessão e o vencimento (sem olhar o futuro). */
+  ex_div_before_expiry?: boolean | null
+  ex_div_amount_brl?: number | null
   last: SeriesPoint
   history: SeriesPoint[]
   counts: { history: number }
@@ -1086,4 +1149,210 @@ export interface GlossaryDetail extends GlossaryEntry {
 
 export interface GlossaryData {
   entries: GlossaryEntry[]
+}
+
+// ---------------------------------------------------------------------------
+// F17 — leitura da decisão (contrato docs/contratos/f17.md; tipos aditivos)
+// ---------------------------------------------------------------------------
+
+/** F17.1 — `summary.filter` do screen. */
+export interface ScreenFilter {
+  has_options: boolean | null
+  min_liquid_series: number
+  sort: 'ticker' | 'n_liquid_series'
+  matched: number
+}
+
+/** F17.3 — vencimento real mais próximo de um tipo, lido do mesmo termo do papel. */
+export interface FrontMaturity {
+  maturity: string
+  /** Dias úteis: `round(t × 252)`. */
+  du: number
+  iv_atm_pct: number
+  atm_ticker: string | null
+  exp_move_1s: number | null
+  n_liquid_strikes: number
+  flags: string[]
+}
+
+export interface FrontSkipped {
+  maturity: string
+  kind: 'weekly' | 'monthly'
+  /** Primeira flag do termo (ex.: `forward_outlier`), `no_iv` ou `iv_expired`. */
+  reason: string
+}
+
+export interface Fronts {
+  weekly: FrontMaturity | null
+  monthly: FrontMaturity | null
+  /** Ausente no `brief` (a lista fica no `screen`). */
+  skipped?: FrontSkipped[]
+}
+
+/** F17.4 — sessão em que o dia de choque deixa de afetar cada janela de rv. */
+export interface VolClean {
+  vrp_rv20_pts: number | null
+  shock_date: string | null
+  exits_on: { rv20: string | null; rv30: string | null; rv60: string | null }
+  /** `shock_outside_window`, `rv_window_gaps`, `calendar_extended`. */
+  flags: string[]
+}
+
+/** F17.5 — percentil na janela de 252 sessões, piso de 60 observações. */
+export interface SkewPct {
+  n_obs_rr25: number
+  rr25_pct_252: number | null
+  n_obs_bfly25: number
+  bfly25_pct_252: number | null
+  n_obs_ts_slope: number
+  ts_slope_pct_252: number | null
+  flags: string[]
+}
+
+/** F17.8 — diferença contra a sessão anterior do lake (screen `include=changes`). */
+export interface ScreenChanges {
+  previous_session: string | null
+  iv_atm_30d_pts: number | null
+  rr25_pts: number | null
+  n_liquid_series_delta: number | null
+  /** Em ações, por ISIN; `null` + `oi_unavailable` se faltar um dos dias. */
+  oi_total_change_qty: number | null
+  flags: string[]
+}
+
+/** F17.6 — movimento de 1 desvio atribuído ao evento pela estrutura a termo (não é previsão). */
+export interface EventMove {
+  date: string
+  kind: 'earnings' | 'copom' | 'fomc' | 'ipca' | string
+  /** Ausente no resumo do `brief`. */
+  status?: string
+  effect_session: string
+  t1?: number | null
+  t2?: number | null
+  maturity_1?: string | null
+  maturity_2: string | null
+  maturity_3: string | null
+  iv1_pct?: number | null
+  iv2_pct?: number | null
+  fwd_vol_pct: number | null
+  base_vol_pct: number | null
+  implied_move_pct: number | null
+  /** Ausente no resumo do `brief`. */
+  past?: { date: string; move_pct: number }[]
+  past_median_pct: number | null
+  n_past: number
+  /** `no_event_bracket`, `no_base_interval`, `no_excess_variance`, `few_occurrences`, `timing_assumed`. */
+  flags: string[]
+}
+
+export interface ContextEventMoves {
+  events: EventMove[]
+}
+
+export interface ContextChanges {
+  previous_session: string | null
+  close_pct: number | null
+  iv_atm_30d_pts: number | null
+  rr25_pts: number | null
+  /** F17.8: lê `rv20` (antes lia `rv30`). */
+  rv20_pts: number | null
+  vol_rel_20_x: number | null
+  new_corporate_actions: unknown[]
+  new_strike_events: unknown[]
+}
+
+export interface ContextEventAhead {
+  date: string
+  kind: string
+  label: string
+  status: string
+  amount_brl: number | null
+  source: string | null
+  flags?: string[]
+}
+
+export interface ContextData {
+  ticker: string
+  stock_version: number | null
+  in_universe: boolean
+  flags: string[]
+  notes: string[]
+  changes?: ContextChanges
+  /** Só com `sections=event_moves` (opt-in). */
+  event_moves?: ContextEventMoves
+  events_ahead?: ContextEventAhead[]
+  events_horizon_days?: number
+  [key: string]: unknown
+}
+
+/** F17.9 — resumo do dia numa leitura; seções em ordem fixa, sem classificação por mérito. */
+export interface BriefHealth {
+  last_session: string | null
+  age_sessions: number | { code?: string; message?: string } | null
+  model_version: number
+  coverage: Coverage | null
+  last_error: unknown
+  macro_calendar: MacroCalendarHealth | null
+  /** OI publicado para a sessão? `null` quando o `health` não traz a lista. */
+  oi_available: boolean | null
+}
+
+export interface BriefPositionItem {
+  underlying: string | null
+  kind: string
+  pnl_brl: number | null
+  pnl_pct: number | null
+  days_to_expiry: number | null
+  maturity: string | null
+  flags: string[]
+}
+
+export interface BriefPositions {
+  totals: PositionTotals | null
+  open: BriefPositionItem[] | null
+  total?: number
+  /** `journal_unavailable` quando o journal não respondeu. */
+  flags: string[]
+}
+
+export interface BriefLiquidRow {
+  underlying: string
+  n_liquid_series: number
+  spot_brl: number | null
+  iv_atm_30d: number | null
+  iv_pct_252: number | null
+  rv20: number | null
+  vol_clean: VolClean | null
+  rr25: number | null
+  rr25_pct_252: number | null
+  fronts: Fronts | null
+  changes: ScreenChanges | null
+  next_earnings: { date: string; kind: string | null } | null
+  flags: string[]
+  event_moves: EventMove[]
+}
+
+export interface BriefAgendaItem {
+  date: string
+  kind: string
+  label: string
+  /** `null` = todos os papéis (vencimento e macro). */
+  tickers: string[] | null
+}
+
+export interface Brief {
+  health: BriefHealth
+  positions: BriefPositions
+  liquid: { order: string; rows: BriefLiquidRow[] }
+  agenda: { horizon_sessions: number; until: string; items: BriefAgendaItem[] }
+  /** Texto fixo por flag; nunca opinião. */
+  notes: string[]
+}
+
+/** `GET /api/brief` — `horizon_sessions` de 1 a 30 (default 10). */
+export function fetchBrief(
+  horizonSessions = 10,
+  signal?: AbortSignal,
+): Promise<Envelope<Brief>> {
+  return apiGet<Brief>(`/api/brief?horizon_sessions=${horizonSessions}`, signal)
 }

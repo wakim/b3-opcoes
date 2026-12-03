@@ -1015,3 +1015,407 @@ Esta parte descreve o que a F16 acrescentou: **quanta métrica a sessão tem**, 
 **Erro comum** — comparar com o custo em % do prêmio (são unidades diferentes) ou ler o número como direção. Ele mede distância, não para onde a vol vai. Sem custo, sem vega ou com vega zero, o campo é `null` com `no_cost`, `no_vega` ou `vega_zero` — nunca divisão silenciosa.
 
 **No painel** — PETR4 em 01/12/2026: put caixa custa R$ 12,26864 e o vega da posição é −R$ 3,450307 por ponto → **3,5558 pontos**. Straddle: R$ 49,04144 / R$ 7,368911 → **6,6552 pontos**. A conta à mão bate na última casa.
+
+# Nível 6 — leitura da decisão (F17)
+
+Esta parte descreve o que a F17 acrescentou para responder, numa leitura, **o que olhar amanhã**: filtros do `screen`, fluxo e posição em aberto por série, vencimentos reais, a leitura da vol realizada com o dia de choque ainda na janela, percentis de skew, o movimento que a estrutura a termo atribui a um evento, o que mudou desde a sessão anterior e o `brief`. Tudo é **descritivo** (ADR-023/024): nenhum campo é sinal, alvo, probabilidade ou nota, e a ordem do `screen` só aceita chave neutra. Os campos `_brl` são reais, `_pct` são porcento (0–100, não fração), `_pts` são pontos de volatilidade e `_qty` é contagem na unidade do ativo-objeto. Ausência é sempre `null` com flag nomeada, nunca zero.
+
+## Filtro `has_options`
+
+**O que é** — parâmetro do `screen` (HTTP e MCP). `true` devolve só as linhas com `n_expiries > 0` (papel com opção na sessão), `false` só as com `n_expiries = 0`, e vazio (`null`) devolve todas. O filtro roda **antes** da paginação: `meta.total` é o total filtrado, e `summary` continua sendo do universo inteiro (com `summary.filter` registrando o que foi aplicado).
+
+**Erro comum** — ler "tem opções" como "tem opção líquida". O filtro conta vencimentos na grade, não liquidez; para liquidez use `min_liquid_series`. Também não é recorte do universo: o papel sem opção continua no universo, só some desta página.
+
+**No painel** — em 02/12/2026, `has_options=true&min_liquid_series=1` devolve **29** papéis; `summary.filter = {has_options: true, min_liquid_series: 1, sort: "n_liquid_series", matched: 29}`.
+
+## Filtro `min_liquid_series`
+
+**O que é** — parâmetro do `screen`: só linhas com `n_liquid_series ≥` o valor (inteiro ≥ 0, default 0 = sem corte). `n_liquid_series` conta **séries** com `is_liquid` (regra da §6.9), não strikes distintos.
+
+**Erro comum** — comparar a soma dos papéis filtrados com o `is_liquid` do `coverage` como se fossem a mesma conta. O `coverage` conta toda série líquida do arquivo da sessão; o `screen` só conta as de papéis que têm linha no `metrics_underlying` do dia. A diferença, quando existe, são séries líquidas de ativo-objeto fora desse conjunto.
+
+**No painel** — 02/12/2026: **29** papéis, soma de `n_liquid_series` **93**, igual ao `is_liquid` do `coverage` (**93**). Em 01/12/2026: **23** papéis, soma **92**.
+
+## Ordem `sort`
+
+**O que é** — parâmetro do `screen`: `ticker` (default, alfabético) ou `n_liquid_series`. Com `n_liquid_series` a ordem é decrescente, com desempate por `n_expiries` decrescente, `n_series` decrescente e `underlying` crescente — a mesma do bloco de liquidez da tela Hoje. Só chave neutra: não existe ordem por IV, VRP ou percentil.
+
+**Erro comum** — ler a posição na lista como nota. Estar primeiro quer dizer "tem mais séries com negócio e book utilizável hoje", não "é melhor". A ordem é por contagem de liquidez, e a mesma contagem pode mudar de um dia para o outro.
+
+**No painel** — 02/12/2026: BOVA11 (19), VALE3 (14), MGLU3 (14), PETR4 (7), CSNA3 (4), BBDC4 (3). VALE3 e MGLU3 empatam em `n_liquid_series` e são separados por `n_expiries`.
+
+## Recorte de colunas `fields`
+
+**O que é** — parâmetro do `screen`: lista de nomes de coluna separados por vírgula que reduz o tamanho de cada linha. `underlying`, `status`, `exclusion` e `flags` vêm sempre. Nome desconhecido devolve `400 bad_request` com a lista válida.
+
+**Erro comum** — usar `fields` para "esconder" flag: ela não some. O recorte não muda valor nenhum e não é filtro de linhas.
+
+**No painel** — `fields=underlying,n_liquid_series` devolve por linha `underlying`, `status`, `exclusion`, `n_liquid_series` e `flags`.
+
+## Blocos opcionais `include`
+
+**O que é** — parâmetro do `screen`: lista de `fronts`, `vol_clean`, `skew_pct` e `changes`. Cada nome acrescenta o bloco correspondente a **cada linha da página**; sem `include` a linha sai exatamente como antes. O cálculo é feito em lote na leitura, nada é gravado.
+
+**Erro comum** — pedir os quatro blocos para o universo inteiro de uma vez. A página tem teto de 60 linhas, e os blocos custam leitura de `metrics_series`/`metrics_term`; filtre com `has_options`/`min_liquid_series` antes.
+
+**No painel** — `include=fronts,vol_clean,skew_pct` com 60 linhas leva cerca de 1 s; os mesmos blocos aparecem em `underlying.summary` do papel.
+
+## Volume financeiro da série (`volume_brl`)
+
+**O que é** — volume financeiro da série na sessão, em reais: `volume` do COTAHIST dividido por 100 (a fonte guarda centavos, com o `FATCOT` já aplicado). Vem em `chain` e `series`; a linha de maior volume do ticker no dia é a usada.
+
+**Erro comum** — reconstituir por `quantidade × preço médio` ou dividir pelo fator de cotação de novo: o `volume` é a fonte da verdade e reaplicar o fator erra 100× nas séries de FATCOT 100. Série sem negócio na sessão traz `null` com `no_trade`, não zero.
+
+**No painel** — PETRL436 em 01/12/2026: **R$ 1.366.880,00**; PETRL44: **R$ 2.975.064,00**.
+
+## Negócios da sessão (`trades`)
+
+**O que é** — número de negócios da série na sessão (campo `trades` do COTAHIST). Sem negócio: `null` + `no_trade`.
+
+**Erro comum** — comparar com outra fonte em série muito negociada: o campo da B3 tem 5 dígitos e **trunca em 99.999**. Quando vale exatamente 99.999 a linha ganha a flag `trades_truncated`, e o número real é maior.
+
+**No painel** — PETRL436 em 01/12/2026: **423** negócios; PETRL44: **836**.
+
+## Negócios truncados (`trades_truncated`)
+
+**O que é** — flag de série cujo `trades` vale exatamente 99.999, o teto do campo de 5 dígitos do COTAHIST. Indica que a contagem real é **maior ou igual** a esse valor.
+
+**Erro comum** — somar o valor como se fosse exato ou usá-lo para medir liquidez relativa entre séries muito negociadas. Quando a flag aparece, prefira `volume_brl`, que não trunca.
+
+**No painel** — é a mesma limitação do papel à vista (B3SA3 em 27/11/2026 grava 13.698 negócios contra 113.724 do outro sistema); em opção a flag só aparece nas séries mais ativas.
+
+## Negócios em 5 sessões (`trades_5d`)
+
+**O que é** — soma de `trades` do ticker nas 5 sessões do lake que terminam na sessão (a mesma janela da regra de série líquida da §6.9). Sessão sem linha conta zero: é contagem real, por isso o campo nunca é `null`.
+
+**Erro comum** — ler zero como "dado ausente". Zero quer dizer que a série não negociou nas 5 sessões; o preço de fechamento que sobra pode ser antigo (`mark_stale` nas estruturas).
+
+**No painel** — PETRL436 em 01/12/2026: **1.892**; PETRL44: **3.644**.
+
+## Posição em aberto da série (`oi_qty`)
+
+**O que é** — `total_qty` da série no arquivo de posições em aberto da própria sessão. A unidade é a do **ativo-objeto (ações)**, não contratos: 100 ações por contrato, mas a conversão é de quem consome. Série sem linha de OI na sessão: `null` + `oi_unavailable`; **OI de outra data nunca é usado no lugar**.
+
+**Erro comum** — ler como contratos ou preencher com o dia anterior. O BDI costuma publicar o OI **depois** do `prepare` da noite, então a sessão mais recente pode ter o campo nulo e preenchê-lo depois.
+
+**No painel** — PETRL436 em 01/12/2026: **827.300** ações; PETRL44: **2.266.000**. Em 02/12/2026 o OI ainda não estava publicado e o campo sai `null` com `oi_unavailable`.
+
+## Data do OI (`oi_refdate`)
+
+**O que é** — a data da posição em aberto usada em `oi_qty`; por regra é sempre a própria sessão. Vem `null` junto com `oi_qty`.
+
+**Erro comum** — esperar uma data diferente da sessão. Ela existe para o consumidor conferir que o OI é do mesmo dia da cotação, não para indicar defasagem.
+
+**No painel** — PETRL436 em 01/12/2026: `oi_refdate = 2026-12-01`.
+
+## Variação de OI em 1 e 5 sessões (`oi_change_1d_qty`, `oi_change_5d_qty`)
+
+**O que é** — `oi_qty` da sessão menos o da sessão anterior do lake (`oi_change_1d_qty`) ou o de 5 sessões antes (`oi_change_5d_qty`), em ações. Faltando qualquer dos dois lados: `null` + `oi_change_unavailable`.
+
+**Erro comum** — ler o sinal como direção do mercado. Aumento de OI é posição aberta a mais, sem dizer quem comprou ou vendeu; queda pode ser encerramento ou exercício. É contagem, não leitura de intenção.
+
+**No painel** — PETRL436 em 01/12/2026: **+75.600** em 1 sessão e **+247.500** em 5; PETRL44: **+656.900** e **−461.700**.
+
+## Ausência de OI (`oi_unavailable`, `oi_change_unavailable`)
+
+**O que é** — `oi_unavailable`: a série (ou o papel) não tem posição em aberto publicada na sessão. `oi_change_unavailable`: falta o OI de um dos dois dias da diferença. Os campos derivados saem `null`, nunca zero.
+
+**Erro comum** — concluir "sem posição em aberto". É falta de **publicação** ou de linha, não ausência de contratos; a sessão pode ser completada depois que o BDI publica (`b3o metrics --date`).
+
+**No painel** — em 02/12/2026 o `brief` marca `oi_available = false` e a variação de OI do papel sai `null` com `oi_unavailable`; com `date=2026-12-01` o mesmo campo tem valor.
+
+## Sem negócio (`no_trade`)
+
+**O que é** — flag de campo de fluxo (`volume_brl`, `trades`) quando a série não tem linha de negócio na sessão. O campo sai `null`; é diferente de `trades_5d = 0`, que é contagem.
+
+**Erro comum** — tratar como "volume zero". Não houve fechamento, então não há volume a mostrar.
+
+**No painel** — a grade de `metrics_series` só tem linha em sessão com negócio, então a flag é rara na `chain`; ela existe para o caso em que a linha da métrica não casa com uma linha de negócio do COTAHIST.
+
+## Data ex antes do vencimento (`ex_div_before_expiry`)
+
+**O que é** — `true` quando há provento **em dinheiro declarado** do ativo-objeto com data ex entre a sessão (exclusive) e o vencimento da série (inclusive) e já publicado até a sessão — sem olhar o futuro. `false` quando não há; `null` + `corporate_actions_unavailable` quando a tabela de proventos não existe.
+
+**Erro comum** — ler como previsão de provento. Só entra o que já foi declarado; um provento ainda não anunciado não aparece. E a call americana ou a europeia sofre o efeito no strike de forma diferente: o campo avisa, não corrige preço.
+
+**No painel** — em 01/12/2026, PETR4, VALE3, BBAS3 e ITUB4 não têm provento declarado antes de 18/12: todas as séries do vencimento saem `false`.
+
+## Valor do provento antes do vencimento (`ex_div_amount_brl`)
+
+**O que é** — soma de `amount_brl` dos proventos que acendem `ex_div_before_expiry`, em reais por ação. É o **bruto declarado** (JCP bruto): a soma fica cerca de 0,4% acima do que o ajuste do strike deduz. Só existe quando `ex_div_before_expiry = true`; senão é `null`.
+
+**Erro comum** — subtrair do strike ou do forward como valor líquido. É informação de contexto para ler a série, não parâmetro de modelo.
+
+**No painel** — quando o campo é `true`, o valor aparece ao lado da flag; hoje nenhuma série de PETR4 tem provento declarado no horizonte.
+
+## Provento não disponível (`corporate_actions_unavailable`)
+
+**O que é** — flag que acompanha `ex_div_before_expiry = null` quando a tabela `corporate_actions` não existe no lake.
+
+**Erro comum** — ler `null` como "não há provento". É "não foi possível saber"; `false` é que diz "não há".
+
+**No painel** — só aparece em lake incompleto; o lake atual tem a tabela.
+
+## Vencimentos reais mais próximos (`fronts`)
+
+**O que é** — bloco com o **primeiro vencimento semanal** e o **primeiro mensal** que têm IV ATM, lidos do mesmo termo do papel (nada é recalculado): `maturity`, `du` (dias úteis), `iv_atm_pct`, `atm_ticker`, `exp_move_1s`, `n_liquid_strikes` e `flags`. Um vencimento é semanal quando a maioria das séries tem ticker com marcador `W` + dígito depois de dígito; senão é mensal. Vem em `underlying.summary` e no `screen` com `include=fronts`.
+
+**Erro comum** — comparar `iv_atm_30d` (interpolada a 30 dias) com a IV do vencimento mais próximo, que pode ter 2 ou 8 dias úteis. Também não indica liquidez: `n_liquid_strikes = 0` quer dizer que o ATM veio de série sem book utilizável.
+
+**No painel** — PETR4 em 01/12/2026: semanal **11/12 (35,465998)**, mensal **18/12 (33,461781)**; o semanal de 04/12 está em `skipped`.
+
+## Vencimentos pulados (`skipped`)
+
+**O que é** — lista dentro de `fronts` com cada vencimento **anterior** ao escolhido, do mesmo tipo, que ficou sem IV: `maturity`, `kind` (`weekly` ou `monthly`) e `reason`, a primeira flag do termo (por exemplo `forward_outlier`) ou `no_iv`. O vencimento do próprio dia entra com `iv_expired`. Nenhum vencimento é pulado em silêncio.
+
+**Erro comum** — ler "pulado" como "sem opção": o vencimento existe e tem série, só não tem IV confiável naquela sessão.
+
+**No painel** — PETR4 em 01/12/2026: 04/12 semanal, motivo `forward_outlier` (o forward por paridade foi recusado pela trava de carry).
+
+## Leitura limpa da vol realizada (`vol_clean`, `shock_date`)
+
+**O que é** — bloco que acompanha a vol realizada quando um único pregão pesa muito na janela: `vrp_rv20_pts`, `shock_date`, `exits_on` e `flags`. Nunca exclui o dia do choque do cálculo (ADR-034): ele apenas anuncia **quando** o dia deixa de afetar cada janela.
+
+**Erro comum** — ler como "vol realizada sem o choque". O número da rv continua com o dia dentro; o bloco diz em que sessão isso muda.
+
+**No painel** — em 02/12/2026 o choque de 26/10/2026 já saiu da janela de 20 pregões, ainda está na de 30 (sai em 08/12/2026) e na de 60 (sai em 25/01/2027).
+
+## Prêmio contra a rv de 20 pregões (`vrp_rv20_pts`)
+
+**O que é** — `iv_atm_30d − rv20`, em pontos de volatilidade; `null` se faltar um dos dois. É o prêmio lido com uma janela mais curta que a de 30 pregões, que ainda carrega o choque de 26/10 na maior parte dos papéis.
+
+**Erro comum** — usar como substituto do VRP: é outra janela, com outro prazo. Não é sinal (o sinal de VRP foi testado e não passou, ADR-023).
+
+**No painel** — BOVA11 em 02/12/2026: **−1,416397** ponto, contra **−36,72** do VRP de 30 pregões.
+
+## Saída do choque da janela (`exits_on`)
+
+**O que é** — objeto `{rv20, rv30, rv60}` com a **sessão** em que o pregão de choque (`shock_date`) deixa de afetar a rv de cada janela `W`: a posição do dia do choque no calendário mais `W − 1`, mais 1 sessão por data ex dentro da janela (o código conta barras sem ex-dividendo). Sessões depois da última do lake usam o calendário estendido (dia útil menos feriado). `null` quando a data já passou.
+
+**Erro comum** — ler como previsão de que a vol vai cair. É apenas contagem de calendário; a rv da sessão da saída pode ser alta por outras razões.
+
+**No painel** — BOVA11 em 02/12/2026: `rv20` **null** (já saiu), `rv30` **2026-12-08**, `rv60` **2027-01-25**.
+
+## Choque fora da janela (`shock_outside_window`)
+
+**O que é** — flag de `vol_clean` quando o dia de choque já saiu da janela de pelo menos uma das rvs: o `exits_on` dessa janela é `null`.
+
+**Erro comum** — ler como "papel sem choque". O choque existiu; só não afeta mais aquela janela.
+
+**No painel** — BOVA11 em 02/12/2026: a flag aparece porque o choque de 26/10 já saiu da janela de 20 pregões.
+
+## Janela com pregões faltando (`rv_window_gaps`)
+
+**O que é** — flag de `vol_clean` quando o papel não negociou em alguma sessão entre `shock_date` e a sessão atual: a contagem por calendário vira **estimativa** da saída.
+
+**Erro comum** — achar que o `exits_on` é exato nesse caso. A rv usa barras do papel; sessões sem barra deslocam o dia em que o choque sai.
+
+**No painel** — aparece em papéis menos negociados; os papéis líquidos quase não têm lacunas.
+
+## Calendário estendido (`calendar_extended`)
+
+**O que é** — flag de `vol_clean` quando algum `exits_on` cai depois da última sessão do lake: a data vem de "dia útil menos feriado", não do arquivo da B3, e pode errar por feriado ainda não confirmado.
+
+**Erro comum** — tratar como data certa. É a melhor contagem possível com o calendário conhecido.
+
+**No painel** — BOVA11 em 02/12/2026: `rv30` e `rv60` saem depois de 02/12, por isso a flag.
+
+## Percentil de skew (`skew_pct`)
+
+**O que é** — bloco com o percentil de hoje do `rr25`, da borboleta (`bfly25`) e da inclinação a termo (`ts_slope_30_90`) contra o histórico do mesmo papel, mais `n_obs_*` e `flags`. Mesma definição do percentil da IV: valores não nulos do papel no modelo corrente dentro das últimas 252 sessões do lake, inclusive hoje.
+
+**Erro comum** — comparar com o percentil da IV como se tivessem a mesma amostra. A IV tem quase todas as 252 observações; `rr25` e `bfly25` têm dezenas, e o `n_obs` mostra quantas.
+
+**No painel** — PETR4 em 01/12/2026: `rr25_pct_252` 39,47 (76 obs.), `bfly25_pct_252` 82,89 (76), `ts_slope_pct_252` 50,8 (250). Em 02/12/2026 o `rr25` de PETR4 é nulo e os dois primeiros saem `null` sem flag.
+
+## Percentil de risk reversal (`rr25_pct_252`)
+
+**O que é** — `100 × #(valores ≤ hoje) / n` sobre os `rr25` não nulos do papel nas últimas 252 sessões do lake. Exige **pelo menos 60** valores; com menos, `null` + `warmup_short`. Hoje nulo: `null`.
+
+**Erro comum** — ler como probabilidade de a assimetria subir ou cair. É a posição de hoje na própria distribuição passada.
+
+**No painel** — PETR4 em 01/12/2026: **39,47** com 76 observações; VALE3: **12,12** (66).
+
+## Percentil de borboleta (`bfly25_pct_252`)
+
+**O que é** — o mesmo percentil, para o `bfly25` (curvatura do sorriso a 25Δ). Mesmo piso de 60 valores.
+
+**Erro comum** — ler como julgamento de preço do sorriso. É a posição histórica da curvatura, nada além.
+
+**No painel** — PETR4 em 01/12/2026: **82,89** com 76 observações; VALE3: **81,82** (66).
+
+## Percentil da inclinação a termo (`ts_slope_pct_252`)
+
+**O que é** — o mesmo percentil, para `ts_slope_30_90` (IV a 90 dias menos a de 30). Costuma ter quase as 252 observações.
+
+**Erro comum** — confundir inclinação positiva com "mercado calmo": é o formato do termo, não o nível.
+
+**No painel** — PETR4 em 01/12/2026: **50,8** com 250 observações; em 02/12/2026, BOVA11 **33,73** com 252.
+
+## Observações do percentil (`n_obs_rr25`, `n_obs_bfly25`, `n_obs_ts_slope`)
+
+**O que é** — quantidade de valores não nulos usados em cada percentil de skew. O piso é 60; com menos, o percentil sai `null` com `warmup_short`.
+
+**Erro comum** — ignorar o `n`. 76 observações (PETR4) já dão número, mas com amostra pequena perto do piso; e `n_obs` alto não garante valor, porque o `rr25` de hoje também precisa existir (BOVA11 tem 58 observações e `rr25` nulo hoje: percentil `null` sem flag).
+
+**No painel** — ALOS3 em 02/12/2026: `n_obs_rr25 = 38`, `rr25_pct_252 = null` com `warmup_short`; RENT3: `n_obs_ts_slope = 53`, percentil `null`.
+
+## Amostra curta de percentil (`warmup_short`)
+
+**O que é** — flag do percentil quando há menos de 60 valores na janela de 252 sessões. O campo sai `null`.
+
+**Erro comum** — preencher com percentil de janela menor. O piso existe para o número não parecer mais firme do que é. Hoje nulo não acende a flag: o campo de origem já é nulo.
+
+**No painel** — ALOS3 em 02/12/2026 (38 observações de `rr25` e `bfly25`, 45 de `ts_slope`); RENT3 (53 de `ts_slope`).
+
+## Movimento implícito até o evento (`event_moves`)
+
+**O que é** — seção do `context` (e resumo no `brief`) com um item por evento de Copom, FOMC, IPCA e resultado dentro do horizonte. Para cada um: a sessão de efeito, o par de vencimentos que o cerca (`maturity_1`, `maturity_2`), o terceiro vencimento da vol de base (`maturity_3`), as IVs, a vol a termo do intervalo do evento (`fwd_vol_pct`), a vol de base (`base_vol_pct`), o `implied_move_pct` e o realizado nas últimas ocorrências (`past`). Tudo calculado na leitura, nada gravado.
+
+**Erro comum** — ler como previsão. É o que a estrutura a termo **atribui** ao evento acima de um intervalo sem evento; o mercado pode andar mais, menos ou em outro dia.
+
+**No painel** — Copom de 09/12/2026 em VALE3 e PETR4 (sessão de efeito 10/12): a estrutura a termo não atribui excesso (`no_excess_variance`).
+
+## Sessão de efeito (`effect_session`)
+
+**O que é** — a sessão em que o evento aparece no preço: IPCA e FOMC na própria data; Copom e resultado na sessão seguinte (a decisão sai depois do fechamento; a hora do balanço não vem da CVM, por isso `timing_assumed`). O calendário é o do lake e, à frente dele, dia útil menos feriado.
+
+**Erro comum** — usar a data do evento. Para o Copom de 09/12/2026 a sessão de efeito é **10/12/2026**.
+
+**No painel** — `events[].effect_session`.
+
+## Vol a termo do intervalo do evento (`fwd_vol_pct`)
+
+**O que é** — `100 × √(w / (t2 − t1))`, com `w = σ2²·t2 − σ1²·t1` (σ em fração, `t` em anos de 252): a volatilidade média a termo entre o último vencimento com IV **antes** da sessão de efeito e o primeiro **depois**. Em % a.a.
+
+**Erro comum** — comparar com a IV ATM de 30 dias. É vol a termo de um intervalo curto, que pode ser menor que a de qualquer um dos dois vencimentos.
+
+**No painel** — PETR4, Copom de 09/12/2026: **30,454370**; VALE3: **29,901534**.
+
+## Vol de base (`base_vol_pct`)
+
+**O que é** — vol a termo do intervalo **seguinte** `(T2, T3]`, `σ_base² = (σ3²·t3 − σ2²·t2) / (t3 − t2)`, em % a.a.: a referência de "intervalo sem evento" contra a qual se mede o excesso. Só vale se nenhum evento da lista cair nesse intervalo.
+
+**Erro comum** — achar que é a vol esperada do papel. É a vol a termo do trecho seguinte do mesmo termo, com a mesma limitação de dado.
+
+**No painel** — PETR4, Copom de 09/12/2026: **33,007816**; VALE3: **29,954198**.
+
+## Vols dos vencimentos do par (`iv1_pct`, `iv2_pct`)
+
+**O que é** — a IV ATM, em % a.a., do último vencimento com IV antes da sessão de efeito (`iv1_pct`, de `maturity_1`) e do primeiro depois (`iv2_pct`, de `maturity_2`); são as entradas de `fwd_vol_pct`. Ficam de fora do resumo do `brief`.
+
+**Erro comum** — ler a diferença `iv2_pct − iv1_pct` como o prêmio do evento. A vol a termo do intervalo (`fwd_vol_pct`) pesa cada IV pelo prazo; só a diferença simples engana quando os prazos são distintos.
+
+**No painel** — PETR4, Copom de 09/12/2026 (02/12/2026): `iv1_pct` **33,418497** (04/12) e `iv2_pct` **31,329893** (11/12) — termo invertido, e por isso sem excesso.
+
+## Terceiro vencimento (`maturity_3`)
+
+**O que é** — o vencimento `T3` usado para a vol de base: o próximo com IV depois de `T2`. Sem `T3`, `base_vol_pct` e `implied_move_pct` saem `null` com `no_base_interval`.
+
+**Erro comum** — esperar que seja o mensal. É o próximo vencimento **com IV**, semanal ou mensal.
+
+**No painel** — Copom de 09/12/2026: `maturity_1` 04/12, `maturity_2` 11/12, `maturity_3` 18/12 (VALE3 e PETR4).
+
+## Movimento implícito do evento (`implied_move_pct`)
+
+**O que é** — `100 × √x`, com `x = w − σ_base²·(t2 − t1)`, quando `x > 0`: o movimento de **1 desvio** que a estrutura a termo atribui ao evento acima da vol de um intervalo sem evento. Em pontos percentuais do preço. Não é previsão nem probabilidade.
+
+**Erro comum** — ler como alvo, faixa garantida ou chance de movimento. E ler `null` como "sem risco": sem excesso positivo no termo (`no_excess_variance`), o campo é `null`, o que quer dizer "a estrutura a termo não separa o evento do resto".
+
+**No painel** — BOVA11, Copom/FOMC/IPCA no horizonte de 02/12/2026: **1,117%**. VALE3 e PETR4 no Copom de 09/12 saem `null`, com termo invertido.
+
+## Realizado nas ocorrências anteriores (`past`, `move_pct`, `past_median_pct`, `n_past`)
+
+**O que é** — `past` é a lista das ocorrências (`date` e `move_pct`, o movimento realizado do dia); `past_median_pct` é a mediana de `|ln(C_e / C_{e−1})|` em pontos percentuais, com fechamento **ajustado**, nas até 8 ocorrências anteriores do mesmo tipo (resultado: datas da CVM; macro: datas passadas do calendário), e quantas foram usadas (`n_past`). Com `n_past < 3`, flag `few_occurrences`.
+
+**Erro comum** — comparar a mediana com o `implied_move_pct` como se fosse uma verificação do implícito. São amostras distintas e a mediana de poucas ocorrências é frágil.
+
+**No painel** — Copom de 09/12/2026 em VALE3 e PETR4: `n_past = 0`, `past_median_pct = null`, `few_occurrences` (o calendário só tem datas futuras).
+
+## Sem par de vencimentos (`no_event_bracket`)
+
+**O que é** — flag de `event_moves` quando não há vencimento com IV antes da sessão de efeito **e** outro depois. Os campos de vol a termo e o movimento saem `null`.
+
+**Erro comum** — ler como erro do papel. Só quer dizer que o termo do papel não tem dois vencimentos com IV em volta da data.
+
+**No painel** — no `brief` de 02/12/2026, 54 dos eventos (de 87 em 29 papéis) saem `no_event_bracket`.
+
+## Sem intervalo de base e sem excesso (`no_base_interval`, `no_excess_variance`)
+
+**O que é** — `no_base_interval`: não há `T3` com IV, ou outro evento da lista cai em `(T2, T3]`, ou a vol de base ao quadrado é ≤ 0. `no_excess_variance`: `x ≤ 0`, isto é, a vol a termo do evento não passa da vol de base. Nos dois, `implied_move_pct = null`.
+
+**Erro comum** — forçar um número. Sem intervalo de base limpo, ou com termo invertido, o implícito não é separável.
+
+**No painel** — Copom de 09/12/2026: `x` = −6,25e−6 (VALE3) e −3,2152e−4 (PETR4) → `no_excess_variance`.
+
+## Poucas ocorrências e horário suposto (`few_occurrences`, `timing_assumed`)
+
+**O que é** — `few_occurrences`: menos de 3 ocorrências passadas do mesmo tipo (`n_past < 3`). `timing_assumed`: o evento é resultado e a hora de divulgação não vem da CVM; a sessão de efeito é suposta como a seguinte.
+
+**Erro comum** — tratar a mediana de 1 ou 2 ocorrências como padrão do papel, ou o horário suposto como fato.
+
+**No painel** — resultados trazem `timing_assumed`; macro traz `few_occurrences` enquanto o calendário não acumula passado.
+
+## Calendário macro por tipo (`by_kind`, `covered_until`)
+
+**O que é** — no `health` (`f15.macro_calendar`), `by_kind = {copom, fomc, ipca}`, cada um com `covered_until`: a última data do tipo na agenda. `stale` continua com a regra de 60 dias para o fim da cobertura (`valid_until`), e `next_event` é lido pela **última sessão do lake**, não pelo relógio.
+
+**Erro comum** — achar que a agenda mensal vence junto: o Copom pode estar coberto até 2027-12-08 enquanto o IPCA acaba em 2027-01-12.
+
+**No painel** — 02/12/2026: Copom até **2027-12-08**, FOMC até **2027-11-17**, IPCA até **2027-01-12**; `stale = true`.
+
+## Calendário macro vencido (`macro_calendar_expired`)
+
+**O que é** — erro (e flag em `events_ahead`) quando `valid_until` é anterior à sessão: a agenda acabou e nenhum evento futuro aparece.
+
+**Erro comum** — ler agenda vazia como "sem eventos". Com a flag, o que falta é a data, não o evento.
+
+**No painel** — não ocorre em 02/12/2026 (`valid_until` 2027-01-12).
+
+## O que mudou desde ontem (`changes` do screen)
+
+**O que é** — bloco do `screen` com `include=changes`: a diferença de cada medida contra a sessão **anterior do lake** (`previous_session`): `iv_atm_30d_pts`, `rr25_pts`, `n_liquid_series_delta` e `oi_total_change_qty`. Lado ausente → `null` (com `oi_unavailable` para o OI).
+
+**Erro comum** — ler a variação como tendência ou como sinal. É diferença de dois pontos do mesmo papel, e feriados e sessões sem dado mudam a "sessão anterior".
+
+**No painel** — BOVA11 em 02/12/2026: `previous_session` 2026-12-01, `iv_atm_30d_pts` **+0,014409**, `n_liquid_series_delta` **+5**, `oi_total_change_qty` `null` (OI não publicado).
+
+## Variação de IV e risk reversal (`iv_atm_30d_pts`, `rr25_pts`)
+
+**O que é** — `iv_atm_30d` (ou `rr25`) da sessão menos o da sessão anterior do lake, em pontos de volatilidade. Se um dos lados é `null`, o campo é `null`. No `context`, `changes` traz o mesmo `iv_atm_30d_pts` e também `rv20_pts` (a rv de 20 pregões, não a de 30).
+
+**Erro comum** — comparar com a variação de IV de um vencimento: é a IV ATM de 30 dias, interpolada.
+
+**No painel** — PETR4 em 02/12/2026 no `context`: `iv_atm_30d_pts` **−0,444803** e `rv20_pts` **−2,270151**.
+
+## Variação de séries líquidas (`n_liquid_series_delta`)
+
+**O que é** — `n_liquid_series` da sessão menos o da sessão anterior do lake (inteiro, pode ser negativo).
+
+**Erro comum** — ler aumento como "mais liquidez no papel". É contagem de séries que passaram na regra da §6.9 naquele fechamento; o book de fechamento oscila.
+
+**No painel** — BOVA11 em 02/12/2026: **+5** (19 contra 14).
+
+## Variação do OI total do papel (`oi_total_change_qty`)
+
+**O que é** — soma de `total_qty` das opções do papel (por ISIN, nunca por prefixo de ticker), sessão menos sessão anterior, em ações. `null` + `oi_unavailable` se um dos dois dias não tem OI.
+
+**Erro comum** — ler como fluxo comprador ou vendedor. É posição aberta a mais ou a menos.
+
+**No painel** — PETR4 em 01/12/2026: **+27.566.400** ações; em 02/12/2026, `null` (OI não publicado).
+
+## Resumo do dia (`brief`)
+
+**O que é** — tool MCP e rota `GET /api/brief`: uma leitura com as seções em **ordem fixa** — `health` (sessão, cobertura, calendário macro por tipo, OI disponível), `positions` (carteira aberta), `liquid` (papéis com `n_liquid_series ≥ 1`, na ordem do `screen` por `n_liquid_series`, com `fronts`, `vol_clean`, `changes` e `event_moves`), `agenda` (eventos do universo nos próximos `horizon_sessions` pregões) e `notes` (avisos de texto fixo por flag). Mesmos números das rotas individuais.
+
+**Erro comum** — ler a ordem dos papéis como classificação. É contagem de séries líquidas. `liquid.rows[].next_earnings` traz a data do próximo resultado e `agenda.items[]` cada evento com `date`, `kind`, `label` e `tickers` (`null` = todos). E as `notes` não são opinião: cada uma é o texto fixo de uma flag.
+
+**No painel** — 02/12/2026: **29** papéis na seção `liquid`, cerca de 3 s e 52 KB com `horizon_sessions = 10`.
+
+## Horizonte do `brief` (`horizon_sessions`)
+
+**O que é** — número de pregões à frente (1 a 30, default 10) para a `agenda` e para os `event_moves` do `brief`, contado no calendário do lake e, depois dele, no calendário estendido.
+
+**Erro comum** — usar 30 esperando mais dados sem custo: o tamanho cresce e passa de 58 KiB.
+
+**No painel** — `horizon_sessions = 10` em 02/12/2026 → `agenda.until` **2026-12-16**.

@@ -52,17 +52,19 @@ TOOL_SCREEN = (
     "explícito. `include_stock=true` acrescenta a cada linha da página o bloco `stock` "
     "(retorno de 20 sessões, RSI14 e distância do topo de 252 sessões, com stock_version e "
     "flags) lido de metrics_stock. Use quando quiser ler o que o dado diz no dia para o "
-    "universo inteiro. Recortes (F17): `has_options=true` só papéis com opção, "
-    "`min_liquid_series=N` só papéis com ao menos N séries líquidas, `sort=ticker` (padrão) "
-    "ou `sort=n_liquid_series` (contagem de séries líquidas, decrescente), `fields=a,b` só "
-    "essas colunas e `include=fronts,vol_clean,skew_pct,changes`: IV do vencimento semanal e "
-    "do mensal mais próximos com os pulados, vol realizada contra rv20 com a sessão em que o "
-    "dia de choque sai de cada janela, percentis de risk reversal, borboleta e inclinação do "
-    "termo, e a diferença desde a sessão anterior (IV ATM, risk reversal, séries líquidas, "
-    "posição em aberto). Filtros valem antes da paginação (`meta.total` é o total filtrado). "
-    "Não use para prever retorno: não há classe de sinal nem nota; a ordem é por ticker ou "
-    "por contagem de séries líquidas e o recorte de linhas não indica preferência. Antes de "
-    "comentar exposição de um papel, consulte `positions`."
+    "universo inteiro. Recortes (F17/F18): `has_options=true` só papéis com opção, "
+    "`min_liquid_series=N` só papéis com ao menos N séries líquidas, `sort=ticker` (padrão), "
+    "`sort=n_liquid_series` ou uma métrica (`iv_atm_30d`, `iv_pct_252`, `vrp_rv20_pts`, "
+    "`rr25_pct_252`, `days_to_liquidate`) com `order=asc|desc`: `null` no fim e empate por "
+    "papel; `fields=a,b` só essas colunas e `include=fronts,vol_clean,skew_pct,changes`: IV "
+    "do vencimento semanal e do mensal mais próximos com os pulados, vol realizada contra "
+    "rv20 com a sessão em que o dia de choque sai de cada janela, percentis de risk "
+    "reversal, borboleta e inclinação do termo, e a diferença desde a sessão anterior (IV "
+    "ATM, risk reversal, séries líquidas, posição em aberto). Filtros e ordem valem antes da "
+    "paginação (`meta.total` é o total filtrado). Com ordem pedida, `meta.sort_note` diz que "
+    "a ordem é de apresentação, sem classe de sinal e sem nota de mérito. Não use para prever "
+    "retorno: não há classe de sinal nem nota; a ordem e o recorte de linhas não indicam "
+    "preferência. Antes de comentar exposição de um papel, consulte `positions`."
 )
 TOOL_UNDERLYING = (
     "Leitura de um papel: resumo da sessão, estrutura a termo por vencimento, smile de um "
@@ -173,6 +175,7 @@ def screen(
     has_options: bool | None = None,
     min_liquid_series: int = 0,
     sort: str = "ticker",
+    order: str | None = None,
     fields: str | None = None,
     include: str | None = None,
 ) -> dict[str, Any]:
@@ -180,11 +183,13 @@ def screen(
 
     `offset` pagina o universo inteiro; `meta.next_offset` é `null` na última
     página (mesmo contrato de `GET /api/screen`). `include_stock=true` põe o
-    bloco `stock` em cada linha da página. F17.1: `has_options`,
-    `min_liquid_series` e `sort` (`ticker` | `n_liquid_series`) filtram e
-    ordenam antes da paginação (`meta.total` = total filtrado); `fields`
-    recorta colunas; `include` aceita `fronts`, `vol_clean`, `skew_pct`,
-    `changes`.
+    bloco `stock` em cada linha da página. `has_options` e `min_liquid_series`
+    filtram antes da paginação. `sort` aceita `ticker`, `n_liquid_series` e as
+    métricas `iv_atm_30d`, `iv_pct_252`, `vrp_rv20_pts`, `rr25_pct_252` e
+    `days_to_liquidate`, com `order=asc|desc`: `null` no fim, empate por
+    `underlying`; a ordem é de apresentação (`meta.sort_note`), sem nota.
+    `fields` recorta colunas; `include` aceita `fronts`, `vol_clean`,
+    `skew_pct` e `changes`.
     """
     return _safe(
         lambda: payloads.screen_payload(
@@ -196,6 +201,7 @@ def screen(
             has_options=has_options,
             min_liquid_series=min_liquid_series,
             sort=sort,
+            order=order,
             fields=fields,
             include=include,
         )

@@ -83,6 +83,36 @@ def parse_offset(value: object) -> int:
     return value
 
 
+def rounded_public(value: object) -> float | None:
+    """Arredondamento **canônico da borda**: 6 casas; não finito vira `None`.
+
+    É a mesma função que `jsonable` usa em todo float publicado. A ordenação do
+    `screen` por métrica (F18.13) a reusa para ordenar pelo número que a tela
+    mostra, em vez de reimplementar o arredondamento em paralelo.
+    """
+    if value is None:
+        return None
+    number = float(value)
+    if not math.isfinite(number):
+        return None
+    # 6 casas matam o ruído de ponto flutuante (0,10000000000000009) sem perder
+    # grega nenhuma (regra do AGENTS: arredondar só na borda).
+    return round(number, 6)
+
+
+def public_difference(left: object, right: object) -> float | None:
+    """Diferença dos dois números **como publicados** (cada um em 6 casas).
+
+    Usada pela chave `vrp_rv20_pts` do `screen`: `iv_atm_30d` e `rv20` são
+    serializados antes de subtrair, então a ordem bate com a conta que o usuário
+    faria olhando a linha — não com a diferença dos floats brutos do lake.
+    """
+    first, second = rounded_public(left), rounded_public(right)
+    if first is None or second is None:
+        return None
+    return round(first - second, 6)
+
+
 def jsonable(value: Any) -> Any:
     """Converte datas e dataclasses para JSON (listas/dicts recursivos).
 
@@ -99,11 +129,7 @@ def jsonable(value: Any) -> Any:
     if isinstance(value, date | datetime):
         return value.isoformat()
     if isinstance(value, float):
-        if not math.isfinite(value):
-            return None
-        # arredondamento só na borda (regra do AGENTS); 6 casas matam o ruído de
-        # ponto flutuante (0,10000000000000009) sem perder grega nenhuma.
-        return round(value, 6)
+        return rounded_public(value)
     return value
 
 

@@ -1004,8 +1004,62 @@ GAP_PRICE_FLOOR_BRL = 1.0
 """Piso do fechamento anterior para a marca `gap` (`2 ¢ → 3 ¢` é +50% e não é nada)."""
 
 
-SCREEN_SORTS = ("ticker", "n_liquid_series")
-"""Ordens neutras do `screen` (F17.1)."""
+SCREEN_SORTS = (
+    "ticker",
+    "n_liquid_series",
+    "iv_atm_30d",
+    "iv_pct_252",
+    "vrp_rv20_pts",
+    "rr25_pct_252",
+    "days_to_liquidate",
+)
+"""Chaves de ordenação do `screen` (F17.1 + F18.13/ADR-098).
+
+As cinco métricas são **apresentação**: ordenam a tabela que o usuário já vê,
+sem score, sem corte "top N" e sem classe (ADR-023/024/098). `p_itm_rn` fica
+fora de propósito (ADR-099, contrato f18 §6.2).
+"""
+
+SCREEN_METRIC_SORTS = (
+    "iv_atm_30d",
+    "iv_pct_252",
+    "vrp_rv20_pts",
+    "rr25_pct_252",
+    "days_to_liquidate",
+)
+"""As cinco métricas novas da F18.13 — explícitas, não `SCREEN_SORTS[2:]`.
+
+`ticker` e `n_liquid_series` ficam de fora porque suas ordens sem `order` são o
+contrato da F17.1 (brief e tela de Hoje) e não podem mudar em silêncio se a
+tupla de chaves ganhar outro elemento.
+"""
+
+SCREEN_ORDERS = ("asc", "desc")
+"""Sentidos aceitos por `order` (F18.13): validação estrita, sem normalizar."""
+
+SCREEN_SORT_NOTE = "ordem de apresentação; não é recomendação nem classe de sinal"
+"""Texto exato de `meta.sort_note` (contrato f18 §6.1) — não editar."""
+
+
+def screen_effective_order(order: str | None) -> str | None:
+    """Valida `order` e devolve o valor **efetivo** (ou `None`).
+
+    O contrato f18 §6.1 fixa `order ∈ {asc, desc}`: `ASC`, `Desc` e `" desc "`
+    são `400 bad_request` com a lista, não são normalizados. Quem publica o
+    valor em `summary.filter.order` usa o que esta função devolve, para nunca
+    divergir da ordem aplicada.
+    """
+    if order is None:
+        return None
+    if not isinstance(order, str) or order not in SCREEN_ORDERS:
+        raise SourceFailure(
+            SourceError(
+                code="bad_request",
+                message=f"order inválido ({order!r})",
+                hint=f"use um de {list(SCREEN_ORDERS)}",
+            )
+        )
+    return order
 
 DAYS_WINDOW_TRADES = 5
 """Sessões da soma `trades_5d` (a janela da regra §6.9)."""
@@ -2614,29 +2668,49 @@ class QueryService:
             return list(rows)
         return list(rows[: max(0, int(max_rows))])
 
-    @staticmethod
     def screen_select(
+        self,
         rows: Sequence[ScreenRow],
         has_options: bool | None = None,
         min_liquid_series: int = 0,
         sort: str = "ticker",
+        order: str | None = None,
+        bundle: ScreenBundle | None = None,
     ) -> list[ScreenRow]:
-        """Filtro e ordem **neutros** do painel (F17.1) — antes da paginação.
+        """Filtro e ordem do painel (F17.1 + F18.13) — **antes** da paginação.
 
-        `has_options`: `True` = `n_expiries > 0`; `False` = `n_expiries == 0`;
-        `None` = todas. `min_liquid_series`: `n_liquid_series >=` valor. `sort`:
-        `ticker` (a ordem do universo) ou `n_liquid_series` (desc, depois
-        `n_expiries` desc, `n_series` desc, `underlying` asc — a ordem do bloco
-        de liquidez do F5-E). Não existe ordem por IV/VRP/percentil (ADR-024).
+        `has_options`/`min_liquid_series` filtram como na F17.1. A ordem tem dois
+        regimes, para não mudar resposta antiga:
+
+        - sem `order` e com `sort` em (`ticker`, `n_liquid_series`): ordem da
+          F17.1 byte a byte (alfabética / `n_liquid_series` desc com desempate
+          `n_expiries` desc, `n_series` desc, `underlying` asc);
+        - com `order` explícito ou com uma das cinco métricas novas: `null`
+          sempre no fim (nos dois sentidos), empate por `underlying` asc. As
+          métricas novas sem `order` default `desc` (não existiam antes, logo
+          não há resposta antiga a proteger).
+
+        É apresentação (ADR-098): sem score, sem "top N" e sem classe de sinal.
+        O valor ordenado é o **publicado**: usa `rounded_public`/`public_difference`
+        de `api.serialize`, as mesmas funções de `jsonable`, para a ordem bater
+        com o número que a tela mostra. Em particular `vrp_rv20_pts` subtrai as
+        componentes já arredondadas (`iv_atm_30d − rv20` publicados), não os
+        floats brutos do lake nem o `vrp` gravado com rv30. `rr25_pct_252` vem
+        da mesma leitura em lote de `include=skew_pct` (`bundle` obrigatório).
+        `order` é estrito (`asc`/`desc`, sem normalizar — contrato f18 §6.1).
         """
         if sort not in SCREEN_SORTS:
             raise SourceFailure(
                 SourceError(
                     code="bad_request",
                     message=f"sort inválido ({sort!r})",
-                    hint=f"use um de {list(SCREEN_SORTS)} (ordenar por IV/VRP não existe — ADR-024)",
+                    hint=(
+                        f"use um de {list(SCREEN_SORTS)} "
+                        "(ordem de apresentação; sem nota nem classe)"
+                    ),
                 )
             )
+        order = screen_effective_order(order)
         if min_liquid_series < 0:
             raise SourceFailure(
                 SourceError(
@@ -2652,16 +2726,64 @@ class QueryService:
             selected = [row for row in selected if row.n_expiries == 0]
         if min_liquid_series > 0:
             selected = [row for row in selected if row.n_liquid_series >= min_liquid_series]
-        if sort == "n_liquid_series":
-            selected.sort(
-                key=lambda row: (
-                    -row.n_liquid_series,
-                    -row.n_expiries,
-                    -row.n_series,
-                    row.underlying,
+
+        if order is None and sort in ("ticker", "n_liquid_series"):
+            if sort == "n_liquid_series":
+                selected.sort(
+                    key=lambda row: (
+                        -row.n_liquid_series,
+                        -row.n_expiries,
+                        -row.n_series,
+                        row.underlying,
+                    )
                 )
-            )
-        return selected
+            return selected
+
+        direction = order or ("desc" if sort in SCREEN_METRIC_SORTS else "asc")
+        if sort == "ticker":
+            return sorted(selected, key=lambda row: row.underlying, reverse=direction == "desc")
+
+        # Import local para não fechar ciclo no carregamento: `b3o.api` importa
+        # a app, que importa `payloads`, que importa este módulo. As funções são
+        # as mesmas usadas por `jsonable` — uma só definição de "número publicado".
+        from b3o.api.serialize import public_difference, rounded_public
+
+        skew_values: Mapping[str, object] = {}
+        if sort == "rr25_pct_252":
+            if bundle is None:
+                raise SourceFailure(
+                    SourceError(
+                        code="bad_request",
+                        message="sort=rr25_pct_252 exige o bundle da sessão",
+                        hint="chame screen_select com bundle=service.screen_bundle(date)",
+                    )
+                )
+            skew_values = self._skew_pct_by_paper(bundle.session, bundle.model_version)
+
+        def metric(row: ScreenRow) -> float | int | None:
+            if sort == "n_liquid_series":
+                return row.n_liquid_series
+            if sort == "vrp_rv20_pts":
+                return public_difference(row.iv_atm_30d, row.rv20)
+            if sort == "iv_atm_30d":
+                return rounded_public(row.iv_atm_30d)
+            if sort == "iv_pct_252":
+                return rounded_public(row.iv_pct_252)
+            if sort == "days_to_liquidate":
+                return rounded_public(row.days_to_liquidate)
+            block = skew_values.get(row.underlying)
+            value = block.get("rr25_pct_252") if isinstance(block, Mapping) else None
+            return rounded_public(value)
+
+        with_value = [(metric(row), row) for row in selected]
+        present = [(value, row) for value, row in with_value if value is not None]
+        absent = [row for value, row in with_value if value is None]
+        if direction == "asc":
+            present.sort(key=lambda pair: (pair[0], pair[1].underlying))
+        else:
+            present.sort(key=lambda pair: (-pair[0], pair[1].underlying))
+        absent.sort(key=lambda row: row.underlying)
+        return [row for _value, row in present] + absent
 
     def screen_bundle(self, date: date | None = None) -> ScreenBundle:
         """Mesma computação de `screen`, com a sessão e os papéis fora do universo.

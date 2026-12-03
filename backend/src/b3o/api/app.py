@@ -304,15 +304,18 @@ def create_app() -> FastAPI:
         has_options: bool | None = None,
         min_liquid_series: int = 0,
         sort: str = "ticker",
+        order: str | None = None,
         fields: str | None = None,
         include: str | None = None,
     ) -> dict[str, Any]:
-        """Painel descritivo da sessão (resumo + uma página alfabética via `offset`).
+        """Painel descritivo da sessão (resumo + uma página via `offset`).
 
-        F17.1: `has_options`, `min_liquid_series` e `sort` (`ticker` |
-        `n_liquid_series`) filtram/ordenam antes da paginação; `fields` recorta
-        colunas; `include` pede blocos opcionais (validado; blocos chegam nos
-        pacotes seguintes).
+        F17.1: `has_options`, `min_liquid_series` e `sort` filtram/ordenam antes
+        da paginação; `fields` recorta colunas; `include` pede blocos opcionais.
+        F18.13: `sort` também aceita `iv_atm_30d`, `iv_pct_252`, `vrp_rv20_pts`,
+        `rr25_pct_252` e `days_to_liquidate`, com `order=asc|desc` (`null` no
+        fim, empate por `underlying`); com ordenação pedida, `meta.sort_note`
+        diz que a ordem é de apresentação. Valor inválido é `400 bad_request`.
 
         `include_stock=true` acrescenta o bloco `stock` (recorte de
         `metrics_stock`) a cada linha da página; sem ele a resposta é a de antes.
@@ -326,6 +329,7 @@ def create_app() -> FastAPI:
             has_options=has_options,
             min_liquid_series=min_liquid_series,
             sort=sort,
+            order=order,
             fields=fields,
             include=include,
         )

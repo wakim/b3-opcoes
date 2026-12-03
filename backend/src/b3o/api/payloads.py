@@ -36,8 +36,11 @@ from b3o.ingest.errors import SourceError, SourceFailure
 from b3o.prediction import METRIC_SPECS
 from b3o.query.service import (
     ALL_CONTEXT_SECTIONS,
+    SCREEN_METRIC_SORTS,
+    SCREEN_SORT_NOTE,
     PredictionRecord,
     QueryService,
+    screen_effective_order,
 )
 
 
@@ -60,6 +63,7 @@ def screen_payload(
     has_options: bool | None = None,
     min_liquid_series: int = 0,
     sort: str = "ticker",
+    order: str | None = None,
     fields: str | None = None,
     include: str | None = None,
 ) -> dict[str, Any]:
@@ -80,6 +84,12 @@ def screen_payload(
     (recorte de `metrics_stock`: `ret_20d_pct`/`rsi14`/`dist_high_252_pct` +
     `stock_version`/`flags`), uma leitura por chamada. `False` (default) não
     acrescenta a chave — o payload é exatamente o de antes.
+
+    F18.13: `sort` também aceita `iv_atm_30d`, `iv_pct_252`, `vrp_rv20_pts`,
+    `rr25_pct_252` e `days_to_liquidate`, com `order=asc|desc`; `null` vai para
+    o fim e empate desempata por `underlying`. Quando ordenação foi pedida,
+    `meta.sort_note` traz o texto fixo de apresentação (contrato f18 §6.1).
+    Sem `sort`/`order`, o payload continua byte a byte o de antes.
     """
     limit = clamp_page_size(max_rows)
     start = max(0, int(offset))
@@ -90,12 +100,23 @@ def screen_payload(
             f"min_liquid_series inválido ({min_liquid_series!r})", "use um inteiro >= 0"
         )
     filtered = has_options is not None or min_liquid_series != 0 or sort != "ticker"
+    # Validação estrita (contrato f18 §6.1): o valor efetivo é o que a função
+    # devolve, e é ele que vai para `summary.filter.order` — nunca o bruto.
+    effective_order = screen_effective_order(order)
+    # Só a ordem nova ganha nota: `sort=n_liquid_series` sem `order` continua
+    # byte a byte a resposta da F17.1 (usada pelo brief e pela tela de Hoje).
+    sort_requested = sort in SCREEN_METRIC_SORTS or effective_order is not None
     bundle = service.screen_bundle(_as_date(date))
     selected = (
         service.screen_select(
-            bundle.rows, has_options=has_options, min_liquid_series=min_liquid_series, sort=sort
+            bundle.rows,
+            has_options=has_options,
+            min_liquid_series=min_liquid_series,
+            sort=sort,
+            order=effective_order,
+            bundle=bundle,
         )
-        if filtered
+        if filtered or sort_requested
         else bundle.rows
     )
     summary = aggregate(
@@ -148,13 +169,16 @@ def screen_payload(
     }
     if "oi_unmapped" in readings_meta:
         data["summary"]["oi_unmapped"] = readings_meta["oi_unmapped"]
-    if filtered:
-        data["summary"]["filter"] = {
+    if filtered or effective_order is not None:
+        filter_block: dict[str, Any] = {
             "has_options": has_options,
             "min_liquid_series": min_liquid_series,
             "sort": sort,
             "matched": len(selected),
         }
+        if effective_order is not None:
+            filter_block["order"] = effective_order
+        data["summary"]["filter"] = filter_block
     payload = envelope(
         data,
         as_of_session=bundle.session,
@@ -167,6 +191,8 @@ def screen_payload(
         meta["offset"] = start
         next_offset = start + int(meta.get("returned", 0))
         meta["next_offset"] = next_offset if next_offset < len(selected) else None
+        if sort_requested:
+            meta["sort_note"] = SCREEN_SORT_NOTE
     return payload
 
 

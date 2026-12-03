@@ -75,7 +75,6 @@ from b3o.derive.realized import (
     dominant_day,
     flag_unexplained,
 )
-from b3o.derive.vrp import iv_percentile_252
 from b3o.derive.sensitivity import SENSITIVITY_THRESHOLD_PTS, iv_forward_sensitivity_pts
 from b3o.derive.structure import PayoffPoint, StructureLeg, StructureResult, evaluate
 from b3o.derive.vol_context import (
@@ -1524,7 +1523,10 @@ ALL_CONTEXT_SECTIONS: tuple[str, ...] = (
     "history_position",
     "changes",
 )
-"""Seções da tool `context` (contrato F15 §6)."""
+"""Seções da tool `context` (contrato F15 §6) pedidas por padrão."""
+
+OPT_IN_CONTEXT_SECTIONS: tuple[str, ...] = ("event_moves",)
+"""Seções que só saem quando pedidas por nome (contrato F17 §0.1: o padrão não muda)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -3185,13 +3187,14 @@ class QueryService:
                 SourceError(code="ticker_not_found", message="ticker vazio", hint="informe o papel")
             )
         wanted = tuple(sections)
-        unknown = [name for name in wanted if name not in ALL_CONTEXT_SECTIONS]
+        known_sections = ALL_CONTEXT_SECTIONS + OPT_IN_CONTEXT_SECTIONS
+        unknown = [name for name in wanted if name not in known_sections]
         if unknown:
             raise SourceFailure(
                 SourceError(
                     code="bad_request",
                     message=f"seção(ões) desconhecida(s): {unknown}",
-                    hint=f"use: {', '.join(ALL_CONTEXT_SECTIONS)}",
+                    hint=f"use: {', '.join(known_sections)}",
                 )
             )
         if not 1 <= horizon_days <= 365:
@@ -3231,7 +3234,7 @@ class QueryService:
             output["market"] = self._context_market(row)
 
         adj = scale_events = cash_events = None
-        if any(name in wanted for name in ("vol", "dividends")):
+        if any(name in wanted for name in ("vol", "dividends", "event_moves")):
             adj, scale_events, cash_events = self._context_adjusted(paper, session)
         if "vol" in wanted:
             output["vol"] = self._context_vol(paper, session, row, adj, flags, notes)
@@ -3250,6 +3253,16 @@ class QueryService:
         if "events_ahead" in wanted:
             output["events_ahead"] = self._context_events_ahead(
                 paper, session, horizon_days, scale_events, cash_events, notes, flags
+            )
+        if "event_moves" in wanted:
+            ahead = output.get("events_ahead")
+            if not isinstance(ahead, dict):
+                # só para ler a lista: flags/notas do calendário saem na seção pedida
+                ahead = self._context_events_ahead(
+                    paper, session, horizon_days, scale_events, cash_events, [], []
+                )
+            output["event_moves"] = self._context_event_moves(
+                paper, session, ahead, adj, flags
             )
 
         if paper not in state.universe:
@@ -3638,9 +3651,13 @@ class QueryService:
             # Arquivo existe e é válido, mas a lista está vazia: também é ausência.
             flags.append("macro_calendar_missing")
         valid_until = self._macro_valid_until()
-        if valid_until is not None and (valid_until - date.today()).days < 60:
+        reference = lake[-1] if lake else session
+        # §7.1: a "hoje" do calendário é a última sessão do lake, nunca o relógio.
+        if valid_until is not None and valid_until < reference:
+            flags.append("macro_calendar_expired")
+        elif valid_until is not None and (valid_until - reference).days < 60:
             # §5/§7: o calendário precisa de atualização. Mesma regra do `health`
-            # (valid_until − hoje < 60 dias); é propriedade do arquivo, não do dado.
+            # (valid_until − última sessão < 60 dias); é propriedade do arquivo.
             flags.append("macro_calendar_stale")
         for item in macro:
             when = item.get("date")
@@ -3690,6 +3707,101 @@ class QueryService:
             ],
             "truncated": len(ordered) > 60,
         }
+
+    def _context_event_moves(
+        self,
+        ticker: str,
+        session: date,
+        ahead: Mapping[str, object],
+        adj: object,
+        flags: list[str],
+    ) -> dict[str, object]:
+        """`event_moves` (F17.6, contrato §6): movimento implícito até cada evento à frente.
+
+        Lê só o que o `underlying.term` já mostra (`iv_atm` por vencimento via
+        `_term_rows`) e o fechamento ajustado da F15; nada é gravado.
+        """
+        wanted = [
+            item
+            for item in (ahead.get("events") or [])  # type: ignore[union-attr]
+            if isinstance(item, dict) and item.get("kind") in EVENT_MOVE_KINDS
+        ]
+        if not wanted:
+            return {"events": []}
+        try:
+            rows = self._chain_rows(ticker, session)
+        except SourceFailure:
+            rows = []
+        term = _term_rows(rows, self._stored_term(ticker, session)) if rows else []
+        lake = self.lake_calendar()
+        known = [day for day in lake if day > session]
+        history: dict[str, list[date]] = defaultdict(list)
+        for item in self.earnings_rows():
+            if item.ticker == ticker and item.kind == "actual" and item.date < session:
+                history["earnings"].append(item.date)
+        macro, _ = self._context_macro()
+        for item in macro:
+            when = item.get("date")
+            kind = str(item.get("kind"))
+            if isinstance(when, date) and when < session and kind in EVENT_MOVE_KINDS:
+                history[kind].append(when)
+        closes: dict[date, float] = {}
+        previous_of: dict[date, date] = {}
+        if adj is not None:
+            dates = list(adj.dates)  # type: ignore[attr-defined]
+            values = list(adj.close)  # type: ignore[attr-defined]
+            closes = {day: float(value) for day, value in zip(dates, values, strict=True)}
+            previous_of = {dates[i]: dates[i - 1] for i in range(1, len(dates))}
+        result: list[dict[str, object]] = []
+        for item in wanted:
+            day = date.fromisoformat(str(item["date"]))
+            kind = str(item["kind"])
+            effect = _effect_session(day, kind, lake, known)
+            block = _event_move_block(term, session, day, kind, effect)
+            past: list[dict[str, object]] = []
+            for earlier in sorted(set(history.get(kind, [])), reverse=True):
+                moved = _effect_session(earlier, kind, lake, lake)
+                before = previous_of.get(moved)
+                if before is None or moved not in closes:
+                    continue
+                if closes[before] <= 0 or closes[moved] <= 0:
+                    continue
+                past.append(
+                    {
+                        "date": earlier.isoformat(),
+                        "move_pct": 100.0 * abs(math.log(closes[moved] / closes[before])),
+                    }
+                )
+                if len(past) == 8:
+                    break
+            moves = sorted(float(entry["move_pct"]) for entry in past)  # type: ignore[arg-type]
+            middle = len(moves) // 2
+            median = (
+                None
+                if not moves
+                else moves[middle]
+                if len(moves) % 2
+                else (moves[middle - 1] + moves[middle]) / 2.0
+            )
+            event_flags = list(block.pop("flags"))  # type: ignore[arg-type]
+            if kind == "earnings":
+                event_flags.append("timing_assumed")
+            if len(past) < 3:
+                event_flags.append("few_occurrences")
+            result.append(
+                {
+                    "date": day.isoformat(),
+                    "kind": kind,
+                    "status": item.get("status"),
+                    "effect_session": effect.isoformat(),
+                    **block,
+                    "past": past,
+                    "past_median_pct": median,
+                    "n_past": len(past),
+                    "flags": sorted(set(event_flags)),
+                }
+            )
+        return {"events": result}
 
     def _context_macro(self) -> tuple[list[dict[str, object]], str | None]:
         path = Path(__file__).resolve().parent.parent / "data" / "macro_calendar.yaml"
@@ -5857,15 +5969,18 @@ class QueryService:
     def _skew_pct_by_paper(
         self, session: date, model_version: int, paper: str | None = None
     ) -> dict[str, dict[str, object]]:
-        """`skew_pct` (F17.5): percentil inclusivo de 252 valores não nulos do modelo corrente."""
+        """`skew_pct` (F17.5): percentil inclusivo dos valores não nulos do modelo corrente
+        nas 252 sessões do lake que terminam em `session` (≥ 60 valores)."""
         paths = self._partitions_for("metrics_underlying", None)
         if not paths:
             return {}
+        window = [day for day in self.lake_calendar() if day <= session][-252:]
+        start = window[0] if window else session
         sql = (
             "SELECT underlying, refdate, rr25, bfly25, ts_slope_30_90"
-            " FROM read_parquet(?) WHERE refdate <= ? AND model_version = ?"
+            " FROM read_parquet(?) WHERE refdate >= ? AND refdate <= ? AND model_version = ?"
         )
-        params: list[object] = [session, model_version]
+        params: list[object] = [start, session, model_version]
         if paper is not None:
             sql += " AND underlying = ?"
             params.append(paper)
@@ -6360,7 +6475,6 @@ class QueryService:
             return replace(
                 cached[1],
                 expected_last_session=expected_value,
-                f15=_macro_stale(cached[1].f15),
             )
         # Um cálculo por vez: chamada concorrente (ou o pré-aquecimento do startup)
         # espera o que já está em andamento e reaproveita o resultado.
@@ -6372,8 +6486,7 @@ class QueryService:
                 return replace(
                     cached[1],
                     expected_last_session=expected_value,
-                    f15=_macro_stale(cached[1].f15),
-                )
+                    )
             value = self._health_uncached()
             if isinstance(value.lake_years, list):
                 # a chave precisa cobrir os anos que este cálculo enxergou
@@ -6383,7 +6496,6 @@ class QueryService:
         return replace(
             value,
             expected_last_session=expected_value,
-            f15=_macro_stale(value.f15),
         )
 
     def _health_key(self, years: object) -> tuple[object, ...]:
@@ -6548,12 +6660,40 @@ class QueryService:
             result["macro_calendar"] = {"error": note}
         else:
             valid_until = self._macro_valid_until()
-            upcoming = [item["date"] for item in macro if item["date"] >= date.today()]
-            result["macro_calendar"] = {
+            # §7.1: a referência é a última sessão do lake, nunca o relógio.
+            reference = last_session
+            upcoming = (
+                [item["date"] for item in macro if reference and item["date"] >= reference]
+            )
+            by_kind: dict[str, dict[str, object]] = {}
+            for item in macro:
+                kind = str(item["kind"])
+                current = by_kind.get(kind, {}).get("covered_until")
+                if current is None or item["date"].isoformat() > current:
+                    by_kind[kind] = {"covered_until": item["date"].isoformat()}
+            block: dict[str, object] = {
                 "valid_until": valid_until.isoformat() if valid_until else None,
                 "next_event": min(upcoming).isoformat() if upcoming else None,
-                "stale": None,
+                "stale": (
+                    None
+                    if valid_until is None or reference is None
+                    else (valid_until - reference).days < 60
+                ),
+                "by_kind": dict(sorted(by_kind.items())),
             }
+            if valid_until is not None and reference is not None and valid_until < reference:
+                block["error"] = {
+                    "code": "macro_calendar_expired",
+                    "message": (
+                        f"valid_until {valid_until.isoformat()} é anterior à sessão "
+                        f"{reference.isoformat()}: a agenda macro não cobre mais o presente"
+                    ),
+                    "hint": (
+                        "rode `python scripts/macro_refresh.py --apply` ou atualize o YAML "
+                        "por fonte oficial"
+                    ),
+                }
+            result["macro_calendar"] = block
         result["f15_failures"] = list(prepare.f15_failures)
         return result
 
@@ -7163,25 +7303,6 @@ def _pct_252(values: Sequence[object], current: object) -> float | None:
     return 100.0 * sum(1 for value in window if value <= target) / len(window)
 
 
-def _macro_stale(f15: object) -> object:
-    """Recalcula `macro_calendar.stale` fora do cache (§7: depende do relógio)."""
-    if not isinstance(f15, dict):
-        return f15
-    macro = f15.get("macro_calendar")
-    if not isinstance(macro, dict) or not macro.get("valid_until"):
-        return f15
-    try:
-        valid_until = date.fromisoformat(str(macro["valid_until"]))
-    except ValueError:
-        return f15
-    updated = dict(f15)
-    updated["macro_calendar"] = {
-        **macro,
-        "stale": (valid_until - date.today()).days < 60,
-    }
-    return updated
-
-
 def _unique(values: Sequence[str]) -> list[str]:
     seen: set[str] = set()
     result: list[str] = []
@@ -7565,14 +7686,14 @@ def _implied_div(
 
 
 _WEEKLY_TICKER = re.compile(r"\dW\d+$")
-"""Marcador de semanal: `W\d+` **depois de dígito** (armadilha 6: `BOVAW170` é put de novembro)."""
+r"""Marcador de semanal: `W\d+` **depois de dígito** (armadilha 6: `BOVAW170` é put de novembro)."""
 
 _VOL_WINDOWS: tuple[int, ...] = (20, 30, 60)
 """Janelas de RV do pipeline (`RV_WINDOWS`), em barras."""
 
 
 def _maturity_kinds(rows: Sequence[ChainRow]) -> dict[date, str]:
-    """`vencimento -> weekly|monthly` por maioria de tickers com `\dW\d+$` (F17.3)."""
+    r"""`vencimento -> weekly|monthly` por maioria de tickers com `\dW\d+$` (F17.3)."""
     total: Counter[date] = Counter()
     weekly: Counter[date] = Counter()
     for row in rows:
@@ -7677,25 +7798,103 @@ def _vol_clean_block(
     }
 
 
+EVENT_MOVE_KINDS: frozenset[str] = frozenset({"earnings", "copom", "fomc", "ipca"})
+
+
+def _effect_session(
+    day: date, kind: str, lake: Sequence[date], known: Sequence[date]
+) -> date:
+    """Sessão em que o evento aparece no preço (F17.6 §6.1).
+
+    `ipca`/`fomc`: a própria data (primeira sessão ≥ data); `copom`/`earnings`: a
+    sessão seguinte (decisão/balanço depois do fechamento — a hora de `earnings` é
+    suposta, flag `timing_assumed`). O calendário é o do lake e, à frente dele,
+    "dia útil menos feriado".
+    """
+    known_all = sorted({*lake, *known})
+    sessions = trading_sessions(day, day + timedelta(days=12), known=known_all)
+    after = [value for value in sessions if value > day] if kind in {"copom", "earnings"} else [
+        value for value in sessions if value >= day
+    ]
+    return after[0] if after else day
+
+
+def _event_move_block(
+    term: Sequence[TermRow], session: date, event_day: date, kind: str, effect: date
+) -> dict[str, object]:
+    """Par de vencimentos e variância a termo em volta da sessão de efeito (§6.2–6.4)."""
+    candidates = [row for row in term if row.iv_atm is not None and row.iv_atm > 0]
+    lower = [row for row in candidates if row.t > 0 and row.maturity < effect]
+    upper = [row for row in candidates if row.maturity >= effect]
+    block: dict[str, object] = {
+        "t1": None,
+        "t2": None,
+        "maturity_1": None,
+        "maturity_2": None,
+        "iv1_pct": None,
+        "iv2_pct": None,
+        "fwd_vol_pct": None,
+        "implied_move_pct": None,
+        "flags": [],
+    }
+    flags: list[str] = block["flags"]  # type: ignore[assignment]
+    if not lower or not upper:
+        flags.append("no_event_bracket")
+        return block
+    first = lower[-1]
+    second = upper[0]
+    sigma1 = float(first.iv_atm) / 100.0  # type: ignore[arg-type]
+    sigma2 = float(second.iv_atm) / 100.0  # type: ignore[arg-type]
+    t1, t2 = float(first.t), float(second.t)
+    block.update(
+        t1=t1,
+        t2=t2,
+        maturity_1=first.maturity.isoformat(),
+        maturity_2=second.maturity.isoformat(),
+        iv1_pct=float(first.iv_atm),  # type: ignore[arg-type]
+        iv2_pct=float(second.iv_atm),  # type: ignore[arg-type]
+    )
+    if t2 <= t1:
+        flags.append("no_event_bracket")
+        return block
+    total = sigma2 * sigma2 * t2 - sigma1 * sigma1 * t1
+    if total > 0:
+        block["fwd_vol_pct"] = 100.0 * math.sqrt(total / (t2 - t1))
+    excess = total - sigma1 * sigma1 * (t2 - t1)
+    if excess > 0:
+        block["implied_move_pct"] = 100.0 * math.sqrt(excess)
+    else:
+        flags.append("no_excess_variance")
+    return block
+
+
 def _skew_pct_block(
     series: Mapping[str, Sequence[float]], today_ok: Mapping[str, bool]
 ) -> dict[str, object]:
-    """Percentil inclusivo de 252 valores (F17.5) — o de `derive.vrp.iv_percentile_252`.
+    """Percentil inclusivo (F17.5, contrato §5) sobre os valores não nulos que a janela de
+    252 sessões do lake tem; o chamador já recortou a janela.
 
-    Hoje nulo → `null` sem flag nova; menos de 252 valores → `null` + `warmup_short`.
+    Hoje nulo → `null` sem flag nova; menos de 60 valores → `null` + `warmup_short`.
+    Publica `n_obs_rr25`/`n_obs_bfly25`/`n_obs_ts_slope` (valores não nulos da janela).
     """
     block: dict[str, object] = {}
     flags: list[str] = []
-    for key in ("rr25_pct_252", "bfly25_pct_252", "ts_slope_pct_252"):
+    for key, count_key in (
+        ("rr25_pct_252", "n_obs_rr25"),
+        ("bfly25_pct_252", "n_obs_bfly25"),
+        ("ts_slope_pct_252", "n_obs_ts_slope"),
+    ):
         values = series.get(key, ())
+        block[count_key] = len(values)
         if not values or not today_ok.get(key, False):
             block[key] = None
-        elif len(values) < 252:
+        elif len(values) < 60:
             block[key] = None
             if "warmup_short" not in flags:
                 flags.append("warmup_short")
         else:
-            block[key] = iv_percentile_252(list(values)[-252:])
+            today = values[-1]
+            block[key] = 100.0 * sum(1 for value in values if value <= today) / len(values)
     block["flags"] = flags
     return block
 
@@ -8258,6 +8457,7 @@ __all__ = [
     "PrepareState",
     "QueryService",
     "ALL_CONTEXT_SECTIONS",
+    "OPT_IN_CONTEXT_SECTIONS",
     "ContextDetail",
     "ContextEvent",
     "RateNode",

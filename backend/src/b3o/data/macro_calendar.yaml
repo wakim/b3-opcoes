@@ -22,11 +22,28 @@
 #    lista só até 11/12/2026 — a data de janeiro sai da página do produto.)
 # - Payroll: https://www.bls.gov/schedule/news_release/empsit.htm (HTTP 403 no
 #   container em 01/12/2026; nenhuma data entra sem leitura da página oficial)
+# Atualizado por scripts/macro_refresh.py na sessão 2026-12-02 (IBGE API + página do Fed; Copom não é parseável).
 valid_until: 2027-01-12
 notes:
   - "payroll fora: bls.gov respondeu 403 ao container em 01/12/2026"
   - "IPCA 2027: só 12/01/2027 publicado (ref 12/2026); fev–jun/2027 ainda fora"
 events:
+  - {date: 2025-12-10, kind: fomc, label: "Fomc — decisão", source: "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"}
+  - {date: 2026-01-28, kind: fomc, label: "Fomc — decisão", source: "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"}
+  - {date: 2026-03-18, kind: fomc, label: "Fomc — decisão", source: "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"}
+  - {date: 2026-04-10, kind: ipca, label: "IPCA — divulgação", source: "https://www.ibge.gov.br/estatisticas/economicas/precos-e-custos/9256-indice-nacional-de-precos-ao-consumidor-amplo.html?t=calendario"}
+  - {date: 2026-04-29, kind: fomc, label: "Fomc — decisão", source: "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"}
+  - {date: 2026-05-12, kind: ipca, label: "IPCA — divulgação", source: "https://www.ibge.gov.br/estatisticas/economicas/precos-e-custos/9256-indice-nacional-de-precos-ao-consumidor-amplo.html?t=calendario"}
+  - {date: 2026-06-12, kind: ipca, label: "IPCA — divulgação", source: "https://www.ibge.gov.br/estatisticas/economicas/precos-e-custos/9256-indice-nacional-de-precos-ao-consumidor-amplo.html?t=calendario"}
+  - {date: 2026-06-17, kind: fomc, label: "Fomc — decisão", source: "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"}
+  - {date: 2026-07-10, kind: ipca, label: "IPCA — divulgação", source: "https://www.ibge.gov.br/estatisticas/economicas/precos-e-custos/9256-indice-nacional-de-precos-ao-consumidor-amplo.html?t=calendario"}
+  - {date: 2026-07-29, kind: fomc, label: "Fomc — decisão", source: "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"}
+  - {date: 2026-08-11, kind: ipca, label: "IPCA — divulgação", source: "https://www.ibge.gov.br/estatisticas/economicas/precos-e-custos/9256-indice-nacional-de-precos-ao-consumidor-amplo.html?t=calendario"}
+  - {date: 2026-09-11, kind: ipca, label: "IPCA — divulgação", source: "https://www.ibge.gov.br/estatisticas/economicas/precos-e-custos/9256-indice-nacional-de-precos-ao-consumidor-amplo.html?t=calendario"}
+  - {date: 2026-09-16, kind: fomc, label: "Fomc — decisão", source: "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"}
+  - {date: 2026-10-09, kind: ipca, label: "IPCA — divulgação", source: "https://www.ibge.gov.br/estatisticas/economicas/precos-e-custos/9256-indice-nacional-de-precos-ao-consumidor-amplo.html?t=calendario"}
+  - {date: 2026-10-28, kind: fomc, label: "Fomc — decisão", source: "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"}
+  - {date: 2026-11-12, kind: ipca, label: "IPCA — divulgação", source: "https://www.ibge.gov.br/estatisticas/economicas/precos-e-custos/9256-indice-nacional-de-precos-ao-consumidor-amplo.html?t=calendario"}
   - {date: 2026-12-09, kind: copom, label: "Copom — decisão", source: "https://www.bcb.gov.br/estabilidadefinanceira/copom"}
   - {date: 2026-12-09, kind: fomc, label: "Fomc — decisão", source: "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"}
   - {date: 2026-12-11, kind: ipca, label: "IPCA — divulgação", source: "https://www.ibge.gov.br/estatisticas/economicas/precos-e-custos/9256-indice-nacional-de-precos-ao-consumidor-amplo.html?t=calendario"}

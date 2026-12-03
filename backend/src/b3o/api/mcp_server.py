@@ -106,7 +106,9 @@ TOOL_CONTEXT = (
     "proventos, eventos datados à frente, atividade em opções, aluguel e posição no "
     "próprio histórico. Use quando precisar situar um papel antes de comentar uma opção "
     "ou estrutura. Não use para prever preço nem para escolher operação: nenhum campo é "
-    "alvo ou probabilidade. Para a cadeia use `chain`; para IV, skew e termo use "
+    "alvo ou probabilidade. `sections=event_moves` (só por nome) traz o movimento que a "
+    "estrutura a termo atribui até Copom/Fomc/IPCA/resultado e os movimentos realizados nas "
+    "ocorrências anteriores. Para a cadeia use `chain`; para IV, skew e termo use "
     "`underlying`."
 )
 TOOL_POSITIONS = (

@@ -1113,8 +1113,8 @@ com Copom/FOMC em 09/12.
 
 **Estado da F17 (02/12/2026):** F17.0 `c3bfa15`/`fc2ca79` (contrato, com `exits_on = p + W − 1` e
 janela do percentil de skew em 252 sessões / ≥ 60 valores); P1 (F17.1/F17.2) `d274ee1`; P2
-(F17.3–F17.5) `1105724`; P3 (F17.6, F17.7 e o ajuste do percentil) em execução nesta data. Faltam
-P4 (F17.8, F17.9 e a correção do `rv20_pts` do `context`) e P5 (F17.10/F17.11). O que ficou de fora
+(F17.3–F17.5) `1105724`; P3 (F17.6, F17.7 e o ajuste do percentil) commitado em 02/12/2026. Faltam
+P4 (F17.8, F17.9, a correção do `rv20_pts` do `context` e a **fórmula revista do `implied_move_pct`** — contrato §6.4) e P5 (F17.10/F17.11). O que ficou de fora
 da F17 entrou na **F18**, por decisão do dono.
 
 ---
@@ -1173,7 +1173,7 @@ e o `AGENTS.md` com o que foi reaberto.
 | **Lacunas de dado** | | | |
 | F18.2 | OI tardio: o `prepare-watch` consulta o status do BDI e, quando o OI da sessão já com métrica é publicado, roda o recálculo da sessão (`metrics --date`) uma vez; `health` mostra `oi_pending_session` | S1 | 3 h |
 | F18.3 | Negócios sem truncamento: tabela do BDI → `trades_full` na `chain`/`series`/liquidez quando a fonte cobre; senão `trades_truncated` continua | S2 | 3 h |
-| F18.4 | Calendário macro: IPCA pela API do IBGE e payroll pela fonte que responder, dentro do `macro_refresh.py` da F17.7 | S3, S4 | 2 h |
+| F18.4 | Calendário macro: o YAML mora **dentro da imagem** (`src/b3o/data`), então o `macro_refresh.py` da F17.7 roda à mão no `test`; mover a agenda para um arquivo no lake (`/data/macro_calendar.yaml`, com o da imagem como semente) e ligar o refresh no `prepare-watch`; Copom (página do BCB é SPA sem datas — achar a API oficial) e payroll pela fonte que responder. IPCA (IBGE `/api/v3/calendario/9256`) e FOMC (HTML do Fed) já leem | S3, S4 | 3 h |
 | F18.5 | Skew com cobertura maior: `rr25`/`bfly25` no primeiro vencimento com ≥ 5 strikes na banda (com `skew_maturity` gravado) → **`model_version` 10** + backfill integral; valores das sessões que já tinham `rr25` no mesmo vencimento ficam iguais | S8 | 4 h |
 | **Achados laterais** | | | |
 | F18.6 | Parar de calcular e gravar `signal_class` (coluna fica nula; junto com o backfill do F18.5, sem backfill próprio) | F18.5 | 1 h |

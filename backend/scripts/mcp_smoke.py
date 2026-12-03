@@ -63,6 +63,7 @@ TOOLS = (
     "positions",
     "structure_eval",
     "context",
+    "brief",
 )
 STRUCTURE = {
     "underlying": TICKER,
@@ -534,6 +535,38 @@ def verify_errors(bodies: Iterable[dict[str, Any]]) -> None:
     check("Traceback" not in text and "File \"" not in text, "nenhum traceback na resposta")
 
 
+BRIEF_SECTIONS = ["health", "positions", "liquid", "agenda", "notes"]
+
+
+def verify_brief(body: dict[str, Any], health: dict[str, Any]) -> None:
+    """F17.9: seções na ordem fixa, sessão do health, < 60 KB e sem vocabulário proibido."""
+    data = body.get("data") or {}
+    order = [key for key in data if key in BRIEF_SECTIONS]
+    check(order == BRIEF_SECTIONS, "brief traz as 5 seções na ordem fixa", json.dumps(order))
+    check(
+        body.get("as_of_session") == (health.get("data") or {}).get("last_session"),
+        "brief as_of_session = health.last_session",
+        str(body.get("as_of_session")),
+    )
+    text = json.dumps(body, ensure_ascii=False, separators=(",", ":"))
+    size = len(text.encode("utf-8"))
+    check(size < 60_000, "brief < 60 KB", f"{size} bytes")
+    hits = sorted(set(BRIEF_BANNED.findall(text)))
+    check(not hits, "brief sem vocabulário preditivo", json.dumps(hits))
+    rows = (data.get("liquid") or {}).get("rows") or []
+    check(
+        all(row.get("n_liquid_series", 0) >= 1 for row in rows) and len(rows) > 0,
+        "brief liquid: só papéis com série líquida",
+        str(len(rows)),
+    )
+
+
+BRIEF_BANNED = re.compile(
+    r"premium_rich|premium_cheap|signal_class|acerto|ranking|caro|barato|recomend|previs",
+    re.IGNORECASE,
+)
+
+
 async def main_async() -> int:
     print(f"MCP  {MCP_URL}\nHTTP {HTTP_URL}\n")
     errors: list[dict[str, Any]] = []
@@ -544,7 +577,7 @@ async def main_async() -> int:
         names = [tool.name for tool in tools.tools]
         check(
             names == list(TOOLS),
-            "tools/list = as 9 tools (F3/F4 + positions + context)",
+            "tools/list = as 10 tools (F3/F4 + positions + context + brief)",
             json.dumps(names),
         )
         for tool in tools.tools:
@@ -824,6 +857,8 @@ async def main_async() -> int:
         verify_errors(errors)
 
         verify_limits_and_banned()
+
+        verify_brief(await call(client, "brief", {}), health)
 
     failed = [label for ok, label in RESULTS if not ok]
     print(f"\n{len(RESULTS) - len(failed)}/{len(RESULTS)} critérios PASS")

@@ -70,8 +70,7 @@ def screen_payload(
     do universo inteiro e ganha `summary.filter` só quando algum foi usado).
     `fields` recorta colunas (`underlying`, `status`, `exclusion`, `flags`
     sempre vêm). `include` acrescenta blocos às linhas da página: `fronts`,
-    `vol_clean` e `skew_pct` (F17.3–F17.5, em lote); `changes` é validado mas
-    só entra no F17.8.
+    `vol_clean`, `skew_pct` (F17.3–F17.5) e `changes` (F17.8), todos em lote.
 
     `offset` pagina o universo inteiro (289 em 19/11) sem furar o teto de 60 do
     transporte: cada chamada devolve no máximo `limit` linhas e declara
@@ -297,6 +296,20 @@ def context_payload(
         model_version=detail.model_version,
         list_key="events_ahead",
         total=total,
+    )
+
+
+def brief_payload(
+    service: QueryService,
+    date: Any = None,
+    horizon_sessions: int = 10,
+) -> dict[str, Any]:
+    """`GET /api/brief` / tool `brief`: resumo do dia, seções em ordem fixa (F17.9)."""
+    detail = service.brief(_as_date(date), horizon_sessions=horizon_sessions)
+    return envelope(
+        {"horizon_sessions": horizon_sessions, **detail.sections},
+        as_of_session=detail.session,
+        model_version=detail.model_version,
     )
 
 

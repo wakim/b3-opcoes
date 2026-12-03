@@ -119,6 +119,19 @@ TOOL_POSITIONS = (
 )
 
 
+TOOL_BRIEF = (
+    "Resumo descritivo do dia numa chamada só, em ordem fixa: saúde dos dados da sessão, "
+    "posições abertas, os papéis com série líquida (IV ATM, vol realizada, risk reversal, "
+    "vencimentos mais próximos, o que mudou desde a sessão anterior, movimento que a estrutura "
+    "a termo atribui aos eventos próximos), agenda do universo nos próximos pregões "
+    "(vencimentos, Copom/Fomc/IPCA, resultados, datas ex declaradas) e avisos de texto fixo. "
+    "Use quando for abrir a conversa sobre o mercado do dia, antes de aprofundar com `screen`, "
+    "`underlying` ou `context`. Não use para escolher papel ou operação: a ordem dos papéis é "
+    "fixa (número de séries líquidas) e não classifica papéis por mérito, e nenhum campo é alvo, probabilidade ou "
+    "previsão. `horizon_sessions` (1 a 30, padrão 10) delimita a agenda e os eventos dos papéis."
+)
+
+
 def _safe(builder: Callable[[], dict[str, Any]]) -> dict[str, Any]:
     """Executa o construtor de payload; falha de dado vira erro estruturado."""
     try:
@@ -303,7 +316,18 @@ def context(
     )
 
 
+@mcp.tool(description=TOOL_BRIEF)
+def brief(date: str | None = None, horizon_sessions: int = 10) -> dict[str, Any]:
+    """Resumo do dia: saúde, carteira, papéis líquidos, agenda e avisos."""
+    return _safe(
+        lambda: payloads.brief_payload(
+            get_service(), date=date, horizon_sessions=horizon_sessions
+        )
+    )
+
+
 __all__ = [
+    "TOOL_BRIEF",
     "TOOL_CHAIN",
     "TOOL_CONTEXT",
     "TOOL_EVENTS",

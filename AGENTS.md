@@ -481,6 +481,16 @@ Medido nesta máquina em 22/11/2026 — não redescubra:
 - **`no_executable_legs` é HTTP 409 e só existe com `liquid_only=true`.** O default é `false` (só informa), e a estrutura só de ação **não** é bloqueada por `n_liquid_series = 0`. `size_above_volume` **não** bloqueia: é proxy de capacidade da sessão (pedido acima do volume pode ser feito em mais de uma sessão), não impacto estimado.
 - **PETR4 em 01/12/2026 tem 6 séries líquidas entre 603:** `PETRA45`, `PETRL436`, `PETRL44`, `PETRL464`, `PETRM427`, `PETRX653`. ITUB4 tem 340 séries e **0** líquidas. A contagem é por **série** (`metrics_series.is_liquid`), não por strike nem `n_liquid_strikes` do termo.
 
+## Armadilhas da F17 (leitura da decisão, medidas em 03/12/2026)
+
+- **`metrics_series.iv` e `metrics_term.iv_atm` já estão em % a.a.** (30,60), não em fração. Script independente que multiplica por 100 erra 100×; para variância a termo divida por 100 antes de elevar ao quadrado.
+- **`UnderlyingMetricRow` não tinha `rv20`.** O `context.changes.rv20_pts` lia `rv30` em silêncio; trocar só o nome do campo dá `AttributeError` → 500 `internal_error` no `/context`. O campo foi acrescentado ao dataclass e à SQL. PETR4 02/12: `rv20_pts` −0,598875 (era rv30) → **−2,270151**.
+- **`implied_move_pct` revisto (§6.4, ADR-095) continua `null` com termo invertido.** Copom 09/12 (efeito 10/12), sessão 02/12: VALE3 e PETR4 usam T1/T2/T3 = 04/12, 11/12, 18/12; `x` = −6,25e−6 (VALE3) e −3,2152e−4 (PETR4) → `no_excess_variance`. No `brief` de 02/12 (29 papéis, 87 eventos): 18 com valor, 12 `no_excess_variance`, 3 `no_base_interval`, **54 `no_event_bracket`** (papel sem dois vencimentos com IV em volta). Não é bug: é o que o termo diz.
+- **OI da sessão mais recente costuma faltar** (o BDI publica depois do `prepare`): `screen.changes.oi_total_change_qty` sai `null` + `oi_unavailable` na sessão corrente; com `date=` da sessão anterior o número aparece (PETR4 01/12: +27.566.400 ações).
+- **`/api/brief`**: ~3,3 s e 52.222 B no default (`horizon_sessions=10`); com 30 pregões, 60.100 B (58,7 KiB). O brief resume `event_moves` (sem `past`, `t1`/`t2`, `iv1/iv2`); o detalhe fica no `context`.
+- **O regex de vocabulário proibido do `mcp_smoke` pega "ranking" também nas descrições**: escreva "não classifica papéis por mérito", não "não é ranking".
+- **Reiniciar o `app` durante um smoke longo derruba o smoke** (`RemoteProtocolError`/"Server disconnected"); o `context_smoke` leva ~10 min. Não rode `build`/`up` em paralelo.
+
 ## Armazenamento
 
 - Parquet + DuckDB, particionado por `year`, escrita atômica (`tmp/` → `os.replace`).

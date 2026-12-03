@@ -935,6 +935,8 @@ class UnderlyingMetricRow:
     model_version: int
     rr25: float | None = None
     """Risco de cauda 25Δ do papel (F15.13 §4.10); `None` nas leituras antigas."""
+    rv20: float | None = None
+    """RV de 20 pregões (F17.8: `context.changes.rv20_pts` lê esta coluna, não `rv30`)."""
 
 
 SHOCK_WINDOW_BARS = 30
@@ -1368,6 +1370,15 @@ class Portfolio:
     positions: list[PositionSummary]
     total: int
     totals: PortfolioTotals
+
+
+@dataclass(frozen=True, slots=True)
+class BriefDetail:
+    """Resumo do dia (F17.9): seções em ordem fixa, só leitura do que já existe."""
+
+    session: date
+    model_version: int
+    sections: dict[str, object]
 
 
 @dataclass(frozen=True, slots=True)
@@ -2347,7 +2358,7 @@ class QueryService:
             return []
         sql = (
             "SELECT refdate, underlying, underlying_market, iv_atm_30d, rv30, vrp, "
-            "vrp_z_252, signal_class, model_version, rr25 FROM read_parquet(?)"
+            "vrp_z_252, signal_class, model_version, rr25, rv20 FROM read_parquet(?)"
         )
         params: list[object] = [[str(path) for path in paths]]
         clauses: list[str] = []
@@ -2373,6 +2384,7 @@ class QueryService:
                 signal_class=str(row[7]),
                 model_version=int(row[8]),
                 rr25=None if row[9] is None else float(row[9]),
+                rv20=None if row[10] is None else float(row[10]),
             )
             for row in rows
         ]
@@ -3405,10 +3417,12 @@ class QueryService:
         return values
 
     def _context_adjusted(
-        self, ticker: str, as_of: date
+        self, ticker: str, as_of: date, bars: Sequence[StockBar] | None = None
     ) -> tuple[object, list[ScaleEvent], list[CashEvent]]:
-        lake = self.lake_calendar()
-        bars = self.stock_bars_many([ticker], lake[0], as_of).get(ticker, [])
+        """Barras ajustadas do papel; `bars` permite ao `brief` ler as barras em lote."""
+        if bars is None:
+            lake = self.lake_calendar()
+            bars = self.stock_bars_many([ticker], lake[0], as_of).get(ticker, [])
         events = self.strike_events()
         factors = scale_factors(events).get(ticker, {})
         scale = [ScaleEvent(day, factor, "strike_events") for day, factor in factors.items()]
@@ -3715,11 +3729,13 @@ class QueryService:
         ahead: Mapping[str, object],
         adj: object,
         flags: list[str],
+        term_rows: Sequence[TermRow] | None = None,
     ) -> dict[str, object]:
         """`event_moves` (F17.6, contrato §6): movimento implícito até cada evento à frente.
 
         Lê só o que o `underlying.term` já mostra (`iv_atm` por vencimento via
-        `_term_rows`) e o fechamento ajustado da F15; nada é gravado.
+        `_term_rows`) e o fechamento ajustado da F15; nada é gravado. `term_rows`
+        (o `brief`, em lote) dispensa reler a cadeia do papel.
         """
         wanted = [
             item
@@ -3728,11 +3744,14 @@ class QueryService:
         ]
         if not wanted:
             return {"events": []}
-        try:
-            rows = self._chain_rows(ticker, session)
-        except SourceFailure:
-            rows = []
-        term = _term_rows(rows, self._stored_term(ticker, session)) if rows else []
+        if term_rows is not None:
+            term = list(term_rows)
+        else:
+            try:
+                rows = self._chain_rows(ticker, session)
+            except SourceFailure:
+                rows = []
+            term = _term_rows(rows, self._stored_term(ticker, session)) if rows else []
         lake = self.lake_calendar()
         known = [day for day in lake if day > session]
         history: dict[str, list[date]] = defaultdict(list)
@@ -3752,12 +3771,16 @@ class QueryService:
             values = list(adj.close)  # type: ignore[attr-defined]
             closes = {day: float(value) for day, value in zip(dates, values, strict=True)}
             previous_of = {dates[i]: dates[i - 1] for i in range(1, len(dates))}
+        effects_all = sorted(
+            _effect_session(date.fromisoformat(str(entry["date"])), str(entry["kind"]), lake, known)
+            for entry in wanted
+        )
         result: list[dict[str, object]] = []
         for item in wanted:
             day = date.fromisoformat(str(item["date"]))
             kind = str(item["kind"])
             effect = _effect_session(day, kind, lake, known)
-            block = _event_move_block(term, session, day, kind, effect)
+            block = _event_move_block(term, session, day, kind, effect, effects_all)
             past: list[dict[str, object]] = []
             for earlier in sorted(set(history.get(kind, [])), reverse=True):
                 moved = _effect_session(earlier, kind, lake, lake)
@@ -3896,7 +3919,7 @@ class QueryService:
             for name, key in (
                 ("iv_atm_30d", "iv_atm_30d_pts"),
                 ("rr25", "rr25_pts"),
-                ("rv30", "rv20_pts"),
+                ("rv20", "rv20_pts"),
             ):
                 now = getattr(metrics_now, name)
                 before = getattr(metrics_before, name)
@@ -4717,6 +4740,301 @@ class QueryService:
             total=len(details),
             totals=self._portfolio_totals(details),
         )
+
+    # ------------------------------ brief (F17.9) ------------------------------ #
+
+    def brief(self, date: date | None = None, horizon_sessions: int = 10) -> BriefDetail:
+        """Resumo do dia numa leitura (F17.9, contrato §9): saúde, carteira, papéis com série
+        líquida, agenda do universo e avisos fixos por flag. Tudo em lote, nada gravado.
+
+        A **ordem das seções é fixa** (`health`, `positions`, `liquid`, `agenda`, `notes`) e a
+        ordem dos papéis é a do critério `n_liquid_series` do `screen` — nenhuma das duas é
+        classificação por mérito. `event_moves` dos papéis cobre só os eventos dentro de
+        `horizon_sessions` pregões (a lista de eventos considerados para o intervalo-base é a
+        do `context`, 45 dias); a lista `past` fica de fora (o `context` a traz).
+        """
+        if isinstance(horizon_sessions, bool) or not isinstance(horizon_sessions, int):
+            raise SourceFailure(
+                SourceError(
+                    code="bad_request",
+                    message=f"horizon_sessions inválido ({horizon_sessions!r})",
+                    hint="use um inteiro de 1 a 30",
+                )
+            )
+        if not 1 <= horizon_sessions <= 30:
+            raise SourceFailure(
+                SourceError(
+                    code="bad_request",
+                    message=f"horizon_sessions fora do intervalo ({horizon_sessions})",
+                    hint="use um inteiro de 1 a 30",
+                )
+            )
+        bundle = self.screen_bundle(date)
+        session = bundle.session
+        lake = self.lake_calendar()
+        future = trading_sessions(
+            session + timedelta(days=1),
+            session + timedelta(days=4 * horizon_sessions + 20),
+            known=[day for day in lake if day > session],
+        )
+        limit = future[horizon_sessions - 1] if len(future) >= horizon_sessions else session
+        horizon_days = max((limit - session).days, 1)
+
+        health = self.health().to_dict()
+        f15 = health.get("f15")
+        macro_health = f15.get("macro_calendar") if isinstance(f15, dict) else None
+        oi_dates = health.get("oi_available_dates")
+        sections: dict[str, object] = {}
+        sections["health"] = {
+            "last_session": health.get("last_session"),
+            "age_sessions": health.get("age_sessions"),
+            "model_version": health.get("model_version"),
+            "coverage": health.get("coverage"),
+            "last_error": health.get("last_error"),
+            "macro_calendar": macro_health,
+            "oi_available": (
+                session.isoformat() in oi_dates if isinstance(oi_dates, list) else None
+            ),
+        }
+        sections["positions"] = self._brief_positions(session)
+
+        liquid_rows = self.screen_select(
+            bundle.rows, has_options=None, min_liquid_series=1, sort="n_liquid_series"
+        )
+        papers = [row.underlying for row in liquid_rows]
+        readings = self.screen_readings(
+            bundle, liquid_rows, ("fronts", "vol_clean", "skew_pct", "changes")
+        )
+        terms, _kinds = self._terms_by_paper(bundle, papers)
+        macro, macro_note = self._context_macro()
+        past_session = bool(lake) and session < lake[-1]
+        earnings_by_paper: dict[str, list[tuple[date, str]]] = defaultdict(list)
+        wanted_papers = set(papers)
+        for item in self.earnings_rows():
+            if item.ticker in wanted_papers and session < item.date <= session + timedelta(days=45):
+                earnings_by_paper[item.ticker].append(
+                    (item.date, "estimated" if past_session else item.kind)
+                )
+        bars = (
+            self.stock_bars_many(papers, lake[0], session) if papers and lake else {}
+        )
+        liquid: list[dict[str, object]] = []
+        for row in liquid_rows:
+            reading = readings[row.underlying]
+            events: list[dict[str, object]] = []
+            for when, status in earnings_by_paper.get(row.underlying, []):
+                events.append({"date": when.isoformat(), "kind": "earnings", "status": status})
+            for item in macro:
+                when = item.get("date")
+                kind = str(item.get("kind"))
+                if (
+                    isinstance(when, dt.date)
+                    and session < when <= session + timedelta(days=45)
+                    and kind in EVENT_MOVE_KINDS
+                ):
+                    events.append({"date": when.isoformat(), "kind": kind, "status": "macro"})
+            events.sort(key=lambda item: (str(item["date"]), str(item["kind"])))
+            moves: list[dict[str, object]] = []
+            if events:
+                adj, _scale, _cash = self._context_adjusted(
+                    row.underlying, session, bars.get(row.underlying, [])
+                )
+                block = self._context_event_moves(
+                    row.underlying,
+                    session,
+                    {"events": events},
+                    adj,
+                    [],
+                    term_rows=terms.get(row.underlying, []),
+                )
+                for entry in block.get("events", []):  # type: ignore[union-attr]
+                    if date_cls_fromiso(str(entry["date"])) <= limit:  # type: ignore[index]
+                        # o brief é a versão curta: sem `past`, `t1`/`t2`, `status`, `maturity_1`, `iv1/iv2`
+                        # (o `context` traz tudo; ficam `maturity_2`/`maturity_3` e as vols a termo)
+                        compact = {
+                            k: v
+                            for k, v in entry.items()  # type: ignore[union-attr]
+                            if k not in _BRIEF_EVENT_DROP
+                        }
+                        moves.append(compact)
+            skew = reading.get("skew_pct")
+            liquid.append(
+                {
+                    "underlying": row.underlying,
+                    "n_liquid_series": row.n_liquid_series,
+                    "spot_brl": row.spot_brl,
+                    "iv_atm_30d": row.iv_atm_30d,
+                    "iv_pct_252": row.iv_pct_252,
+                    "rv20": row.rv20,
+                    "vol_clean": reading.get("vol_clean"),
+                    "rr25": row.rr25,
+                    "rr25_pct_252": skew.get("rr25_pct_252") if isinstance(skew, dict) else None,
+                    "fronts": _brief_fronts(reading.get("fronts")),
+                    "changes": reading.get("changes"),
+                    "next_earnings": (
+                        None
+                        if row.earnings_next_date is None
+                        else {
+                            "date": row.earnings_next_date.isoformat(),
+                            "kind": row.earnings_next_kind,
+                        }
+                    ),
+                    "flags": list(row.flags),
+                    "event_moves": moves,
+                }
+            )
+        sections["liquid"] = {
+            "order": "n_liquid_series desc, n_expiries desc, n_series desc, underlying asc",
+            "rows": liquid,
+        }
+        sections["agenda"] = self._brief_agenda(
+            bundle, session, limit, horizon_days, macro, horizon_sessions
+        )
+        sections["notes"] = self._brief_notes(bundle, liquid, health, macro_note)
+        return BriefDetail(
+            session=session,
+            model_version=bundle.model_version,
+            sections=sections,
+        )
+
+    def _brief_positions(self, session: date) -> dict[str, object]:
+        """Carteira aberta compacta; falha do journal vira `null` + flag, sem derrubar o brief."""
+        try:
+            portfolio = self.positions(session, max_rows=200, offset=0)
+        except Exception as exc:  # noqa: BLE001 — o journal é PostgreSQL; o brief não depende dele
+            log.warning("brief: journal indisponível (%s)", type(exc).__name__)
+            return {"totals": None, "open": None, "flags": ["journal_unavailable"]}
+        return {
+            "totals": asdict(portfolio.totals),
+            "open": [
+                {
+                    "underlying": item.underlying,
+                    "kind": item.kind,
+                    "pnl_brl": item.pnl_brl,
+                    "pnl_pct": item.pnl_pct,
+                    "days_to_expiry": item.days_to_expiry,
+                    "maturity": item.maturity,
+                    "flags": list(item.flags),
+                }
+                for item in portfolio.positions
+            ],
+            "total": portfolio.total,
+            "flags": [],
+        }
+
+    def _brief_agenda(
+        self,
+        bundle: ScreenBundle,
+        session: date,
+        limit: date,
+        horizon_days: int,
+        macro: Sequence[dict[str, object]],
+        horizon_sessions: int,
+    ) -> dict[str, object]:
+        """Eventos do universo nos próximos `horizon_sessions` pregões (calendário estendido)."""
+        universe = {row.underlying for row in bundle.rows}
+        grouped: dict[tuple[date, str, str], set[str] | None] = {}
+
+        def add(day: date, kind: str, label: str, tickers: Iterable[str] | None) -> None:
+            key = (day, kind, label)
+            if tickers is None:
+                grouped[key] = None
+            elif grouped.get(key, set()) is not None:
+                grouped.setdefault(key, set()).update(tickers)  # type: ignore[union-attr]
+
+        paths = self._partitions_for("metrics_series", session.year)
+        if paths:
+            for (maturity,) in self._fetch(
+                "SELECT DISTINCT maturity FROM read_parquet(?) WHERE refdate = ?"
+                " AND maturity > ? AND maturity <= ?",
+                paths,
+                session,
+                session,
+                limit,
+            ):
+                add(maturity, "expiry", "Vencimento de opção", None)
+        for item in macro:
+            when = item.get("date")
+            if isinstance(when, dt.date) and session < when <= limit:
+                add(when, str(item.get("kind")), str(item.get("label")), None)
+        for item in self.earnings_rows():
+            if item.ticker in universe and session < item.date <= limit:
+                add(item.date, "earnings", "Resultado", [item.ticker])
+        for action in read_corporate_actions(self.data_dir):
+            if action.ticker not in universe:
+                continue
+            for event in declared_ahead([action], as_of=session, horizon_days=horizon_days):
+                if event.date <= limit:
+                    add(event.date, event.kind, event.label, [action.ticker])
+        items = [
+            {
+                "date": key[0].isoformat(),
+                "kind": key[1],
+                "label": key[2],
+                "tickers": None if tickers is None else sorted(tickers),
+            }
+            for key, tickers in sorted(grouped.items(), key=lambda pair: pair[0])
+        ]
+        return {
+            "horizon_sessions": horizon_sessions,
+            "until": limit.isoformat(),
+            "items": items,
+        }
+
+    def _brief_notes(
+        self,
+        bundle: ScreenBundle,
+        liquid: Sequence[Mapping[str, object]],
+        health: Mapping[str, object],
+        macro_note: str | None,
+    ) -> list[str]:
+        """Avisos de texto FIXO por flag/condição; nunca opinião."""
+        notes: list[str] = []
+        exits: list[str] = []
+        shock_dates: Counter[str] = Counter()
+        for item in liquid:
+            vol = item.get("vol_clean")
+            if isinstance(vol, dict) and vol.get("shock_date") is not None:
+                out = vol.get("exits_on")
+                if isinstance(out, dict) and out.get("rv30"):
+                    exits.append(str(out["rv30"]))
+                    shock_dates[str(vol["shock_date"])] += 1
+        if exits:
+            common, how_many = shock_dates.most_common(1)[0]
+            notes.append(
+                f"A volatilidade realizada de 30 pregões de {len(exits)} dos {len(liquid)} papéis "
+                f"com série líquida ainda contém o pregão que mais pesa na variância "
+                f"({how_many} deles por {common}); esse pregão sai da janela entre "
+                f"{min(exits)} e {max(exits)}. O prêmio de volatilidade desses papéis é lido "
+                "com esse contexto."
+            )
+        screen_shocked = sum(1 for row in bundle.rows if row.status == "ok" and row.rv_shock_date)
+        if screen_shocked:
+            notes.append(
+                f"{screen_shocked} papéis do universo têm um único pregão com 50% ou mais da "
+                "variância de 30 pregões (flag rv_shock_day)."
+            )
+        f15 = health.get("f15")
+        macro = f15.get("macro_calendar") if isinstance(f15, dict) else None
+        if isinstance(macro, dict) and macro.get("stale"):
+            notes.append(
+                "O calendário macro está perto do fim da cobertura "
+                f"(valid_until {macro.get('valid_until')}); datas depois disso não aparecem na agenda."
+            )
+        if macro_note:
+            notes.append("O calendário macro não foi lido (macro_calendar_missing).")
+        oi_dates = health.get("oi_available_dates")
+        if isinstance(oi_dates, list) and bundle.session.isoformat() not in oi_dates:
+            notes.append(
+                "As posições em aberto da sessão ainda não foram publicadas: variação de OI e "
+                "dias para liquidar ficam nulos (oi_unavailable)."
+            )
+        if health.get("last_error"):
+            notes.append("A última tentativa de atualização de dados registrou erro (health.last_error).")
+        coverage = health.get("coverage")
+        if isinstance(coverage, dict) and coverage.get("iv_atm_coverage_low"):
+            notes.append("A cobertura de IV ATM de 30 dias da sessão está abaixo do piso (iv_atm_coverage_low).")
+        return notes
 
     def position(self, position_id: str, date: date | None = None) -> PositionDetail:
         """Detalhe as-of; fechada usa o snapshot do close, não mistura sessões."""
@@ -5907,7 +6225,15 @@ class QueryService:
     def _fronts_by_paper(
         self, bundle: ScreenBundle, papers: Iterable[str]
     ) -> dict[str, dict[str, object]]:
-        """`fronts` em lote: uma leitura de `metrics_series`/`metrics_term` da sessão.
+        """`fronts` em lote (F17.3) sobre o termo de `_terms_by_paper`."""
+        terms, kinds = self._terms_by_paper(bundle, papers)
+        return {paper: _fronts_block(terms[paper], kinds[paper]) for paper in terms}
+
+    def _terms_by_paper(
+        self, bundle: ScreenBundle, papers: Iterable[str]
+    ) -> tuple[dict[str, list[TermRow]], dict[str, dict[date, str]]]:
+        """Termo (`TermRow`) e tipo de vencimento por papel, em lote: uma leitura de
+        `metrics_series`/`metrics_term` da sessão.
 
         Monta `ChainRow` enxutos (só o que `_term_rows` lê) e chama o **mesmo**
         `_term_rows` do `underlying.term`, então o número é o do `TermRow`.
@@ -5952,19 +6278,20 @@ class QueryService:
                 )
         stored = self._stored_terms_all(session, by_paper)
         curve = _dedup_curve(self.rates_curve(session)) if by_paper else []
-        result: dict[str, dict[str, object]] = {}
+        terms: dict[str, list[TermRow]] = {}
+        kinds: dict[str, dict[date, str]] = {}
         for paper in wanted:
             rows = by_paper.get(paper, [])
             spot_cents = bundle.spot_close_cents.get(paper)
-            term = _term_rows(
+            terms[paper] = _term_rows(
                 rows,
                 stored.get(paper, {}),
                 spot_brl=None if spot_cents is None else spot_cents / 100.0,
                 curve=curve,
                 with_implied_div=True,
             )
-            result[paper] = _fronts_block(term, _maturity_kinds(rows))
-        return result
+            kinds[paper] = _maturity_kinds(rows)
+        return terms, kinds
 
     def _skew_pct_by_paper(
         self, session: date, model_version: int, paper: str | None = None
@@ -6049,9 +6376,10 @@ class QueryService:
     def screen_readings(
         self, bundle: ScreenBundle, page: Sequence[ScreenRow], include: Sequence[str]
     ) -> dict[str, dict[str, object]]:
-        """Blocos `include=` (F17.3–F17.5) das linhas da **página**, em lote (sem `chain` por papel).
+        """Blocos `include=` (F17.3–F17.5, F17.8) das linhas da **página**, em lote (sem `chain` por papel).
 
-        `changes` não é emitido aqui (F17.8). Devolve `papel -> {bloco: valor}`.
+        `changes` (F17.8) compara com a sessão anterior do lake (`_changes_by_paper`).
+        Devolve `papel -> {bloco: valor}`.
         """
         papers = [row.underlying for row in page]
         out: dict[str, dict[str, object]] = {paper: {} for paper in papers}
@@ -6080,6 +6408,88 @@ class QueryService:
             skew = self._skew_pct_by_paper(bundle.session, bundle.model_version)
             for paper in papers:
                 out[paper]["skew_pct"] = skew.get(paper) or _skew_pct_block({}, {})
+        if "changes" in include:
+            changes = self._changes_by_paper(bundle, papers)
+            for paper in papers:
+                out[paper]["changes"] = changes[paper]
+        return out
+
+    def _changes_by_paper(
+        self, bundle: ScreenBundle, papers: Sequence[str]
+    ) -> dict[str, dict[str, object]]:
+        """Bloco `changes` (F17.8) em lote: sessão do bundle contra a **sessão anterior do lake**.
+
+        Uma leitura de `metrics_underlying`, de `metrics_series` e do OI por sessão para a
+        página inteira (nada de chamada por linha). O vínculo série→papel é pelo ISIN do
+        objeto (`option_map`), nunca pelo prefixo do ticker. Diferença com um lado nulo
+        vira `null`; OI ausente num dos dois dias vira `null` + `oi_unavailable`.
+        """
+        session = bundle.session
+        previous = max((day for day in self.lake_calendar() if day < session), default=None)
+        by_paper = {row.underlying: row for row in bundle.rows}
+        empty: dict[str, object] = {
+            "previous_session": None if previous is None else previous.isoformat(),
+            "iv_atm_30d_pts": None,
+            "rr25_pts": None,
+            "n_liquid_series_delta": None,
+            "oi_total_change_qty": None,
+            "flags": ["no_previous_session"],
+        }
+        if previous is None:
+            return {paper: dict(empty, flags=list(empty["flags"])) for paper in papers}  # type: ignore[call-overload]
+        before_metrics = self._screen_metrics(previous)
+        before_map = self._screen_option_map(previous, bundle.isin_to_ticker)
+        before_counts = self._screen_series_counts(previous, before_map)
+        oi = self.open_interest_totals([session, previous])
+        oi_now, oi_before = oi.get(session, {}), oi.get(previous, {})
+
+        def paper_oi(totals: Mapping[str, int], mapping: Mapping[str, str]) -> dict[str, int]:
+            sums: dict[str, int] = {}
+            for ticker, quantity in totals.items():
+                paper = mapping.get(ticker)
+                if paper is not None:
+                    sums[paper] = sums.get(paper, 0) + quantity
+            return sums
+
+        sums_now = paper_oi(oi_now, bundle.option_map)
+        sums_before = paper_oi(oi_before, before_map)
+        out: dict[str, dict[str, object]] = {}
+        for paper in papers:
+            row = by_paper.get(paper)
+            flags: list[str] = []
+            before = before_metrics.get(paper)
+
+            def diff(now: float | None, then: float | None) -> float | None:
+                if now is None or then is None:
+                    return None
+                return float(now) - float(then)
+
+            iv = diff(
+                None if row is None else row.iv_atm_30d,
+                None if before is None else before.iv_atm_30d,
+            )
+            rr = diff(
+                None if row is None else row.rr25, None if before is None else before.rr25
+            )
+            counts_before = before_counts.get(paper)
+            liquid_delta = (
+                None
+                if row is None or row.status != "ok" or counts_before is None
+                else row.n_liquid_series - counts_before[1]
+            )
+            oi_change: int | None = None
+            if paper in sums_now and paper in sums_before:
+                oi_change = sums_now[paper] - sums_before[paper]
+            else:
+                flags.append("oi_unavailable")
+            out[paper] = {
+                "previous_session": previous.isoformat(),
+                "iv_atm_30d_pts": iv,
+                "rr25_pts": rr,
+                "n_liquid_series_delta": liquid_delta,
+                "oi_total_change_qty": oi_change,
+                "flags": flags,
+            }
         return out
 
     def _shock_bars_by_paper(
@@ -7798,6 +8208,22 @@ def _vol_clean_block(
     }
 
 
+_BRIEF_EVENT_DROP: frozenset[str] = frozenset(
+    {"past", "t1", "t2", "status", "maturity_1", "iv1_pct", "iv2_pct"}
+)
+
+
+def date_cls_fromiso(value: str) -> date:
+    return dt.date.fromisoformat(value)
+
+
+def _brief_fronts(block: object) -> object:
+    """`fronts` do brief sem a lista `skipped` (o `screen` a traz)."""
+    if not isinstance(block, dict):
+        return block
+    return {key: value for key, value in block.items() if key != "skipped"}
+
+
 EVENT_MOVE_KINDS: frozenset[str] = frozenset({"earnings", "copom", "fomc", "ipca"})
 
 
@@ -7820,9 +8246,20 @@ def _effect_session(
 
 
 def _event_move_block(
-    term: Sequence[TermRow], session: date, event_day: date, kind: str, effect: date
+    term: Sequence[TermRow],
+    session: date,
+    event_day: date,
+    kind: str,
+    effect: date,
+    effects_all: Sequence[date] = (),
 ) -> dict[str, object]:
-    """Par de vencimentos e variância a termo em volta da sessão de efeito (§6.2–6.4)."""
+    """Par de vencimentos e variância a termo em volta da sessão de efeito (§6.2–6.4).
+
+    Revisto em 03/12/2026 (ADR-095): o excesso é medido contra a vol a termo do intervalo
+    **seguinte** `(T2, T3]` (`σ_base`), não contra a vol do 1º vencimento — a fórmula antiga
+    reduzia a `(σ2²−σ1²)·t2` e zerava com o termo invertido. `T3` só vale se nenhuma
+    sessão de efeito da lista `effects_all` cair em `(T2, T3]`.
+    """
     candidates = [row for row in term if row.iv_atm is not None and row.iv_atm > 0]
     lower = [row for row in candidates if row.t > 0 and row.maturity < effect]
     upper = [row for row in candidates if row.maturity >= effect]
@@ -7831,9 +8268,11 @@ def _event_move_block(
         "t2": None,
         "maturity_1": None,
         "maturity_2": None,
+        "maturity_3": None,
         "iv1_pct": None,
         "iv2_pct": None,
         "fwd_vol_pct": None,
+        "base_vol_pct": None,
         "implied_move_pct": None,
         "flags": [],
     }
@@ -7860,7 +8299,22 @@ def _event_move_block(
     total = sigma2 * sigma2 * t2 - sigma1 * sigma1 * t1
     if total > 0:
         block["fwd_vol_pct"] = 100.0 * math.sqrt(total / (t2 - t1))
-    excess = total - sigma1 * sigma1 * (t2 - t1)
+    third = next((row for row in candidates if row.t > 0 and row.maturity > second.maturity), None)
+    if third is None or float(third.t) <= t2:
+        flags.append("no_base_interval")
+        return block
+    block["maturity_3"] = third.maturity.isoformat()
+    if any(second.maturity < other <= third.maturity for other in effects_all):
+        flags.append("no_base_interval")
+        return block
+    sigma3 = float(third.iv_atm) / 100.0  # type: ignore[arg-type]
+    t3 = float(third.t)
+    base = (sigma3 * sigma3 * t3 - sigma2 * sigma2 * t2) / (t3 - t2)
+    if base <= 0:
+        flags.append("no_base_interval")
+        return block
+    block["base_vol_pct"] = 100.0 * math.sqrt(base)
+    excess = total - base * (t2 - t1)
     if excess > 0:
         block["implied_move_pct"] = 100.0 * math.sqrt(excess)
     else:

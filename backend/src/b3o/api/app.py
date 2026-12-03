@@ -417,6 +417,13 @@ def create_app() -> FastAPI:
             horizon_days=horizon_days,
         )
 
+    @app.get("/api/brief")
+    def api_brief(date: str | None = None, horizon_sessions: int = 10) -> dict[str, Any]:
+        """Resumo do dia (F17.9): saúde, carteira, papéis com série líquida, agenda e avisos."""
+        return payloads.brief_payload(
+            _service(), date=_date(date), horizon_sessions=horizon_sessions
+        )
+
     @app.get("/api/liquid")
     def api_liquid(
         date: str | None = None,

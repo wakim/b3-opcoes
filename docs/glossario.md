@@ -1366,9 +1366,9 @@ Esta parte descreve o que a F17 acrescentou para responder, numa leitura, **o qu
 
 ## Calendário macro por tipo (`by_kind`, `covered_until`)
 
-**O que é** — no `health` (`f15.macro_calendar`), `by_kind = {copom, fomc, ipca}`, cada um com `covered_until`: a última data do tipo na agenda. `stale` continua com a regra de 60 dias para o fim da cobertura (`valid_until`), e `next_event` é lido pela **última sessão do lake**, não pelo relógio.
+**O que é** — no `health` (`f15.macro_calendar`), `by_kind = {copom, fomc, ipca}`, cada um com `covered_until`: a última data do tipo na agenda. `stale` continua com a regra de 60 dias para o fim da cobertura (`valid_until`), e `next_event` é lido pela **última sessão do lake**, não pelo relógio. Desde a F18.4 a agenda mora em `<data_dir>/macro_calendar.yaml` (volume do lake; a da imagem é semente) e o `prepare-watch` a atualiza **no máximo 1× por dia** só com IPCA (IBGE) e FOMC (Fed), acrescentando data e preservando a linha existente; Copom não tem leitor automático e payroll foi cortado.
 
-**Erro comum** — achar que a agenda mensal vence junto: o Copom pode estar coberto até 2027-12-08 enquanto o IPCA acaba em 2027-01-12.
+**Erro comum** — achar que a agenda mensal vence junto: o Copom pode estar coberto até 2027-12-08 enquanto o IPCA acaba em 2027-01-12. E achar que o refresh diário cobre Copom/payroll: não cobre, por fonte não medida/403.
 
 **No painel** — 02/12/2026: Copom até **2027-12-08**, FOMC até **2027-11-17**, IPCA até **2027-01-12**; `stale = true`.
 

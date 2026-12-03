@@ -82,6 +82,7 @@ from b3o.ingest.errors import SourceError, SourceFailure
 from b3o.ingest.fetch import BROWSER_UA, FetchResult, fetch_cotahist
 from b3o.ingest.fx import fetch_fx
 from b3o.ingest.lending import fetch_lending
+from b3o.ingest.macro import refresh_macro_calendar
 from b3o.ingest.open_interest import fetch_open_interest, fetch_open_interest_window
 from b3o.ingest.parse import KEPT_MARKETS, CotahistRow, iter_cotahist
 from b3o.ingest.rates import fetch_rates_di
@@ -337,9 +338,14 @@ def run_prepare(
                     data_dir, check_service, None, client, quiet=True
                 )
                 lines.extend(trades_lines)
+                _macro_summary, macro_error, macro_lines = _refresh_macro(
+                    config, check_service.lake_calendar(), client, stamp, quiet=True
+                )
+                lines.extend(macro_lines)
                 if oi_late_summary is not None:
                     _save_oi_late_state(data_dir, oi_late_summary)
-                _record_aux_failure(data_dir, trades_error)
+                _record_aux_failure(data_dir, "trades_bdi", trades_error)
+                _record_aux_failure(data_dir, "macro_refresh", macro_error)
                 return PrepareResult(
                     exit_code=0,
                     lines=lines,
@@ -511,6 +517,14 @@ def run_prepare(
         if trades_error is not None:
             f15_failures.append(trades_error)
         lines.extend(trades_lines)
+
+        # 8a2. Agenda macro no lake (F18.4): IPCA/FOMC, no máximo 1× por dia.
+        _macro_summary, macro_error, macro_lines = _refresh_macro(
+            config, lake_sessions, client, stamp
+        )
+        if macro_error is not None:
+            f15_failures.append(macro_error)
+        lines.extend(macro_lines)
 
         # 8b. PTAX (F15.12): uma chamada ao SGS para o intervalo do lake; falha
         #     vai para `f15_failures`, não derruba o prepare nem força o rebuild.
@@ -1379,18 +1393,78 @@ def _late_open_interest(
     ]
 
 
-def _record_aux_failure(data_dir: Path, failure: StageFailure | None) -> None:
-    """Atualiza o `trades_bdi` em `f15_failures` no ciclo que pula a reconstrução.
+def _refresh_macro(
+    config: Config,
+    sessions: list[date],
+    client: httpx.Client,
+    stamp: datetime,
+    *,
+    quiet: bool = False,
+) -> tuple[dict[str, object] | None, StageFailure | None, list[str]]:
+    """Agenda macro do lake: IPCA/FOMC, no máximo 1×/dia (F18.4, contrato §3.3).
+
+    O YAML vive em `<data_dir>/macro_calendar.yaml` (semente da imagem copiada na
+    primeira vez) e o refresh **só acrescenta** datas lidas de fonte oficial. O
+    estado `macro_refresh_state.json` marca o dia: os ciclos seguintes não fazem
+    rede. Falha é auxiliar (`f15_failures`), nunca derruba o prepare; a agenda que
+    estava continua valendo.
+    """
+    if not sessions:
+        return None, None, []
+    try:
+        result = refresh_macro_calendar(
+            config.data_dir,
+            today=stamp.date(),
+            session=sessions[-1],
+            lake_start=sessions[0],
+            client=client,
+        )
+    except (OSError, ValueError) as exc:
+        failure = StageFailure(
+            "macro_refresh",
+            SourceError(
+                code="storage_error",
+                message=f"agenda macro não atualizada: {exc}",
+                hint="confira o volume do lake (B3_DATA_DIR) e a semente da imagem",
+            ),
+        )
+        return None, failure, [f"agenda     FALHOU: {exc}"]
+
+    summary: dict[str, object] = {
+        "skipped": result.skipped,
+        "applied": result.applied,
+        "added": [{"date": day.isoformat(), "kind": kind} for day, kind in result.added],
+        "valid_until": result.valid_until.isoformat() if result.valid_until else None,
+        "sources": result.sources,
+    }
+    if result.skipped:
+        return summary, None, [] if quiet else ["agenda     já atualizada hoje"]
+    if result.error is not None:
+        return summary, StageFailure("macro_refresh", result.error), [
+            f"agenda     FALHOU: {result.error.message}"
+        ]
+    ipca = (result.sources.get("ibge") or {}).get("status", "?")
+    fomc = (result.sources.get("fed") or {}).get("status", "?")
+    valid = result.valid_until.isoformat() if result.valid_until else "—"
+    line = (
+        f"agenda     {len(result.added)} data(s) nova(s) · IPCA {ipca} · FOMC {fomc} · "
+        f"valid_until {valid}"
+    )
+    return summary, None, [line]
+
+
+def _record_aux_failure(data_dir: Path, stage: str, failure: StageFailure | None) -> None:
+    """Atualiza um estágio auxiliar em `f15_failures` no ciclo que pula a reconstrução.
 
     O atalho do watch não monta o `PrepareState` inteiro; sem isto uma falha da
-    fonte de negócios não apareceria no `health`. Remove a entrada antiga do
-    estágio e grava a atual — ou nenhuma, quando ele voltou a funcionar. As
-    outras fontes de `f15_failures` são preservadas.
+    fonte auxiliar (`trades_bdi`, `macro_refresh`) não apareceria no `health`.
+    Remove a entrada antiga do estágio e grava a atual — ou nenhuma, quando ele
+    voltou a funcionar. As outras fontes de `f15_failures` são preservadas.
     """
     previous = load_prepare_state(data_dir)
     if previous.cotahist is None and not previous.universe:
         return
-    rest = tuple(item for item in previous.f15_failures if item.get("stage") != "trades_bdi")
+    rest = tuple(item for item in previous.f15_failures if item.get("stage") != stage)
     wanted = rest if failure is None else (*rest, failure.to_dict())
     if tuple(previous.f15_failures) == wanted:
         return
@@ -1398,7 +1472,7 @@ def _record_aux_failure(data_dir: Path, failure: StageFailure | None) -> None:
         save_prepare_state(data_dir, replace(previous, f15_failures=wanted))
     except OSError as exc:  # diagnóstico não derruba o serviço
         logging.getLogger(__name__).warning(
-            "negócios: sidecar não gravado (%s); o health fica sem a falha", exc
+            "%s: sidecar não gravado (%s); o health fica sem a falha", stage, exc
         )
 
 

@@ -4022,7 +4022,7 @@ class QueryService:
         return {"events": result}
 
     def _context_macro(self) -> tuple[list[dict[str, object]], str | None]:
-        path = Path(__file__).resolve().parent.parent / "data" / "macro_calendar.yaml"
+        path = self._macro_path()
         if not path.is_file():
             return [], "macro_calendar_missing"
         try:
@@ -7187,6 +7187,9 @@ class QueryService:
                     self.data_dir / "raw_cotahist" / f"year={year}" / "part-0.parquet"
                 )
         paths.append(self.data_dir / "corporate_actions" / "part-0.parquet")
+        # F18.4: agenda no lake (refresh do watch) + semente da imagem (fallback).
+        paths.append(self.data_dir / "macro_calendar.yaml")
+        paths.append(self.data_dir / "macro_refresh_state.json")
         paths.append(Path(__file__).resolve().parent.parent / "data" / "macro_calendar.yaml")
         key: list[object] = [tuple(years) if isinstance(years, list) else None]
         for path in paths:
@@ -7375,8 +7378,9 @@ class QueryService:
                         f"{reference.isoformat()}: a agenda macro não cobre mais o presente"
                     ),
                     "hint": (
-                        "rode `python scripts/macro_refresh.py --apply` ou atualize o YAML "
-                        "por fonte oficial"
+                        "o prepare-watch atualiza a agenda 1×/dia (IPCA/FOMC); rode "
+                        "`python scripts/macro_refresh.py --apply` para atualizar "
+                        "agora (o arquivo mora em <data_dir>/macro_calendar.yaml)"
                     ),
                 }
             result["macro_calendar"] = block
@@ -7384,7 +7388,7 @@ class QueryService:
         return result
 
     def _macro_valid_until(self) -> date | None:
-        path = Path(__file__).resolve().parent.parent / "data" / "macro_calendar.yaml"
+        path = self._macro_path()
         try:
             payload = yaml.safe_load(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -7400,6 +7404,19 @@ class QueryService:
             except ValueError:
                 return None
         return None
+
+    def _macro_path(self) -> Path:
+        """Agenda macro: a do **lake** quando existe; senão a semente da imagem.
+
+        F18.4: a agenda vive em `<data_dir>/macro_calendar.yaml` (volume do lake) e
+        o `prepare-watch` a atualiza 1×/dia; a cópia da imagem é só a semente do
+        primeiro uso. Ler a semente quando o lake ainda não tem o arquivo mantém o
+        `context`/`health` funcionando antes do primeiro refresh.
+        """
+        lake = self.data_dir / "macro_calendar.yaml"
+        if lake.is_file():
+            return lake
+        return Path(__file__).resolve().parent.parent / "data" / "macro_calendar.yaml"
 
     def _model_versions(self, state: IngestState | None) -> tuple[int, int, bool, str, str | None]:
         """`(model_version, ingest_model_version, mismatch, source, note)` (F3.0).

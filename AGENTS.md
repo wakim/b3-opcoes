@@ -537,6 +537,18 @@ Resultado em `data/out/f18-fontes-2026-12-03.json`, script `backend/scripts/f18_
 - **O `trades_truncated` agora tem prova, não teto.** `trades_full ≥ 100.000` **e** `trades ≠ trades_full`; sem `trades_full` a flag não é calculável e o campo leva `trades_full_unavailable`. A regra antiga (`trades = 99999`) nunca disparava porque o COTAHIST perde o dígito dos cem mil.
 - **A partição `trades_bdi` entrou na chave do cache do `/api/health`** (bloco `f15.trades_bdi` lê a última data e as linhas dela). Sem o `stat`, o bloco ficaria velho depois do prepare.
 
+## Armadilhas da F18.4 (agenda macro no lake, medidas em 03/12/2026)
+
+- **A agenda agora é dado do lake, não da imagem.** `src/b3o/data/macro_calendar.yaml` é **semente**: `ensure_calendar` copia para `<data_dir>/macro_calendar.yaml` só quando o do lake não existe. `QueryService._macro_path()` lê o do lake e cai para a semente no primeiro uso; o `health` inclui **os dois** e o `macro_refresh_state.json` na chave do cache.
+- **Refresh `1×/dia` por estado, não por relógio do dado.** `macro_refresh_state.json` guarda `refreshed_on` (data de **parede**, exceção declarada como `corporate_actions.collected_on`). O ciclo seguinte do dia não faz rede. Falha de fonte também marca o dia (não martela IBGE/Fed a cada hora) e vai para `f15_failures`.
+- **O refresh roda também no atalho "nada novo" do watch.** Sem isso, um lake que responde 304 o dia inteiro nunca atualizaria a agenda.
+- **`render` NÃO pode re-renderizar todas as linhas.** A primeira implementação reconstruía cada evento com `event_line`, que só sabe escrever IPCA/FOMC — e quebrou na linha de **Copom** (sem fonte automática), deixando a agenda sem gravar. O certo é preservar a linha existente **byte a byte** e só renderizar as `added`; a ordenação por `(data, tipo)` move a linha, não a edita.
+- **`valid_until` é o mínimo de cobertura e só sobe** porque eventos nunca são removidos: `min(covered_until)` sobre o conjunto existente ∪ novo. Data que está no YAML e sumiu da fonte é **relatada**, nunca apagada.
+- **A URL de IPCA nova é a API do IBGE** (`servicodados…/calendario/9256`), não a página do produto: é de onde a data foi lida. As linhas antigas do IPCA (página do produto) ficam como estão.
+- **O IBGE devolve 121 datas desde 2017 e o Fed 54 desde 2021**; o merge aceita todas as futuras (≥ sessão) e só as `HISTORY_PER_KIND` (8) passadas dentro do lake. `produto_id == 9256` é o filtro — `?produto=` no endpoint geral não filtra (F18.0).
+- **A agenda real de 03/12 não tinha data nova** (a semente já estava em dia): o log do watch mostra `0 data(s) nova(s)` e o estado grava `refreshed_on`. A prova de adição usa uma agenda de teste capenga — não espere data nova no YAML real sem publicação do IBGE/Fed.
+- **O script manual `macro_refresh.py` mudou de alvo:** não tem mais `--yaml`; lê/grava `<data-dir>/macro_calendar.yaml` pela mesma rotina e **sonda sempre** (não respeita o pulo diário), gravando só com `--apply`. O relatório manual é `data/out/f18-macro-fontes-AAAA-MM-DD.json`.
+
 ## Armazenamento
 
 - Parquet + DuckDB, particionado por `year`, escrita atômica (`tmp/` → `os.replace`).

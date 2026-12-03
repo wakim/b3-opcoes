@@ -1230,9 +1230,9 @@ Esta parte descreve o que a F17 acrescentou para responder, numa leitura, **o qu
 
 ## Percentil de skew (`skew_pct`)
 
-**O que é** — bloco com o percentil de hoje do `rr25`, da borboleta (`bfly25`) e da inclinação a termo (`ts_slope_30_90`) contra o histórico do mesmo papel, mais `n_obs_*` e `flags`. Mesma definição do percentil da IV: valores não nulos do papel no modelo corrente dentro das últimas 252 sessões do lake, inclusive hoje.
+**O que é** — bloco com o percentil de hoje do `rr25`, da borboleta (`bfly25`) e da inclinação a termo (`ts_slope_30_90`) contra o histórico do mesmo papel, mais `n_obs_*` e `flags`. Mesma definição do percentil da IV: valores não nulos do papel no modelo corrente dentro das últimas 252 sessões do lake, inclusive hoje. A partir do modelo 10 a amostra de `rr25`/`bfly25` pode misturar vencimentos (F18.5); `skew_maturity` diz qual vencimento produziu cada valor e permite filtrar.
 
-**Erro comum** — comparar com o percentil da IV como se tivessem a mesma amostra. A IV tem quase todas as 252 observações; `rr25` e `bfly25` têm dezenas, e o `n_obs` mostra quantas.
+**Erro comum** — comparar com o percentil da IV como se tivessem a mesma amostra, ou supor que todos os valores vieram do mesmo vencimento. A IV tem quase todas as 252 observações; `rr25` e `bfly25` têm dezenas, e o `n_obs` mostra quantas.
 
 **No painel** — PETR4 em 01/12/2026: `rr25_pct_252` 39,47 (76 obs.), `bfly25_pct_252` 82,89 (76), `ts_slope_pct_252` 50,8 (250). Em 02/12/2026 o `rr25` de PETR4 é nulo e os dois primeiros saem `null` sem flag.
 
@@ -1427,3 +1427,37 @@ Esta parte descreve o que a F17 acrescentou para responder, numa leitura, **o qu
 **Erro comum** — usar 30 esperando mais dados sem custo: o tamanho cresce e passa de 58 KiB.
 
 **No painel** — `horizon_sessions = 10` em 02/12/2026 → `agenda.until` **2026-12-16**.
+
+# Nível 5 — vencimento do skew e classes (F18.5/F18.6)
+
+## Risk reversal a 25Δ (`rr25`)
+
+**O que é** — `IV(call 25Δ) − IV(put 25Δ)` em pontos de vol, calculado no vencimento que `skew_maturity` diz (F18.5). Exige a regra da banda: `|Δ|` entre 0,20 e 0,80, pelo menos 5 pontos na banda, 25Δ interpolado nos dois lados e strikes marcados `inconsistent` fora. Sem isso, `rr25` é `null` + `sparse_chain`, nunca extrapolado.
+
+**Erro comum** — chamar de previsão ou comparar com o "skew 25Δ" do OBM (que é `IV(put 25Δ) − IV(put 50Δ)`). É a inclinação realizada daquele vencimento naquela sessão.
+
+**No painel** — a coluna repete o valor gravado; antes do modelo 10 só existia quando o vencimento de hoje tinha grade suficiente.
+
+## Vencimento do skew (`skew_maturity`, `skew_t`)
+
+**O que é** — o vencimento usado em `rr25`/`bfly25` e seu prazo `t` em dias úteis/252, gravados no modelo 10. A regra (ADR-104 revista, S8) escolhe o vencimento de hoje (`atm.front`, ou o mais próximo de 30/252) **quando ele tem `rr25` calculável**; senão escolhe, entre os vencimentos com `rr25` calculável, o de `|t − 30/252|` mínimo (empate → menor `t`). O `bfly25` usa o ATM desse mesmo vencimento.
+
+**Erro comum** — confundir com `front_maturity`. O vencimento da frente continua sendo o do ATM e é ele que comanda `earnings_before_expiry` e os campos `front_*`; `skew_maturity` pode ser outro sem mudar esses campos.
+
+**No painel** — quando os vencimentos diferem, a linha ganha `skew_fallback_maturity`. O campo permite filtrar os percentis de skew por vencimento.
+
+## Vencimento alternativo do skew (`skew_fallback_maturity`)
+
+**O que é** — flag da linha quando `skew_maturity` não é o vencimento de hoje: o de hoje não tinha `rr25` calculável e o skew veio do vencimento mais próximo de 30/252 que tinha. `rr25`/`bfly25` continuam sendo os mesmos números da regra antiga no vencimento de hoje.
+
+**Erro comum** — ler a flag como "dado suspeito" ou como mudança de metodologia da métrica. Ela só diz qual vencimento entrou; a cobertura cresce sem trocar os valores já existentes.
+
+**No painel** — flag de linha, ao lado de `skew_maturity`/`skew_t`.
+
+## Classe de sinal (`signal_class`)
+
+**O que é** — coluna que guardava a classe do portão F1b (`premium_rich`, `premium_cheap`, `skew_anomaly`, `event_pressure`, `none`). O portão não passou (ADR-023) e a F18.6 (modelo 10) parou de calcular a classe: **toda linha nova grava `null`**. A coluna fica no schema somente para ler o histórico do modelo ≤ 9.
+
+**Erro comum** — usar a coluna para ordenar, filtrar ou classificar papel. Não há classe nova; `b3o backtest` conta as linhas sem classe como descarte explícito em vez de inventar `none`.
+
+**No painel** — nenhum campo, tool ou tela lê `signal_class` (ADR-024).

@@ -1340,6 +1340,7 @@ Em qualquer outro caso: adote o default, registre, siga.
 - **Consequência:** skew de vencimentos diferentes entre sessões; o campo `skew_maturity` diz qual.
 - **Revisar em:** F18.0 (medição S8 decide se o ganho de cobertura compensa).
 - **Revisão F18.1 (03/12/2026, sondagem `data/out/f18-fontes-2026-12-03.json`):** S8 `ok`. **Regra revista:** fica o vencimento de hoje quando ele tem `rr25`; senão, o de `|t − 30/252|` mínimo com `rr25`. "Primeiro vencimento com ≥ 5 strikes" mudaria o vencimento em 350 das 10.330 papel-sessões que já têm `rr25`; a regra revista muda 0 e ganha os mesmos +9.649 (cobertura 8,74% → 16,9%). Grava `skew_maturity`/`skew_t` e flag `skew_fallback_maturity`; `front_*` continua do ATM.
+- **Fecho F18.5/F18.6 (03/12/2026):** implementada no modelo 10 com backfill integral (**730 sessões**, exit 0). A prova independente (`backend/scripts/f18_5_proof.py`, sem `b3o`) compara o snapshot do modelo 9 com o lake novo: cobertura de `rr25` **10.330 → 19.979** (8,740386% → 16,904566%, +9.649), `rr25`/`bfly25` **iguais** nas 10.330 papel-sessões que já tinham valor (`EXCEPT ALL` 0/0), os três `front_*` iguais em todas as 118.187 linhas (`EXCEPT ALL` 0/0) e `signal_class` nulo em todas. Números em `data/out/f18-5-2026-12-03/compare.json`.
 
 ## ADR-105 — OI publicado depois do `prepare` é incorporado automaticamente
 

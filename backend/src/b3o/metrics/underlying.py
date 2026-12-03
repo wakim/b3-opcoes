@@ -9,7 +9,8 @@ módulo faz a aritmética do papel:
   `iv_atm(90d) − iv_atm(30d)`, contango positivo, `None` sem bracket);
 - **VRP/z/rank/percentil** vêm de `derive/vrp.py`; a janela é a de 252 sessões
   **incluindo hoje** e o histórico chega pronto do pipeline (nunca do futuro);
-- **skew** vem de `derive/skew.py`, com a mediana/desvio do próprio `rr25`;
+- **skew** vem de `derive/skew.py`: `rr25`/`bfly25` do vencimento escolhido pela
+  regra F18.5 (`skew_maturity`/`skew_t`), que pode não ser o de hoje;
 - **expected move** e **dividendo implícito** vêm de `derive/dist.py`;
 - **dias para liquidar** é `Σ OI ÷ quantidade média negociada 20d` (§6.9), com a
   mesma unidade dos dois lados (ações do ativo-objeto).
@@ -28,7 +29,6 @@ from datetime import date
 
 from b3o.derive.atm import ExpiryAtm
 from b3o.derive.dist import expected_move_1s, implied_div_yield
-from b3o.derive.signal import ClassInput, signal_class
 
 TARGET_T_30D = 30 / 252
 """Tenor de 30 dias úteis — o mesmo `TARGET_T_30D` do `atm.py`."""
@@ -45,6 +45,10 @@ FLAG_NO_30D_BRACKET = "no_30d_bracket"
 
 FLAG_NO_ATM_IV = "no_atm_iv"
 """Sem ATM do vencimento de referência (o `bfly25` depende dele)."""
+
+FLAG_SKEW_FALLBACK_MATURITY = "skew_fallback_maturity"
+"""O skew saiu de um vencimento que não é o de hoje (F18.5): não tem `rr25` calculável.
+"""
 
 FLAG_OI_UNAVAILABLE = "oi_unavailable"
 """Sem posições em aberto para o papel na sessão (P-N)."""
@@ -77,13 +81,18 @@ class UnderlyingMetrics:
     vrp_z_252: float | None
     rr25: float | None
     bfly25: float | None
+    skew_maturity: date | None
+    """Vencimento usado no `rr25`/`bfly25` (F18.5); pode não ser o de hoje."""
+    skew_t: float | None
+    """`t` (du/252) do vencimento do skew, gravado junto com `skew_maturity`."""
     ts_slope_30_90: float | None
     exp_move_1s_30d: float | None
     implied_div_yield_30d: float | None
     days_to_liquidate: float | None
     forward_30d: float | None
     rate_source: str
-    signal_class: str
+    signal_class: str | None
+    """Sempre `None` no modelo 10 (F18.6): a coluna fica só para ler o histórico."""
     flags: list[str] = field(default_factory=list)
     model_version: int = 1
 
@@ -104,6 +113,8 @@ class UnderlyingMetrics:
             "vrp_z_252": self.vrp_z_252,
             "rr25": self.rr25,
             "bfly25": self.bfly25,
+            "skew_maturity": self.skew_maturity,
+            "skew_t": self.skew_t,
             "ts_slope_30_90": self.ts_slope_30_90,
             "exp_move_1s_30d": self.exp_move_1s_30d,
             "implied_div_yield_30d": self.implied_div_yield_30d,
@@ -333,37 +344,12 @@ def implied_div_yield_pct(
     return implied_div_yield(rate_pct, forward, spot, t)
 
 
-def classify(
-    vrp_value: float | None,
-    vrp_z_value: float | None,
-    rr25_value: float | None,
-    rr_history: Sequence[float] | None,
-    iv_front: float | None,
-    iv_back: float | None,
-    n_strikes_band: int,
-) -> tuple[str, float | None, float | None]:
-    """`signal_class` + `(mediana, desvio)` do `rr25` da janela (252, com hoje)."""
-    median, std = median_and_std(rr_history)
-    label = signal_class(
-        ClassInput(
-            vrp=vrp_value,
-            vrp_z=vrp_z_value,
-            rr25=rr25_value,
-            rr25_median_252=median,
-            rr25_std_252=std,
-            iv_atm_front=iv_front,
-            iv_atm_back=iv_back,
-            n_strikes_band=n_strikes_band,
-        )
-    )
-    return label, median, std
-
-
 __all__ = [
     "FLAG_NO_30D_BRACKET",
     "FLAG_NO_90D",
     "FLAG_NO_ATM_IV",
     "FLAG_NO_FORWARD",
+    "FLAG_SKEW_FALLBACK_MATURITY",
     "FLAG_OI_UNAVAILABLE",
     "FLAG_T_ESTIMATED",
     "FLAG_VOLUME_UNAVAILABLE",
@@ -371,7 +357,6 @@ __all__ = [
     "TARGET_T_90D",
     "UnderlyingMetrics",
     "bracket_30d",
-    "classify",
     "expected_move_at_30d",
     "forward_at_30d",
     "days_to_liquidate",

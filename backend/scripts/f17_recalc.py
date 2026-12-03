@@ -41,7 +41,7 @@ import duckdb
 
 BASE = os.environ.get("B3_HTTP_URL", "http://app:8083")
 DATA = Path(os.environ.get("B3_DATA_DIR", "/data"))
-CURRENT_MODEL = 9
+CURRENT_MODEL = 10
 
 
 def tbl(name: str) -> str:

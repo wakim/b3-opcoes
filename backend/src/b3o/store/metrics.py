@@ -98,6 +98,8 @@ METRICS_UNDERLYING_COLUMNS: list[str] = [
     "vrp_z_252",
     "rr25",
     "bfly25",
+    "skew_maturity",
+    "skew_t",
     "ts_slope_30_90",
     "exp_move_1s_30d",
     "implied_div_yield_30d",
@@ -140,7 +142,10 @@ SIGNAL_CLASSES: tuple[str, ...] = (
     "event_pressure",
     "none",
 )
-"""Classes da spec §6.9 — domínio fechado de `signal_class`."""
+"""Classes da spec §6.9 — domínio fechado de `signal_class` (linhas do modelo ≤ 9).
+
+No modelo 10 a coluna existe só para ler o histórico: toda linha nova grava `None`.
+"""
 
 _HINT_SCHEMA = (
     "o schema das tabelas de métrica é o contrato docs/contratos/onda-fg.md §4.3; "
@@ -224,6 +229,9 @@ METRICS_UNDERLYING_SPEC: dict[str, _Column] = {
     "vrp_z_252": _Column("float", nullable=_OPT),
     "rr25": _Column("float", nullable=_OPT),
     "bfly25": _Column("float", nullable=_OPT),
+    # F18.5 (modelo 10): vencimento e prazo do skew, que podem não ser os de hoje.
+    "skew_maturity": _Column("date", nullable=_OPT),
+    "skew_t": _Column("float", nullable=_OPT),
     "ts_slope_30_90": _Column("float", nullable=_OPT),
     "exp_move_1s_30d": _Column("float", nullable=_OPT),
     "implied_div_yield_30d": _Column("float", nullable=_OPT),
@@ -233,7 +241,8 @@ METRICS_UNDERLYING_SPEC: dict[str, _Column] = {
     # §4.3 não declara `rate_source` nulo, então a coluna é obrigatória e quem
     # grava nomeia a fonte tentada (o F1b documenta o valor no relatório).
     "rate_source": _Column("str"),
-    "signal_class": _Column("str"),
+    # F18.6 (modelo 10): a coluna fica, mas nenhuma linha nova a preenche.
+    "signal_class": _Column("str", nullable=_OPT),
     "flags": _Column("str_list"),
     "model_version": _Column("int"),
 }
@@ -568,6 +577,7 @@ class MetricsSpool:
         self.spool_dir = Path(spool_dir)
         self._files: dict[tuple[str, int], list[Path]] = defaultdict(list)
         self._days: dict[tuple[str, int], set[date]] = defaultdict(set)
+        self._replace: dict[tuple[str, int], bool] = defaultdict(bool)
         self._count = 0
 
     def add(
@@ -576,6 +586,7 @@ class MetricsSpool:
         rows: Iterable[Mapping[str, object]],
         *,
         refdates_replaced: Collection[date],
+        replace_partition: bool = False,
     ) -> int:
         """Valida o bloco (mesmas regras do escritor) e guarda um Parquet por ano."""
         spec = _table_specs()[table]
@@ -600,6 +611,9 @@ class MetricsSpool:
             )
             self._files[(table, year)].append(path)
             self._days[(table, year)].update(merge_days)
+            # `True` só quando o chamador recalculou TODAS as sessões do ano:
+            # a partição antiga não tem linha a preservar e pode ter outro schema.
+            self._replace[(table, year)] = replace_partition
         return len(payload)
 
     def publish(self) -> dict[str, WriteStats]:
@@ -615,6 +629,7 @@ class MetricsSpool:
                 schema=spec.schema,
                 sort_keys=spec.sort_keys,
                 merge_days=frozenset(self._days[(table, year)]),
+                replace_partition=self._replace[(table, year)],
             )
             result[table] = WriteStats(
                 rows=rows, path=target, sha256=sha256, seconds=time.perf_counter() - started
@@ -632,18 +647,25 @@ def _publish_spooled(
     schema: pa.Schema,
     sort_keys: list[tuple[str, str]],
     merge_days: frozenset[date],
+    replace_partition: bool = False,
 ) -> tuple[int, str]:
     """`_publish` com os blocos já em Parquet local (um `ORDER BY` só por partição).
 
     Partição inexistente + um bloco só reproduz o caminho do escritor por bloco
     (`write_table(sort_by)`); nos outros casos o arquivo final sai do
-    `_merge_partition`, como saía o do último bloco do ano.
+    `_merge_partition`, como saía o do último bloco do ano. `replace_partition`
+    (backfill integral) ignora a partição antiga: ela não tem linha a preservar
+    e pode ter o schema da versão anterior.
     """
     tmp_dir = target.parents[2] / TMP_DIR / f"metrics-{uuid.uuid4().hex[:12]}"
     tmp_path = tmp_dir / PARTITION_FILE
     try:
         tmp_dir.mkdir(parents=True)
-        exists = target.is_file()
+        # `exists` querer dizer "a partição antiga contribui com linhas". Num
+        # `--backfill` integral que troca o schema (F18.5), todas as datas foram
+        # recalculadas: o arquivo velho é substituído, não mesclado, e exigir
+        # que o schema antigo case com o novo impediria a mudança de versão.
+        exists = target.is_file() and not replace_partition
         if not exists and len(blocks) == 1:
             table = pq.read_table(blocks[0], schema=schema)
             expected = table.num_rows
@@ -1038,7 +1060,11 @@ def _check_domain(table: str, index: int, row: Mapping[str, object]) -> None:
             table,
             f"linha {index}: underlying_market {row['underlying_market']!r} fora de {{010, 020}}",
         )
-    if "signal_class" in row and row["signal_class"] not in SIGNAL_CLASSES:
+    if (
+        "signal_class" in row
+        and row["signal_class"] is not None
+        and row["signal_class"] not in SIGNAL_CLASSES
+    ):
         raise _bad_row(
             table,
             f"linha {index}: signal_class {row['signal_class']!r} fora de {list(SIGNAL_CLASSES)}",

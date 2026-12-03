@@ -90,6 +90,8 @@ class BacktestMeta:
     with_z: int = 0
     first_z_date: date | None = None
     dropped_no_z: int = 0
+    dropped_no_signal_class: int = 0
+    """Linhas do modelo ≥ 10, em que `signal_class` não é gravado (F18.6)."""
     dropped_no_iv: int = 0
     dropped_no_future_sessions: int = 0
     dropped_no_bar_at_end: int = 0
@@ -144,6 +146,13 @@ def load_observations(
     rows = service.metrics_underlying_rows(period[0], period[-1])
     meta.rows_in_period = len(rows)
     meta.model_versions = tuple(sorted({row.model_version for row in rows}))
+    # O aquecimento é fatos do lake, independente de a classe existir (F18.6):
+    # contar `with_z` depois do filtro de classe faria o relatório dizer "0 com z"
+    # quando há milhares de linhas com `vrp_z_252` preenchido.
+    z_rows = [row for row in rows if row.vrp_z_252 is not None]
+    meta.with_z = len(z_rows)
+    if z_rows:
+        meta.first_z_date = min(row.refdate for row in z_rows)
 
     events = service.strike_events()
     scale_by_paper = scale_factors(events)
@@ -155,12 +164,15 @@ def load_observations(
 
     observations: list[Observation] = []
     for row in rows:
+        if row.signal_class is None:
+            # F18.6: o portão F1b foi encerrado e a classe deixou de existir no
+            # modelo 10. Sem classe não há observação de classe: contar e seguir,
+            # em vez de gravar `none`/zero silencioso só para o relatório encher.
+            meta.dropped_no_signal_class += 1
+            continue
         if row.vrp_z_252 is None:
             meta.dropped_no_z += 1
             continue
-        meta.with_z += 1
-        if meta.first_z_date is None or row.refdate < meta.first_z_date:
-            meta.first_z_date = row.refdate
         if row.iv_atm_30d is None:
             meta.dropped_no_iv += 1
             continue
@@ -356,6 +368,7 @@ def render_report(
     parts.append("\n## Descartes (por motivo)\n")
     parts.append(
         "| Motivo | n |\n|---|---:|\n"
+        f"| sem `signal_class` (modelo ≥ 10, F18.6) | {meta.dropped_no_signal_class} |\n"
         f"| sem `vrp_z_252` (aquecimento) | {meta.dropped_no_z} |\n"
         f"| sem `iv_atm_30d` | {meta.dropped_no_iv} |\n"
         f"| sem 20 sessões futuras no lake | {meta.dropped_no_future_sessions} |\n"
@@ -465,7 +478,9 @@ def render_report(
         "métrica; fator de escala nas barras anteriores ao evento; gap de provento "
         "excluído (a janela puxa barras mais para trás, não encolhe).\n"
         "- `edge = iv_atm_30d(data) − rv_fwd20`, em pontos de vol.\n"
-        "- Classe = `signal_class` gravada em `metrics_underlying` (não recalculada).\n"
+        "- Classe = `signal_class` gravada em `metrics_underlying` (não recalculada). "
+        "No modelo 10 (F18.6) a coluna é nula e o portão F1b está encerrado: as "
+        "linhas são contadas em `sem signal_class`, não reclassificadas.\n"
         "- Mediana: `statistics.median`; P10/P90: interpolação linear entre ranks.\n"
     )
     return "".join(parts)

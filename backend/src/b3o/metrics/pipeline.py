@@ -11,7 +11,8 @@
 4. inverte IV e gregas por série (`derive/iv.py`, `derive/greeks.py`);
 5. consolida o smile por strike (`metrics/series.py`), roda os validadores
    (`derive/checks.py`) e tira o ATM 30d (`derive/atm.py`), skew, slope, RV,
-   VRP/z/rank, classe de sinal, OI e calendário de resultados;
+   VRP/z/rank, skew, OI e calendário de resultados (a classe de sinal saiu no
+   modelo 10 — F18.6);
 6. grava `metrics_series` e `metrics_underlying` em blocos de até 20 sessões
    (`refdates_replaced`), mantendo o estado rolante em memória — o `--backfill`
    não relê o próprio Parquet a cada dia.
@@ -78,12 +79,10 @@ from b3o.derive.forward import (
     forward_by_parity,
 )
 from b3o.derive.realized import OhlcBar, yang_zhang_vol
-from b3o.derive.signal import CLASS_ORDER
 from b3o.derive.skew import DeltaPoint, SkewMetrics, rr25_bfly25
 from b3o.derive.vrp import iv_percentile_252, iv_rank_252, vrp, vrp_z
 from b3o.ingest.errors import SourceError, SourceFailure
 from b3o.metrics import series as series_mod
-from b3o.metrics import underlying as und_mod
 from b3o.metrics.series import (
     EvaluatedQuote,
     OptionQuote,
@@ -97,6 +96,7 @@ from b3o.metrics.underlying import (
     FLAG_NO_90D,
     FLAG_NO_FORWARD,
     FLAG_OI_UNAVAILABLE,
+    FLAG_SKEW_FALLBACK_MATURITY,
     FLAG_VOLUME_UNAVAILABLE,
     TARGET_T_30D,
     TARGET_T_90D,
@@ -233,9 +233,6 @@ class MetricsSummary:
     series: int = 0
     underlyings: int = 0
     with_iv: int = 0
-    classes: dict[str, int] = field(
-        default_factory=lambda: {name: 0 for name in CLASS_ORDER}
-    )
     flags: dict[str, int] = field(default_factory=dict)
     errors: list[str] = field(default_factory=list)
     seconds: float = 0.0
@@ -257,11 +254,10 @@ class MetricsSummary:
                 else f"{self.first_session.isoformat()}→{self.last_session.isoformat()}"
             )
         median = "—" if self.iv_atm_median is None else f"{self.iv_atm_median:.1f}"
-        classes = " · ".join(f"{name} {self.classes.get(name, 0)}" for name in CLASS_ORDER)
         lines = [
             f"metrics {span} · {self.dates} sessão(ões) · {self.underlyings} papel(is) · "
             f"{self.series} série(s) · {self.with_iv} com IV · "
-            f"iv_atm_30d mediana {median} · classes: {classes} · {self.seconds:.1f}s"
+            f"iv_atm_30d mediana {median} · {self.seconds:.1f}s"
         ]
         top_flags = sorted(self.flags.items(), key=lambda item: (-item[1], item[0]))[:10]
         if top_flags:
@@ -362,9 +358,15 @@ def run_metrics(
 
     chunks = _chunks(requested, BLOCK_SESSIONS if backfill else len(requested))
     staged = len(chunks) > 1
+    # Um `--backfill` integral cobre todas as sessões do lake: a partição antiga
+    # não tem linha a preservar e pode ter schema diferente (F18.5 trocou o de
+    # `metrics_underlying`). O spool precisa saber isso para não exigir que o
+    # schema velho case com o novo no momento da publicação.
+    replace_all = backfill and set(requested) == lake_set
     try:
         return _run_chunks(
-            config, service, lake, lake_last, requested, chunks, data_dir, staged, started
+            config, service, lake, lake_last, requested, chunks, data_dir, staged,
+            started, replace_all,
         )
     finally:
         if staged:
@@ -387,6 +389,7 @@ def _run_chunks(
     data_dir: Path,
     staged: bool,
     started: float,
+    replace_all: bool = False,
 ) -> MetricsSummary:
     """Calcula bloco a bloco e grava (direto no lake ou pelo spool, se `staged`).
 
@@ -436,8 +439,6 @@ def _run_chunks(
             term_rows.extend(day.term_rows)
             summary.errors.extend(day.errors)
             for row in day.underlying_rows:
-                label = str(row["signal_class"])
-                summary.classes[label] = summary.classes.get(label, 0) + 1
                 value = row["iv_atm_30d"]
                 if isinstance(value, int | float):
                     iv_values.append(float(value))
@@ -452,18 +453,21 @@ def _run_chunks(
         if spool is not None:
             if series_rows:
                 summary.series += spool.add(
-                    METRICS_SERIES_TABLE, series_rows, refdates_replaced=written_dates
+                    METRICS_SERIES_TABLE, series_rows, refdates_replaced=written_dates,
+                    replace_partition=replace_all,
                 )
             if underlying_rows:
                 spool.add(
-                    METRICS_UNDERLYING_TABLE, underlying_rows, refdates_replaced=written_dates
+                    METRICS_UNDERLYING_TABLE, underlying_rows, refdates_replaced=written_dates,
+                    replace_partition=replace_all,
                 )
                 summary.underlyings += len(
                     {(row["refdate"], row["underlying"]) for row in underlying_rows}
                 )
             if term_rows:
                 summary.terms += spool.add(
-                    METRICS_TERM_TABLE, term_rows, refdates_replaced=written_dates
+                    METRICS_TERM_TABLE, term_rows, refdates_replaced=written_dates,
+                    replace_partition=replace_all,
                 )
         else:
             if series_rows:
@@ -1094,25 +1098,49 @@ class _Context:
         atm = atm_interpolate_30d(expiries)
         expiry_by_maturity = {expiry.maturity: expiry for expiry in expiries}
 
-        skew_maturity = (
+        # F18.5 (ADR-104 revista): o skew fica no vencimento de **hoje** quando
+        # ele tem `rr25` calculável; senão, no vencimento com `rr25` calculável
+        # de `|t − 30/252|` mínimo (empate → menor `t`). "Calculável" é exatamente
+        # a regra atual de `rr25_bfly25` (banda |Δ| 0,20–0,80, ≥ 5 pontos, 25Δ
+        # nos dois lados, strikes `inconsistent` fora) — medido no S8, esta
+        # regra muda o vencimento em 0 das 10.330 papel-sessões que já tinham
+        # `rr25` e ganha +9.649. `front_maturity` **não** muda: continua a do
+        # ATM (`earnings_before_expiry` e os campos `front_*` dependem dela).
+        today_maturity = (
             atm.front.maturity
             if atm.front is not None
             else _nearest_maturity(expiries, TARGET_T_30D)
         )
-        skew_points = (
-            [
+        front_maturity = today_maturity
+
+        def _skew_for(maturity: date | None) -> SkewMetrics:
+            if maturity is None or maturity not in smiles:
+                return self._skew([], None)
+            points = [
                 point
-                for point in smiles[skew_maturity]
-                if (skew_maturity, point.strike) not in inconsistent_keys
+                for point in smiles[maturity]
+                if (maturity, point.strike) not in inconsistent_keys
             ]
-            if skew_maturity in smiles
-            else []
-        )
-        expiry = expiry_by_maturity.get(skew_maturity) if skew_maturity else None
-        skew = self._skew(
-            skew_points,
-            expiry.atm_iv if expiry is not None else None,
-        )
+            expiry = expiry_by_maturity.get(maturity)
+            return self._skew(points, expiry.atm_iv if expiry is not None else None)
+
+        skew = _skew_for(today_maturity)
+        skew_maturity = today_maturity
+        skew_fallback = False
+        if skew.rr25 is None:
+            candidates = sorted(
+                (abs(t_by_maturity[m] - TARGET_T_30D), t_by_maturity[m], m)
+                for m in expiry_by_maturity
+                if m in smiles and t_by_maturity[m] > 0.0
+            )
+            for _distance, _tenor, candidate in candidates:
+                trial = _skew_for(candidate)
+                if trial.rr25 is not None:
+                    skew = trial
+                    skew_maturity = candidate
+                    skew_fallback = True
+                    break
+        skew_t = t_by_maturity.get(skew_maturity) if skew_maturity is not None else None
 
         iv_90 = interpolate_variance_iv(expiries, TARGET_T_90D)
         slope = (
@@ -1121,7 +1149,6 @@ class _Context:
             else None
         )
 
-        front_maturity = skew_maturity
         # ADR-053: os três campos `_30d` são levados a 30/252 entre os dois
         # vencimentos em volta (como o `iv_atm_30d`), nunca o 1º vencimento cru.
         forward_points = [
@@ -1177,16 +1204,8 @@ class _Context:
         iv_window = window_with_today(self.state.iv_atm[underlying], atm.iv_atm_30d)
         iv_rank_value = iv_rank_252(iv_window) if iv_window is not None else None
         iv_pct_value = iv_percentile_252(iv_window) if iv_window is not None else None
-        rr_window = window_with_today(self.state.rr25[underlying], skew.rr25)
-        label, _median, _std = und_mod.classify(
-            vrp_value,
-            vrp_z_value,
-            skew.rr25,
-            rr_window,
-            atm.front.atm_iv if atm.front is not None else None,
-            atm.back.atm_iv if atm.back is not None else None,
-            skew.n_strikes_band,
-        )
+        # F18.6: `signal_class` não é mais calculado (a coluna só sobrevive para
+        # ler o histórico do modelo ≤ 9).
 
         earnings_rows = self.earnings_by_paper.get(underlying, [])
         earnings_flag = earnings_before_expiry(
@@ -1228,6 +1247,8 @@ class _Context:
         flags.update(atm.flags)
         flags.update(_atm_bracket_origin_flags(atm, forward_methods))
         flags.update(skew.flags)
+        if skew_fallback:
+            flags.add(FLAG_SKEW_FALLBACK_MATURITY)
         if slope is None:
             flags.add(FLAG_NO_90D)
         if no_30d_bracket:
@@ -1277,13 +1298,15 @@ class _Context:
             vrp_z_252=vrp_z_value,
             rr25=skew.rr25,
             bfly25=skew.bfly25,
+            skew_maturity=skew_maturity,
+            skew_t=skew_t,
             ts_slope_30_90=slope,
             exp_move_1s_30d=exp_move,
             implied_div_yield_30d=implied_div,
             days_to_liquidate=liquidation,
             forward_30d=forward_30,
             rate_source=rate_source,
-            signal_class=label,
+            signal_class=None,
             flags=sorted(flags),
             model_version=self.model_version,
         )

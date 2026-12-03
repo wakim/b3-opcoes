@@ -961,10 +961,12 @@ class SeriesDay:
 class UnderlyingMetricRow:
     """Uma linha de `metrics_underlying` para o backtest (F1b, contrato §4.3).
 
-    Só as colunas que o portão consome: a classe **gravada** (não se recalcula),
-    a IV ATM 30d e o `vrp_z_252` (aquecimento), mais `vrp`/`rv30` para a prova
-    de look-ahead do z. Unidades do contrato: IV/RV em % a.a., VRP em pontos de
-    vol. `model_version` viaja junto para o relatório não misturar modelos.
+    Só as colunas que o portão consome: a classe **gravada** (não se recalcula;
+    `None` em todo o modelo 10, F18.6), a IV ATM 30d e o `vrp_z_252`
+    (aquecimento), mais `vrp`/`rv30` para a prova de look-ahead do z. Unidades do
+    contrato: IV/RV em % a.a., VRP em pontos de vol. `model_version` viaja junto
+    para o relatório não misturar modelos. `skew_maturity`/`skew_t` dizem qual
+    vencimento produziu `rr25` (F18.5).
     """
 
     refdate: date
@@ -974,12 +976,16 @@ class UnderlyingMetricRow:
     rv30: float | None
     vrp: float | None
     vrp_z_252: float | None
-    signal_class: str
+    signal_class: str | None
     model_version: int
     rr25: float | None = None
     """Risco de cauda 25Δ do papel (F15.13 §4.10); `None` nas leituras antigas."""
     rv20: float | None = None
     """RV de 20 pregões (F17.8: `context.changes.rv20_pts` lê esta coluna, não `rv30`)."""
+    skew_maturity: date | None = None
+    """Vencimento do `rr25`/`bfly25` no modelo 10 (F18.5); `None` nos antigos."""
+    skew_t: float | None = None
+    """`t` (du/252) do vencimento do skew; `None` nos modelos ≤ 9."""
 
 
 SHOCK_WINDOW_BARS = 30
@@ -2533,7 +2539,8 @@ class QueryService:
             return []
         sql = (
             "SELECT refdate, underlying, underlying_market, iv_atm_30d, rv30, vrp, "
-            "vrp_z_252, signal_class, model_version, rr25, rv20 FROM read_parquet(?)"
+            "vrp_z_252, signal_class, model_version, rr25, rv20, skew_maturity, skew_t "
+            "FROM read_parquet(?)"
         )
         params: list[object] = [[str(path) for path in paths]]
         clauses: list[str] = []
@@ -2556,10 +2563,12 @@ class QueryService:
                 rv30=None if row[4] is None else float(row[4]),
                 vrp=None if row[5] is None else float(row[5]),
                 vrp_z_252=None if row[6] is None else float(row[6]),
-                signal_class=str(row[7]),
+                signal_class=None if row[7] is None else str(row[7]),
                 model_version=int(row[8]),
                 rr25=None if row[9] is None else float(row[9]),
                 rv20=None if row[10] is None else float(row[10]),
+                skew_maturity=row[11],
+                skew_t=None if row[12] is None else float(row[12]),
             )
             for row in rows
         ]

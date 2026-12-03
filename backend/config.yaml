@@ -32,7 +32,11 @@ log_level: INFO
 # isso o vencimento usa o carry da curva F = S/DF = S·exp(−ln DF)
 # (forward_method="carry", flag forward_from_carry). Forward de paridade
 # rejeitado por carry continua null.
-model_version: 9
+# v10 (03/12/2026): F18.5/F18.6 — skew no vencimento de hoje quando ele tem rr25,
+# senão no de |t − 30/252| mínimo com rr25 (skew_maturity/skew_t gravados, flag
+# skew_fallback_maturity); front_* continua do ATM. signal_class deixa de ser
+# calculado (coluna nula). Ver ADR-104 revista e docs/contratos/f18.md §3.4.
+model_version: 10
 
 # Fonte do COTAHIST (medido em 22/11/2026 — ver AGENTS.md):
 # o padrão antigo arquivos.b3.com.br/dados/pregao/cotahist/ está morto (404);

@@ -167,7 +167,7 @@ Uma linha por `(ticker, refdate)`, com o *leg* (trecho entre ajustes).
 
 ### 5.3 `core.metrics_underlying`
 
-`iv_atm_30d`, `iv_rank_252`, `iv_pct_252`, `rv20`, `rv30`, `rv60`, `vrp`, `vrp_z_252`, `rr25`, `bfly25`, `ts_slope_30_90`, `exp_move_1s_30d`, `implied_div_yield_30d`, `days_to_liquidate`, `forward_30d`, `rate_source`, `model_version`.
+`iv_atm_30d`, `iv_rank_252`, `iv_pct_252`, `rv20`, `rv30`, `rv60`, `vrp`, `vrp_z_252`, `rr25`, `bfly25`, `skew_maturity`, `skew_t`, `ts_slope_30_90`, `exp_move_1s_30d`, `implied_div_yield_30d`, `days_to_liquidate`, `forward_30d`, `rate_source`, `signal_class`, `flags[]`, `model_version`. `skew_maturity` (date) e `skew_t` (du/252) são do modelo 10 (F18.5); `signal_class` fica nulo em toda linha do modelo 10 (F18.6) e só existe para ler o histórico.
 
 ### 5.3b `core.metrics_term` (ADR-055)
 
@@ -263,13 +263,15 @@ Regras de amostra:
 `RR25 = iv(25Δ call) − iv(25Δ put)` · `BFLY25 = ½·(iv25c + iv25p) − iv_atm`.
 Mínimo de 5 strikes entre 20Δ e 80Δ; abaixo disso `null` + `sparse_chain`.
 
+**Vencimento (F18.5, modelo 10, ADR-104 revista):** o skew usa o vencimento de hoje (`atm.front`, ou o mais próximo de 30/252) quando ele tem `rr25` calculável; senão, o vencimento com `rr25` calculável de `|t − 30/252|` mínimo (empate → menor `t`). Gravam-se `skew_maturity`/`skew_t` e a flag `skew_fallback_maturity` quando o escolhido não é o de hoje. `bfly25` usa o ATM do mesmo vencimento do skew. `front_maturity` continua sendo o da frente (ATM) e comanda `earnings_before_expiry` e os campos `front_*` — não muda no modelo 10. Medido no S8 e confirmado no backfill do modelo 10: cobertura de `rr25` sobe de **10.330 (8,740386%) para 19.979 (16,904566%)** das papel-sessões, com `rr25`/`bfly25` **iguais** nas 10.330 que já tinham valor (`EXCEPT ALL` 0/0) e os três campos `front_*` iguais em todas as linhas.
+
 ### 6.9 Liquidez e classes de sinal
 
 **Série líquida:** `trades ≥ 5` em 5 sessões **e** `spread_pct ≤ 10` **e** `bid > 0` (e `ask > 0`).
 **Papel no funil:** volume financeiro médio 20d `≥ R$ 5 M`.
 `days_to_liquidate = oi / média de quantidade (ações) 20d` (10 primeiros dias úteis) — o OI vem em ações do ativo-objeto, não em reais (ADR-020).
 
-Classes de sinal — **gravadas em `metrics_underlying.signal_class`, mas fora do produto** (ADR-023/024: o portão F1b não passou). Nenhuma tela, rota, tool ou relatório as exibe ou filtra por elas; ficam como registro do portão. Reintroduzir exige novo ADR e novo portão pré-registrado fora da amostra:
+Classes de sinal — **fora do produto** (ADR-023/024: o portão F1b não passou). Até o modelo 9 eram gravadas em `metrics_underlying.signal_class`; a **F18.6 (modelo 10) parou de calculá-las** e a coluna sai nula em toda linha nova (o histórico ≤ 9 continua legível). Nenhuma tela, rota, tool ou relatório as exibe ou filtra; `b3o backtest` conta linhas sem classe como descarte explícito. Reintroduzir exige novo ADR e novo portão pré-registrado fora da amostra:
 
 | Classe | Regra |
 |---|---|
@@ -778,6 +780,12 @@ A data do IPCA de referência **12/2026** foi corrigida de 2027-01-14 para **202
 O `stale` é `(valid_until − hoje).days < 60` (recalculado fora do cache, porque depende do relógio) e continua **`true`**: 41 < 60. O limiar de 60 dias não é atingível sem uma data oficial de fevereiro/2027, que o IBGE ainda não publica. **Pendência do dono:** esperar a publicação ou rever o limiar; a regra não muda até a decisão.
 
 **O que nunca acontece:** data de calendário inventada ou inferida; `Nenhum resultado` tratado como dado torto; OI de outra sessão usado como se fosse a atual; zero silencioso no lugar de `null` + flag.
+
+### 18.4 F18.5/F18.6 — skew com mais cobertura e fim da classe (modelo 10)
+
+Contrato §3.4 e ADR-104 revista (S8). A regra do skew está na §6.8: prefere o vencimento de hoje **quando ele tem `rr25` calculável**, senão o de `|t − 30/252|` mínimo entre os que têm. As duas mudanças andam juntas num backfill só: `model_version` 10 em `backend/config.yaml`, `skew_maturity`/`skew_t` novos em `metrics_underlying`, `signal_class` nulo em toda linha e contagem de classes removida do resumo do `b3o metrics`. `front_maturity` permanece a do ATM — `exp_move_1s_30d`, `forward_30d` e `implied_div_yield_30d` não mudam no modelo 10.
+
+A prova independente é `backend/scripts/f18_5_proof.py` (snapshot antes do backfill, `compare` depois, sem importar `b3o`): exige `EXCEPT ALL` zero nos dois sentidos para `rr25`/`bfly25` nas papel-sessões que já tinham `rr25` e para os três campos `front_*` em todas as linhas, `signal_class` nulo e `model_version = 10`. Backfill em 03/12/2026: **730 sessões, 508,9 s, RSS 2.154 MB**, 118.187 linhas de papel, `skew_fallback_maturity` em 9.649 linhas. Os números medidos ficam em `data/out/f18-5-2026-12-03/{before,compare}.json`.
 
 ---
 

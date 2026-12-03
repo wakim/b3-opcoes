@@ -1120,7 +1120,7 @@ Esta parte descreve o que a F17 acrescentou para responder, numa leitura, **o qu
 
 **O que é** — `oi_unavailable`: a série (ou o papel) não tem posição em aberto publicada na sessão. `oi_change_unavailable`: falta o OI de um dos dois dias da diferença. Os campos derivados saem `null`, nunca zero. Na `chain` e na `series` essas flags (e `no_trade`, `trades_truncated`, `corporate_actions_unavailable`) ficam em `flow_flags`; `flags` guarda só o que já existia.
 
-**Erro comum** — concluir "sem posição em aberto". É falta de **publicação** ou de linha, não ausência de contratos; a sessão pode ser completada depois que o BDI publica (`b3o metrics --date`).
+**Erro comum** — concluir "sem posição em aberto". É falta de **publicação** ou de linha, não ausência de contratos; a sessão pode ser completada depois que o BDI publica — desde a F18.2 (ADR-105) o próprio `prepare-watch` sonda a página 1 da tabela do BDI a cada ciclo e, quando o dia aparece (`pageCount > 0`), importa o OI e roda `metrics --date` uma vez. O `health` mostra a sessão na fila em `oi_pending_session` e o status do capítulo do BDI em `oi_bdi_status` (informativo: o status é por capítulo e `Republished` com errata não quer dizer que falta dado; a prova é a página 1).
 
 **No painel** — em 02/12/2026 o `brief` marca `oi_available = false` e a variação de OI do papel sai `null` com `oi_unavailable`; com `date=2026-12-01` o mesmo campo tem valor.
 

@@ -51,7 +51,7 @@ import uuid
 import zipfile
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Annotated, Any
@@ -75,13 +75,14 @@ from b3o.derive.screen import render_markdown as render_screen_markdown
 from b3o.derive.screen import render_summary as render_screen_summary
 from b3o.derive.strike_events import classify_strike_events
 from b3o.fsutil import replace_file
+from b3o.ingest.bdi import BdiChapterStatus, chapter_status, probe_table_rows
 from b3o.ingest.corporate_actions import fetch_corporate_actions
 from b3o.ingest.earnings import build_earnings, fetch_earnings, write_earnings
 from b3o.ingest.errors import SourceError, SourceFailure
 from b3o.ingest.fetch import BROWSER_UA, FetchResult, fetch_cotahist
 from b3o.ingest.fx import fetch_fx
 from b3o.ingest.lending import fetch_lending
-from b3o.ingest.open_interest import fetch_open_interest_window
+from b3o.ingest.open_interest import fetch_open_interest, fetch_open_interest_window
 from b3o.ingest.parse import KEPT_MARKETS, CotahistRow, iter_cotahist
 from b3o.ingest.rates import fetch_rates_di
 from b3o.ingest.selic import backfill_selic_flat
@@ -276,6 +277,7 @@ def run_prepare(
     events_summary: dict[str, object] | None = None
     liquidity_summary: dict[str, object] | None = None
     oi_map: dict[date, dict[str, int]] = {}
+    oi_late_summary: dict[str, object] | None = None
 
     client = client_factory()
     try:
@@ -308,14 +310,25 @@ def run_prepare(
                 client=client,
             )
         if skip_unchanged and year is None:
-            current = _up_to_date(config, fetch, QueryService(data_dir))
+            check_service = QueryService(data_dir)
+            current = _up_to_date(config, fetch, check_service)
             if current is not None:
+                lines = [
+                    f"prepare    nada novo: COTAHIST 304 e lake/métricas já em "
+                    f"{current.isoformat()} ({time.perf_counter() - started:.1f}s)"
+                ]
+                # F18.2: o OI publica depois do COTAHIST e o atalho acima é o
+                # caminho normal do ciclo — a sessão com métrica e sem OI é
+                # sondada mesmo quando não há arquivo novo.
+                oi_late_summary, late_lines = _late_open_interest(
+                    config, check_service, None, client, stamp
+                )
+                lines.extend(late_lines)
+                if oi_late_summary is not None:
+                    _save_oi_late_state(data_dir, oi_late_summary)
                 return PrepareResult(
                     exit_code=0,
-                    lines=[
-                        f"prepare    nada novo: COTAHIST 304 e lake/métricas já em "
-                        f"{current.isoformat()} ({time.perf_counter() - started:.1f}s)"
-                    ],
+                    lines=lines,
                 )
         if fetch.status == "error":
             failures.append(StageFailure("cotahist", fetch.error))
@@ -551,6 +564,14 @@ def run_prepare(
         else:
             lines.extend(_metrics_lines(metrics_summary or {}))
 
+        # 9b2. OI tardio (F18.2): a sessão que já tem métrica e não tem OI pode
+        #      ter sido publicada no BDI depois do prepare. Uma sessão por ciclo;
+        #      falha aqui não derruba o prepare nem força o rebuild do ano.
+        oi_late_summary, late_lines = _late_open_interest(
+            config, service, lake_sessions, client, stamp
+        )
+        lines.extend(late_lines)
+
         # 9d. Contexto do papel (F15.10): só com 9b verde. Falha de cálculo vai
         #     para `failures` (não é fonte externa nova).
         if metrics_error is None:
@@ -620,6 +641,7 @@ def run_prepare(
             rss_peak_mib=rss_mib,
             rates=rates_summary,
             open_interest=oi_summary,
+            oi_late=oi_late_summary,
             oi_date=max(oi_map) if oi_map else None,
             earnings=earnings_summary,
             corporate_actions=corporate_actions_summary,
@@ -1134,6 +1156,163 @@ def _load_open_interest(
     }
     error = StageFailure("open_interest", errors[0]) if errors else None
     return oi_map, summary, error
+
+
+def _late_open_interest(
+    config: Config,
+    service: QueryService,
+    sessions: list[date] | None,
+    client: httpx.Client,
+    stamp: datetime,
+) -> tuple[dict[str, object] | None, list[str]]:
+    """Sessão com métrica e sem OI: sonda o BDI e, se publicado, importa e recalcula.
+
+    F18.2 (`docs/contratos/f18.md` §3.1, ADR-105). Uma sessão por ciclo — a mais
+    recente da fila —, sempre dentro da janela D-21 e **nunca** por data forçada
+    do calendário: a sessão é a que o lake diz ter métrica e não ter OI.
+
+    `pageCount > 0` é a única prova de publicação (o status do capítulo é
+    informativo e `Republished` não é ausência). Publicado → importa pelo **mesmo
+    importador do prepare** (`fetch_open_interest`) e roda `metrics --date` **uma
+    vez**; o recálculo é idempotente e só o que depende do OI muda (F16).
+    `pageCount = 0`, `Nenhum resultado` ou falha de rede → nada muda no ciclo e a
+    sessão continua pendente (P-N) — falha aqui não entra em `failures` porque
+    não pode forçar o watch a reconstruir o ano a cada hora.
+
+    Devolve o resumo da checagem (vai para o sidecar e para o `health`) e as
+    linhas de log do ciclo (a prova do reparo automático).
+    """
+    try:
+        pending = service.oi_pending_session(sessions)
+    except SourceFailure as exc:
+        return None, [f"oi tardio  não avaliado: {exc.code}: {exc.message}"]
+    if pending is None:
+        return None, []
+
+    status: BdiChapterStatus = chapter_status(pending, client=client)
+    probe = probe_table_rows(pending, client=client)
+    summary: dict[str, object] = {
+        "session": pending.isoformat(),
+        "checked_at": stamp.isoformat(timespec="seconds"),
+        "page_count": probe.rows,
+        "status": status.status,
+        "errata": status.errata,
+        "last_update": status.last_update,
+        "outcome": None,
+        "error": probe.error.to_dict() if probe.error is not None else None,
+        "status_error": status.error.to_dict() if status.error is not None else None,
+    }
+    where = pending.isoformat()
+
+    if probe.error is not None:
+        summary["outcome"] = "probe_error"
+        return summary, [
+            f"oi tardio  {where}: sondagem falhou ({probe.error.code}): "
+            f"{probe.error.message} — sessão pendente"
+        ]
+    if not probe.published:
+        summary["outcome"] = "not_published"
+        label = status.as_text() or "status indisponível"
+        return summary, [
+            f"oi tardio  {where}: BDI sem dado publicado (status {label}) — sessão pendente"
+        ]
+
+    result = fetch_open_interest(pending, client=client, data_dir=config.data_dir)
+    if result.error is not None or not result.available:
+        error = result.error
+        summary["outcome"] = "import_error"
+        summary["error"] = (
+            error.to_dict()
+            if error is not None
+            else {
+                "code": "oi_unavailable",
+                "message": f"página 1 do BDI com {probe.rows} linha(s) e o CSV sem dado",
+                "hint": "confira o export em https://arquivos.b3.com.br/bdi/tabelas",
+            }
+        )
+        detail = error.message if error is not None else "export sem linhas"
+        return summary, [f"oi tardio  {where}: OI publicado mas a importação falhou: {detail}"]
+
+    # Regra 6 do AGENTS: não gravar sessão de outro modelo no histórico.
+    try:
+        versions = {
+            row.model_version
+            for row in service.metrics_underlying_rows(start=pending, end=pending)
+        }
+    except SourceFailure as exc:
+        summary["outcome"] = "metrics_error"
+        summary["error"] = exc.error.to_dict()
+        return summary, [
+            f"oi tardio  {where}: OI importado, mas a versão do modelo não pôde ser "
+            f"conferida: {exc.code}: {exc.message}"
+        ]
+    if versions and versions != {config.model_version}:
+        summary["outcome"] = "model_version_mismatch"
+        return summary, [
+            f"oi tardio  {where}: OI importado, mas metrics não recalculada "
+            f"(model_version {sorted(versions)} no lake × {config.model_version} no "
+            "config) — rode `b3o metrics --backfill`"
+        ]
+
+    try:
+        metrics = run_metrics(config, dates=[pending], backfill=False)
+    except SourceFailure as exc:
+        summary["outcome"] = "metrics_error"
+        summary["error"] = exc.error.to_dict()
+        return summary, [
+            f"oi tardio  {where}: OI importado, mas o recálculo de metrics falhou: "
+            f"{exc.code}: {exc.message}"
+        ]
+
+    summary["outcome"] = "imported"
+    summary["metrics_series"] = metrics.series
+    summary["metrics_underlying"] = metrics.underlyings
+    label = status.as_text() or "status indisponível"
+    return summary, [
+        f"oi tardio  {where}: BDI publicado ({probe.rows} linha(s), status {label}) — "
+        f"OI importado ({len(result.rows)} série(s)) e metrics recalculada "
+        f"({metrics.underlyings} papel(is))"
+    ]
+
+
+def _save_oi_late_state(data_dir: Path, summary: dict[str, object]) -> None:
+    """Grava o resumo do OI tardio no sidecar sem reescrever o resto do ciclo.
+
+    O ciclo que pula a reconstrução (COTAHIST 304) não monta o `PrepareState`
+    inteiro; sem isto o `health` não teria o `oi_bdi_status` (informativo) da
+    checagem. Só grava quando o conteúdo informativo mudou — o sidecar está na
+    chave do cache do `health` e não pode ser reescrito à toa a cada hora.
+    """
+    previous = load_prepare_state(data_dir)
+    if _oi_late_signature(previous.oi_late) == _oi_late_signature(summary):
+        return
+    if previous.cotahist is None and not previous.universe:
+        # Sidecar ausente/ilegível (o `load_prepare_state` devolve o default):
+        # reescrever aqui apagaria o diagnóstico de contagens do último prepare.
+        logging.getLogger(__name__).warning(
+            "oi tardio: prepare_state ausente/ilegível; status do BDI não registrado"
+        )
+        return
+    try:
+        save_prepare_state(data_dir, replace(previous, oi_late=summary))
+    except OSError as exc:  # diagnóstico não derruba o serviço
+        logging.getLogger(__name__).warning(
+            "oi tardio: sidecar não gravado (%s); o health fica sem o status do BDI", exc
+        )
+
+
+def _oi_late_signature(summary: object) -> tuple[object, ...] | None:
+    """Campos informativos do resumo (sem `checked_at`), para evitar reescrita."""
+    if not isinstance(summary, Mapping):
+        return None
+    keys = ("session", "status", "errata", "last_update", "outcome", "page_count")
+    error = summary.get("error")
+    status_error = summary.get("status_error")
+    return (
+        *[summary.get(key) for key in keys],
+        error.get("code") if isinstance(error, Mapping) else error,
+        status_error.get("code") if isinstance(status_error, Mapping) else status_error,
+    )
 
 
 def _build_and_write_liquidity(

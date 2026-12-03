@@ -51,6 +51,22 @@ O que foi **medido** em 22/11/2026 no arquivo real de 19/11/2026 (35.380 linhas,
   `ReadTimeout` aconteceu com `read=60 s` e com 170 s sob carga, então retry
   curto é obrigatório e o cliente deve usar leitura longa.
 
+**Fallback paginado (medido em 03/12/2026, F18.2).** O export CSV pode ficar
+preso para uma data específica: em 03/12/2026 o CSV de **02/12** estourou
+`ReadTimeout` em 3 tentativas do watch (120 s cada), mais uma sonda de 240 s,
+enquanto o **mesmo dia** pela tabela paginada respondeu 39 páginas de 1.000
+linhas em **37 s**. A página é `POST /bdi/table/{Name}/{D}/{D}/{página}/1000`
+com corpo `{}` (take 5.000 devolveu corpo não-JSON; 1.000 é o teto medido), e
+`table.pageCount` é o número de **páginas** para o `take` pedido (com take=1 é o
+número de linhas — é o que a sonda da F18.2 usa). `table.values` traz as linhas
+na ordem de `table.columns`, que são lidas por **nome** (`TckrSymb`, `OpnIntrst`,
+`CvrdQty`, `UcvrdQty`, `TtlPos`). Comparado com o CSV de 01/12 já no lake, 3
+séries batem nos três campos (`PETRL436` 827.300, `PETRX393` 1.376.400,
+`PETRL44` 2.266.000). A diferença é o **zero**: o JSON escreve `0` onde o CSV
+escreve `-` (medido no lake inteiro: **702.937** linhas, zero zeros numéricos em
+`covered_qty`/`uncovered_qty`/`oi`/`total_qty`). Por isso o transporte JSON trata
+`0` como ausência (`None`), reproduzindo o CSV — nunca zero silencioso.
+
 Regra 5 do `AGENTS.md`: falha explícita. Rede/tempo esgotado/parse torto →
 `SourceError(code="source_unavailable")` carregado no `OIResult`; nada de exceção
 escapando de `fetch_open_interest` (o `OSError` de gravação é convertido em
@@ -85,7 +101,23 @@ from b3o.ingest.fetch import BROWSER_UA
 log = logging.getLogger(__name__)
 
 BDI_EXPORT_URL: Final = "https://arquivos.b3.com.br/bdi/table/export/csv"
+BDI_TABLE_URL: Final = "https://arquivos.b3.com.br/bdi/table"
 BDI_TABLE_NAME: Final = "OpenPositionsEquities"
+
+#: Tamanho de página do transporte JSON. 5.000 devolveu corpo não-JSON na
+#: medição de 03/12/2026; 1.000 responde ~570 KB e ~0,8 s por página.
+JSON_PAGE_SIZE: Final = 1000
+
+#: Teto de páginas do fallback (200 mil linhas a 1.000/página). A tabela tem
+#: ~45 mil linhas; um `pageCount` absurdo é formato torto, não dado a baixar.
+MAX_JSON_PAGES: Final = 200
+
+#: Nomes das colunas no JSON paginado (`table.columns[].name`).
+JSON_TICKER: Final = "TckrSymb"
+JSON_OI: Final = "OpnIntrst"
+JSON_COVERED: Final = "CvrdQty"
+JSON_UNCOVERED: Final = "UcvrdQty"
+JSON_TOTAL: Final = "TtlPos"
 
 OI_TABLE: Final = "open_interest"
 PARTITION_FILE: Final = "part-0.parquet"
@@ -237,7 +269,17 @@ def fetch_open_interest(
             status = response.status_code
             if status == 200:
                 result = parse_open_interest_csv(response.content, date_ref=date_ref)
-                return _maybe_save(result, data_dir)
+                if result.error is None:
+                    return _maybe_save(result, data_dir)
+                log.warning(
+                    "OI %s: export CSV respondido mas ilegível (%s); "
+                    "tentando a mesma tabela pela página JSON",
+                    date_ref,
+                    result.error.message,
+                )
+                return _json_fallback(
+                    date_ref, client=client, data_dir=data_dir, csv_error=result.error
+                )
             if status >= 500 or status in (408, 425, 429):
                 last_error = SourceError(
                     code="source_unavailable",
@@ -272,8 +314,300 @@ def fetch_open_interest(
         message=f"falha desconhecida no export do BDI ({date_ref.isoformat()})",
         hint=_HINT_NETWORK,
     )
-    log.error("OI %s: desisti após %d tentativa(s): %s", date_ref, attempts, error.message)
-    return _failed(date_ref, error)
+    log.warning(
+        "OI %s: export CSV indisponível após %d tentativa(s) (%s); "
+        "tentando a mesma tabela pela página JSON",
+        date_ref,
+        attempts,
+        error.message,
+    )
+    return _json_fallback(date_ref, client=client, data_dir=data_dir, csv_error=error)
+
+
+def _json_fallback(
+    date_ref: date,
+    *,
+    client: httpx.Client,
+    data_dir: Path | None,
+    csv_error: SourceError,
+) -> OIResult:
+    """Página JSON como plano B do export CSV; devolve a falha combinada se as duas caírem."""
+    fallback = _fetch_open_interest_json(date_ref, client=client)
+    if fallback.error is None:
+        return _maybe_save(fallback, data_dir)
+    fallback_error = fallback.error
+    log.error(
+        "OI %s: export CSV e página JSON falharam: %s | %s",
+        date_ref,
+        csv_error.message,
+        fallback_error.message if fallback_error is not None else "?",
+    )
+    return _failed(
+        date_ref,
+        SourceError(
+            code="source_unavailable",
+            message=(
+                f"{csv_error.message}; fallback pela página JSON também falhou: "
+                f"{fallback_error.message if fallback_error is not None else '?'}"
+            ),
+            hint=fallback_error.hint if fallback_error is not None else _HINT_NETWORK,
+        ),
+    )
+
+
+def _fetch_open_interest_json(
+    date_ref: date,
+    *,
+    client: httpx.Client,
+    retry_delays: Sequence[float] = DEFAULT_RETRY_DELAYS,
+) -> OIResult:
+    """Mesma tabela do BDI pela **página JSON** (fallback do export CSV).
+
+    Não é outra fonte nem outro escritor: devolve `OIRow` e quem chama grava com
+    `save_open_interest`. O que muda é o transporte — o export CSV pode ficar
+    preso numa data (medido em 03/12/2026) e a página responde em ~1 s. As
+    colunas são lidas por **nome** (a ordem de `values` é a de `table.columns`),
+    e `0` vira `None` porque no CSV a ausência é `-` (ver docstring do módulo).
+    """
+    day = date_ref.strftime("%Y-%m-%d")
+    rows: list[OIRow] = []
+    seen: set[str] = set()
+    skipped = 0
+    duplicates = 0
+    indexes: dict[str, int] | None = None
+    pages: int | None = None
+    page = 1
+
+    while True:
+        url = f"{BDI_TABLE_URL}/{BDI_TABLE_NAME}/{day}/{day}/{page}/{JSON_PAGE_SIZE}"
+        table, error = _json_page(url, client=client, retry_delays=retry_delays)
+        if error is not None:
+            return _failed(date_ref, error)
+        if table is None:
+            return _failed(
+                date_ref,
+                SourceError(
+                    code="source_unavailable",
+                    message=f"página JSON do BDI sem table ({date_ref.isoformat()}, pág. {page})",
+                    hint=_HINT_FORMAT,
+                ),
+            )
+        if indexes is None:
+            indexes, error = _json_indexes(table)
+            if error is not None:
+                return _failed(date_ref, error)
+            raw_pages = table.get("pageCount")
+            try:
+                pages = int(raw_pages) if raw_pages is not None else 0
+            except (TypeError, ValueError):
+                return _failed(
+                    date_ref,
+                    SourceError(
+                        code="source_unavailable",
+                        message=f"pageCount ilegível na página JSON do BDI: {raw_pages!r}",
+                        hint=_HINT_FORMAT,
+                    ),
+                )
+            if pages <= 0:
+                return OIResult(refdate=date_ref, available=False)
+            if pages > MAX_JSON_PAGES:
+                return _failed(
+                    date_ref,
+                    SourceError(
+                        code="source_unavailable",
+                        message=(
+                            f"pageCount {pages} acima do teto de {MAX_JSON_PAGES} páginas "
+                            f"na página JSON do BDI ({date_ref.isoformat()})"
+                        ),
+                        hint=_HINT_FORMAT,
+                    ),
+                )
+
+        values = table.get("values")
+        if not isinstance(values, list):
+            return _failed(
+                date_ref,
+                SourceError(
+                    code="source_unavailable",
+                    message=(
+                        f"página JSON do BDI sem values[] "
+                        f"({date_ref.isoformat()}, pág. {page})"
+                    ),
+                    hint=_HINT_FORMAT,
+                ),
+            )
+        for value in values:
+            if not isinstance(value, list):
+                skipped += 1
+                continue
+            try:
+                ticker = str(value[indexes[JSON_TICKER]]).strip()
+                oi = _json_qty(value[indexes[JSON_OI]])
+                covered = _json_qty(value[indexes[JSON_COVERED]])
+                uncovered = _json_qty(value[indexes[JSON_UNCOVERED]])
+                total = _json_qty(value[indexes[JSON_TOTAL]]) if JSON_TOTAL in indexes else None
+            except (IndexError, TypeError, ValueError) as exc:
+                skipped += 1
+                log.warning("OI %s: linha JSON pulada (%s), pág. %d", date_ref, exc, page)
+                continue
+            if not ticker:
+                skipped += 1
+                continue
+            if ticker in seen:
+                duplicates += 1
+                log.warning(
+                    "OI %s: %s repetido na página JSON; mantida a primeira",
+                    date_ref,
+                    ticker,
+                )
+                continue
+            seen.add(ticker)
+            rows.append(
+                OIRow(
+                    refdate=date_ref,
+                    ticker=ticker,
+                    oi=oi,
+                    covered_qty=covered,
+                    uncovered_qty=uncovered,
+                    total_qty=total,
+                )
+            )
+
+        if pages is None or page >= pages or not values:
+            break
+        page += 1
+
+    if not rows:
+        return OIResult(
+            refdate=date_ref,
+            available=False,
+            skipped_lines=skipped,
+            error=SourceError(
+                code="source_unavailable",
+                message=(
+                    f"página JSON do BDI ({date_ref.isoformat()}) com {pages or 0} página(s) "
+                    f"e nenhuma linha legível"
+                ),
+                hint=_HINT_FORMAT,
+            ),
+        )
+    log.info(
+        "OI %s: %d série(s) pela página JSON (%d página(s)%s)",
+        date_ref,
+        len(rows),
+        pages or page,
+        f", {skipped} linha(s) pulada(s)" if skipped else "",
+    )
+    return OIResult(
+        refdate=date_ref,
+        available=True,
+        rows=tuple(rows),
+        skipped_lines=skipped,
+        duplicate_tickers=duplicates,
+    )
+
+
+def _json_page(
+    url: str,
+    *,
+    client: httpx.Client,
+    retry_delays: Sequence[float],
+) -> tuple[dict[str, object] | None, SourceError | None]:
+    """Uma página JSON do BDI, com retry curto; erro nunca levanta."""
+    attempts = 1 + len(retry_delays)
+    last_error: SourceError | None = None
+    for attempt in range(1, attempts + 1):
+        try:
+            response = client.post(url, json={}, headers=_HEADERS)
+        except httpx.HTTPError as exc:
+            last_error = SourceError(
+                code="source_unavailable",
+                message=f"falha de rede na página JSON do BDI: {type(exc).__name__}: {exc}",
+                hint=_HINT_NETWORK,
+            )
+        else:
+            if response.status_code == 200:
+                try:
+                    payload = response.json()
+                except ValueError as exc:
+                    return None, SourceError(
+                        code="source_unavailable",
+                        message=f"página JSON do BDI não é JSON: {exc}",
+                        hint=_HINT_FORMAT,
+                    )
+                table = payload.get("table") if isinstance(payload, dict) else None
+                if isinstance(table, dict):
+                    return table, None
+                return None, SourceError(
+                    code="source_unavailable",
+                    message="resposta da página JSON do BDI sem objeto table",
+                    hint=_HINT_FORMAT,
+                )
+            if response.status_code >= 500 or response.status_code in (408, 425, 429):
+                last_error = SourceError(
+                    code="source_unavailable",
+                    message=f"HTTP {response.status_code} na página JSON do BDI",
+                    hint="a B3 está fora do ar ou limitando; re-tentar mais tarde",
+                )
+            else:
+                return None, SourceError(
+                    code="source_unavailable",
+                    message=f"HTTP {response.status_code} na página JSON do BDI",
+                    hint=_HINT_STATUS,
+                )
+        if attempt < attempts:
+            delay = float(retry_delays[attempt - 1])
+            if delay > 0:
+                time.sleep(delay)
+    return None, last_error
+
+
+def _json_indexes(table: dict[str, object]) -> tuple[dict[str, int] | None, SourceError | None]:
+    """Índice de cada coluna pelo **nome**; coluna obrigatória ausente é erro."""
+    columns = table.get("columns")
+    if not isinstance(columns, list):
+        return None, SourceError(
+            code="source_unavailable",
+            message="página JSON do BDI sem columns[]",
+            hint=_HINT_FORMAT,
+        )
+    indexes: dict[str, int] = {}
+    for index, column in enumerate(columns):
+        if isinstance(column, dict) and column.get("name"):
+            indexes.setdefault(str(column["name"]), index)
+    missing = [
+        name
+        for name in (JSON_TICKER, JSON_OI, JSON_COVERED, JSON_UNCOVERED)
+        if name not in indexes
+    ]
+    if missing:
+        return None, SourceError(
+            code="source_unavailable",
+            message=f"coluna(s) {missing} ausente(s) na página JSON do BDI",
+            hint=_HINT_FORMAT,
+        )
+    return indexes, None
+
+
+def _json_qty(value: object) -> int | None:
+    """Quantidade do JSON; `0` é ausência porque o CSV escreve `-` (medido)."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError(f"quantidade booleana: {value!r}")
+    if isinstance(value, int):
+        return value or None
+    if isinstance(value, float):
+        if not value.is_integer():
+            raise ValueError(f"quantidade fracionária: {value!r}")
+        return int(value) or None
+    if isinstance(value, str):
+        text = value.strip()
+        if text in ("", "-"):
+            return None
+        parsed = _parse_qty(text)
+        return parsed or None
+    raise ValueError(f"quantidade ilegível: {value!r}")
 
 
 def fetch_open_interest_window(

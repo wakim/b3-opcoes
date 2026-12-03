@@ -122,6 +122,14 @@ PREPARE_STATE_VERSION = 1
 _HINT_DATA_DIR = "confira B3_DATA_DIR (no container é /data) e se o lake já rodou b3o prepare"
 _HINT_PREPARE = "rode `b3o prepare` para popular o lake antes de consultar"
 
+LATE_OI_LOOKBACK_SESSIONS = 21
+"""Janela da fonte do OI (BDI `limitDate = D-21`): fora dela a sessão não é sondada.
+
+É o `limitDate` medido no F18.0 e o mesmo recorte de `OI_WINDOW_SESSIONS` do
+`prepare` (a fonte guarda 20 sessões com dado). A sessão pendente é procurada
+**dentro do calendário do lake**, nunca pelo relógio (ADR-105).
+"""
+
 IV_ATM_COVERAGE_LOW_PCT = 10.0
 """Piso declarado da cobertura de `iv_atm_30d` por sessão (Fase 0 do plano de cobertura).
 
@@ -468,6 +476,17 @@ class PrepareState:
     open_interest: dict[str, object] | None = None
     """`{with_data, without_data, errors}` da janela do OI."""
 
+    oi_late: dict[str, object] | None = None
+    """Última checagem de OI tardio do `prepare-watch` (F18.2, ADR-105).
+
+    `{session, checked_at, page_count, status, errata, last_update, outcome,
+    error}`: `session` é a sessão pendente sondada, `status` é o texto do
+    capítulo do BDI (informativo, nunca prova) e `outcome` é `imported`,
+    `not_published`, `probe_error` ou `metrics_error`. O `health` expõe a sessão
+    pendente calculada do lake (`oi_pending_session`) e o texto do status
+    (`oi_bdi_status`).
+    """
+
     oi_date: date | None = None
     """Data de OI usada no `days_to_liquidate`."""
 
@@ -514,6 +533,7 @@ class PrepareState:
             "rss_peak_mib": self.rss_peak_mib,
             "rates": self.rates,
             "open_interest": self.open_interest,
+            "oi_late": self.oi_late,
             "oi_date": self.oi_date.isoformat() if self.oi_date else None,
             "earnings": self.earnings,
             "corporate_actions": self.corporate_actions,
@@ -570,6 +590,7 @@ class PrepareState:
             rss_peak_mib=_float_or_none(raw.get("rss_peak_mib")),
             rates=_mapping_or_none(raw.get("rates")),
             open_interest=_mapping_or_none(raw.get("open_interest")),
+            oi_late=_mapping_or_none(raw.get("oi_late")),
             oi_date=_iso_date(raw.get("oi_date")),
             earnings=_mapping_or_none(raw.get("earnings")),
             corporate_actions=_mapping_or_none(raw.get("corporate_actions")),
@@ -670,6 +691,24 @@ class Health:
     oi_unavailable: object
     """`True` quando a última sessão do lake não tem OI (P-N)."""
 
+    oi_pending_session: object
+    """Última sessão **com métrica e sem OI** na janela D-21 (F18.2, ADR-105).
+
+    Calculada do lake (`metrics_underlying` × `open_interest`), nunca do relógio:
+    a sessão sai da lista quando o OI entra. `null` quando nenhuma; `{"error": …}`
+    quando a leitura falha. É a sessão que o `prepare-watch` sonda no BDI.
+    """
+
+    oi_bdi_status: object
+    """Status **informativo** do capítulo do BDI para a sessão pendente (F18.2).
+
+    Texto como `Published`/`Republished`/`Publishing` (com `(errata)` quando o
+    capítulo marca errata), lido da última checagem do `prepare-watch`. Nunca é
+    prova de publicação — a prova é a página 1 da tabela com `pageCount > 0`
+    (`docs/contratos/f18.md` §3.1). `null` quando nunca sondou; `{"error": …}`
+    quando a sondagem falhou.
+    """
+
     earnings_coverage: object
     """`{universe, mapped, unmapped, dates}` do calendário × universo (§6.14)."""
 
@@ -753,6 +792,8 @@ class Health:
             "rates_sessions": self.rates_sessions,
             "oi_available_dates": self.oi_available_dates,
             "oi_unavailable": self.oi_unavailable,
+            "oi_pending_session": self.oi_pending_session,
+            "oi_bdi_status": self.oi_bdi_status,
             "earnings_coverage": self.earnings_coverage,
             "universe": self.universe,
             "coverage": self.coverage,
@@ -1849,6 +1890,49 @@ class QueryService:
             return []
         rows = self._fetch("SELECT DISTINCT refdate FROM read_parquet(?) ORDER BY 1", paths)
         return [row[0] for row in rows]
+
+    def metrics_last_session(self) -> date | None:
+        """Maior `refdate` de `metrics_underlying`; `None` quando a tabela não existe.
+
+        Consulta de agregação (`max`) sobre as partições: não carrega as linhas. É
+        a âncora do `oi_pending_session` (uma sessão só entra na fila do OI tardio
+        depois de ter métrica — `docs/contratos/f18.md` §3.1).
+        """
+        paths = self._partitions_for("metrics_underlying", None)
+        if not paths:
+            return None
+        rows = self._fetch("SELECT max(refdate) FROM read_parquet(?)", paths)
+        return rows[0][0] if rows and rows[0][0] is not None else None
+
+    def oi_pending_session(
+        self,
+        sessions: Sequence[date] | None = None,
+        *,
+        lookback: int = LATE_OI_LOOKBACK_SESSIONS,
+    ) -> date | None:
+        """Última sessão **com métrica e sem OI** dentro da janela D-21 (F18.2).
+
+        `sessions` é o calendário do lake (por padrão, `lake_calendar()`): a janela
+        é o recorte das últimas `lookback` sessões e o relógio não entra. Só conta
+        sessão `≤ metrics_last_session` — sessão nova ainda sem métrica não é
+        "OI tardio", é sessão que o `prepare` ainda vai calcular. Devolve a mais
+        recente da fila (o chamador resolve uma por ciclo) ou `None`.
+
+        Leitura de `open_interest`/`metrics_underlying` quebrada é
+        `SourceFailure` — o `health` a converte em `{"error": …}` no item.
+        """
+        calendar = list(sessions) if sessions is not None else self.lake_calendar()
+        if not calendar:
+            return None
+        last_metrics = self.metrics_last_session()
+        if last_metrics is None:
+            return None
+        known = set(self.open_interest_dates())
+        window = [day for day in calendar[-int(lookback) :] if day <= last_metrics]
+        for day in reversed(window):
+            if day not in known:
+                return day
+        return None
 
     def open_interest_totals(self, dates: Iterable[date]) -> dict[date, dict[str, int]]:
         """`{refdate: {ticker: total_qty}}` das datas pedidas (só `total_qty` não nulo).
@@ -7032,6 +7116,7 @@ class QueryService:
                     "metrics_stock",
                     "fx",
                     "lending",
+                    "open_interest",
                 ):
                     paths.append(self.data_dir / table / f"year={year}" / "part-0.parquet")
                 # `coverage.raw_series` lê o COTAHIST da sessão: sem este `stat`, um
@@ -7095,6 +7180,8 @@ class QueryService:
         rate_source = self._rate_source()
         rates_sessions = self._rates_sessions(sessions)
         oi_dates, oi_unavailable = self._open_interest(last_session)
+        oi_pending = self._oi_pending(sessions)
+        oi_bdi_status = self._oi_bdi_status(prepare, oi_pending)
         earnings_coverage = self._earnings_coverage(prepare, last_session)
         unexplained_gap = self._unexplained_gap(sessions)
         model_version, ingest_version, mismatch, source, note = self._model_versions(state)
@@ -7119,6 +7206,8 @@ class QueryService:
             rates_sessions=rates_sessions,
             oi_available_dates=oi_dates,
             oi_unavailable=oi_unavailable,
+            oi_pending_session=oi_pending,
+            oi_bdi_status=oi_bdi_status,
             earnings_coverage=earnings_coverage,
             universe=self._universe(prepare),
             coverage=coverage,
@@ -7640,6 +7729,36 @@ class QueryService:
         available = [day.isoformat() for day in dates]
         unavailable = last_session is None or last_session not in set(dates)
         return available, unavailable
+
+    def _oi_pending(self, sessions: Sequence[date]) -> object:
+        """Sessão pendente do OI tardio como ISO, `None` ou `{"error": …}` (F18.2)."""
+        try:
+            pending = self.oi_pending_session(sessions)
+        except SourceFailure as exc:
+            return _error_item(exc)
+        return pending.isoformat() if pending is not None else None
+
+    @staticmethod
+    def _oi_bdi_status(prepare: PrepareState, pending: object) -> object:
+        """Texto do status do capítulo do BDI para a **sessão pendente** (nunca prova).
+
+        Lido do sidecar (`prepare_state.oi_late`), que é escrito pelo
+        `prepare-watch`: o `health` não faz rede. Só vale para a sessão que está
+        na fila agora — status de uma sessão já reparada não descreve a próxima.
+        Falha da sondagem vira `{"error": …}` no item; nunca sondado, `null`.
+        """
+        late = prepare.oi_late
+        if not isinstance(late, Mapping):
+            return None
+        if not isinstance(pending, str) or late.get("session") != pending:
+            return None
+        error = late.get("status_error")
+        if isinstance(error, Mapping):
+            return {"error": dict(error)}
+        status = late.get("status")
+        if status is None:
+            return None
+        return f"{status} (errata)" if late.get("errata") else str(status)
 
     def _earnings_coverage(self, prepare: PrepareState, last_session: date | None) -> object:
         """Calendário × universo: quantos papéis do universo têm data mapeada (§6.14)."""

@@ -8,7 +8,8 @@ para comparar. Cada bloco refaz a conta por outro caminho:
  (b) `volume_brl`, `trades`, `trades_5d`, `oi_qty`, `oi_refdate` e variações de OI de 3
      séries da chain de PETR4 (vencimento 18/12, sessão 2026-12-01) contra o raw e o OI do
      lake; as mesmas 3 séries na sessão 2026-11-25 contra o CSV do BDI guardado em
-     `data/bench`; série sem OI → `null` + `oi_unavailable`;
+     `data/bench`; série sem OI → `null` + `oi_unavailable` (a sessão sem OI é procurada no
+     lake, porque a F18.2 repara o OI tardio);
  (c) `fronts` de PETR4 em 01/12 (mensal 18/12 = 33,461781; semanal 11/12 = 35,465998; 04/12
      em `skipped`);
  (d) `exits_on` de BOVA11: posição do dia de choque no calendário do lake + W − 1, mais 1 por
@@ -234,20 +235,43 @@ else:
     check(False, "CSV do BDI de 25/11 existe", str(csv_path))
 
 # série sem OI → null + oi_unavailable (nas `flow_flags`; `flags` mantém só o que já existia)
+# e série COM OI → valor, sem a flag. Desde a F18.2 o OI tardio é reparado pelo watch
+# (02/12 foi completado), então a sessão "sem OI" NÃO é cravada: ela é procurada no lake.
 has_oi_last = q("SELECT count(*) FROM read_parquet($f) WHERE refdate = $d", f=OI, d=LAST)[0][0]
 chain_last = api("/api/t/PETR4/chain", expiry="2026-12-18", liquidity="all", delta_min=0, delta_max=1,
                  max_rows=60, include_without_delta="true", sort="liquidity")["data"]["rows"]
-missing = [r for r in chain_last if r["oi_qty"] is None]
 oi_tickers = {r[0] for r in q("SELECT ticker FROM read_parquet($f) WHERE refdate = $d", f=OI, d=LAST)}
+with_oi = [r for r in chain_last if r["ticker"] in oi_tickers]
+without_oi = [r for r in chain_last if r["ticker"] not in oi_tickers]
 if has_oi_last == 0:
-    expect_missing = len(missing) == len(chain_last) > 0
-else:  # OI da sessão já publicado: só falta quem o arquivo não lista
-    expect_missing = len(missing) > 0 and all(r["ticker"] not in oi_tickers for r in missing)         and all(r["oi_qty"] is not None for r in chain_last if r["ticker"] in oi_tickers)
-check(expect_missing
+    without_oi = list(chain_last)
+check((bool(with_oi) or bool(without_oi))
+      and all(r["oi_qty"] is not None and "oi_unavailable" not in r["flow_flags"] for r in with_oi)
       and all("oi_unavailable" in r["flow_flags"] and "oi_unavailable" not in r["flags"]
-              and r["oi_refdate"] is None and r["oi_change_1d_qty"] is None for r in missing),
-      f"{LAST}: série sem OI → oi_qty null + oi_unavailable em flow_flags (nunca 0)",
-      f"{len(missing)}/{len(chain_last)} linhas, {has_oi_last} linhas de OI no lake")
+              and r["oi_qty"] is None and r["oi_refdate"] is None and r["oi_change_1d_qty"] is None
+              for r in without_oi),
+      f"{LAST}: série com OI tem valor; sem OI → null + oi_unavailable em flow_flags (nunca 0)",
+      f"{len(with_oi)} com OI, {len(without_oi)} sem, {has_oi_last} linhas de OI no lake")
+
+# a ausência de OI continua exercitada numa sessão que o lake de fato não tem OI
+absent = q(
+    "SELECT max(r.refdate) FROM read_parquet($raw) r WHERE r.tpmerc = '010'"
+    " AND NOT EXISTS (SELECT 1 FROM read_parquet($oi) o WHERE o.refdate = r.refdate)",
+    raw=RAW,
+    oi=OI,
+)[0][0]
+if absent is None:
+    check(False, "sessão sem OI no lake para exercitar a ausência", "nenhuma")
+else:
+    chain_absent = api("/api/t/PETR4/chain", date=absent.isoformat(), expiry="2026-12-18",
+                       liquidity="all", delta_min=0, delta_max=1, max_rows=60,
+                       include_without_delta="true", sort="liquidity")["data"]["rows"]
+    check(bool(chain_absent)
+          and all(r["oi_qty"] is None and "oi_unavailable" in r["flow_flags"]
+                  and "oi_unavailable" not in r["flags"] and r["oi_change_1d_qty"] is None
+                  for r in chain_absent),
+          f"{absent}: sessão sem OI → oi_qty null + oi_unavailable em flow_flags (nunca 0)",
+          f"{len(chain_absent)} linha(s) na chain")
 
 # --------------------------------------------------------------------------------------
 print("\n=== (c) fronts de PETR4 em 01/12/2026")

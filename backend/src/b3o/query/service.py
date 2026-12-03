@@ -38,10 +38,11 @@ import json
 import logging
 import math
 import os
+import re
 import threading
 import uuid
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date, timedelta
 from pathlib import Path
@@ -74,6 +75,7 @@ from b3o.derive.realized import (
     dominant_day,
     flag_unexplained,
 )
+from b3o.derive.vrp import iv_percentile_252
 from b3o.derive.sensitivity import SENSITIVITY_THRESHOLD_PTS, iv_forward_sensitivity_pts
 from b3o.derive.structure import PayoffPoint, StructureLeg, StructureResult, evaluate
 from b3o.derive.vol_context import (
@@ -1053,6 +1055,10 @@ class ScreenBundle:
     sessão), não uma segunda varredura: o resumo do `screen` e o bloco `coverage`
     do `health` não podem discordar.
     """
+    option_map: Mapping[str, str] = field(default_factory=dict)
+    """`ticker da opção -> papel` (pelo ISIN) — o vínculo que os blocos do F17 reutilizam."""
+    isin_to_ticker: Mapping[str, str] = field(default_factory=dict)
+    spot_close_cents: Mapping[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1167,6 +1173,8 @@ class UnderlyingDetail:
     `None` quando a seção não foi pedida; papel sem linha na sessão devolve o
     bloco com `stock_version: null`, flag `stock_metrics_missing` e campos nulos.
     """
+    reading: dict[str, object] | None = None
+    """Blocos F17 do `summary` (`fronts`, `vol_clean`, `skew_pct`); `None` sem resumo."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -2580,6 +2588,9 @@ class QueryService:
             outside_universe=sorted(set(metrics) - set(universe)),
             earnings_coverage_start=earnings_coverage_start,
             coverage=self.coverage(session),
+            option_map=option_map,
+            isin_to_ticker=isin_to_ticker,
+            spot_close_cents=spot_close,
         )
 
     def search_tickers(self, q: str = "", max_rows: int | None = None) -> TickerSearch:
@@ -2770,6 +2781,12 @@ class QueryService:
                 "(rode `b3o metrics` se o lake tem a sessão)"
             )
 
+        reading: dict[str, object] | None = None
+        if summary is not None:
+            reading = self._summary_reading(
+                paper, session, summary, rows, term, model_version
+            )
+
         stock: dict[str, object] | None = None
         if "stock" in wanted:
             stock_row = self._stock_row(paper, session)
@@ -2796,6 +2813,7 @@ class QueryService:
             iv_atm_30cd=iv_30cd,
             iv_atm_30cd_flags=iv_30cd_flags,
             stock=stock,
+            reading=reading,
         )
 
     def chain(
@@ -5745,22 +5763,218 @@ class QueryService:
         )
         return {str(ticker): int(total) for ticker, total in rows}
 
-    def _screen_with_shock(
+    # ---------------- blocos de leitura da decisão (F17.3–F17.5) ---------------- #
+
+    def _stored_terms_all(
+        self, session: date, papers: Iterable[str]
+    ) -> dict[str, dict[date, _StoredTerm]]:
+        """`_stored_term` para vários papéis numa leitura só (mesma linha, mesma conversão)."""
+        wanted = set(papers)
+        paths = self._partitions_for("metrics_term", session.year)
+        result: dict[str, dict[date, _StoredTerm]] = {}
+        if not paths:
+            return result
+        rows = self._fetch(
+            "SELECT underlying, maturity, forward, forward_method, exp_move_1s, flags"
+            " FROM read_parquet(?) WHERE refdate = ?",
+            paths,
+            session,
+        )
+        for row in rows:
+            paper = str(row[0])
+            if paper not in wanted:
+                continue
+            result.setdefault(paper, {})[row[1]] = _StoredTerm(
+                forward_cents=_float_or_none(row[2]),
+                forward_method=str(row[3]),
+                exp_move_1s=_float_or_none(row[4]),
+                flags=tuple(str(flag) for flag in (row[5] or ())),
+            )
+        return result
+
+    def _fronts_by_paper(
+        self, bundle: ScreenBundle, papers: Iterable[str]
+    ) -> dict[str, dict[str, object]]:
+        """`fronts` em lote: uma leitura de `metrics_series`/`metrics_term` da sessão.
+
+        Monta `ChainRow` enxutos (só o que `_term_rows` lê) e chama o **mesmo**
+        `_term_rows` do `underlying.term`, então o número é o do `TermRow`.
+        """
+        session = bundle.session
+        wanted = set(papers)
+        paths = self._partitions_for("metrics_series", session.year)
+        by_paper: dict[str, list[ChainRow]] = defaultdict(list)
+        if paths:
+            fetched = self._fetch(
+                "SELECT ticker, maturity, side, strike, t, iv, delta, is_liquid"
+                " FROM read_parquet(?) WHERE refdate = ? ORDER BY maturity, strike, side",
+                paths,
+                session,
+            )
+            for ticker, maturity, side, strike, t_value, iv, delta, liquid in fetched:
+                paper = bundle.option_map.get(str(ticker))
+                if paper not in wanted:
+                    continue
+                by_paper[paper].append(
+                    ChainRow(
+                        ticker=str(ticker),
+                        side=str(side),
+                        style=None,
+                        maturity=maturity,
+                        strike_brl=float(strike) / 100.0,
+                        t=float(t_value),
+                        bid_brl=None,
+                        ask_brl=None,
+                        mid_brl=None,  # type: ignore[arg-type]
+                        close_brl=None,
+                        iv_pct=None if iv is None else float(iv),
+                        delta=None if delta is None else float(delta),
+                        gamma=None,
+                        theta_brl=None,
+                        vega_brl=None,
+                        spread_brl=None,
+                        spread_pct=None,
+                        is_liquid=bool(liquid),
+                        flags=[],
+                    )
+                )
+        stored = self._stored_terms_all(session, by_paper)
+        curve = _dedup_curve(self.rates_curve(session)) if by_paper else []
+        result: dict[str, dict[str, object]] = {}
+        for paper in wanted:
+            rows = by_paper.get(paper, [])
+            spot_cents = bundle.spot_close_cents.get(paper)
+            term = _term_rows(
+                rows,
+                stored.get(paper, {}),
+                spot_brl=None if spot_cents is None else spot_cents / 100.0,
+                curve=curve,
+                with_implied_div=True,
+            )
+            result[paper] = _fronts_block(term, _maturity_kinds(rows))
+        return result
+
+    def _skew_pct_by_paper(
+        self, session: date, model_version: int, paper: str | None = None
+    ) -> dict[str, dict[str, object]]:
+        """`skew_pct` (F17.5): percentil inclusivo de 252 valores não nulos do modelo corrente."""
+        paths = self._partitions_for("metrics_underlying", None)
+        if not paths:
+            return {}
+        sql = (
+            "SELECT underlying, refdate, rr25, bfly25, ts_slope_30_90"
+            " FROM read_parquet(?) WHERE refdate <= ? AND model_version = ?"
+        )
+        params: list[object] = [session, model_version]
+        if paper is not None:
+            sql += " AND underlying = ?"
+            params.append(paper)
+        sql += " ORDER BY underlying, refdate"
+        history: dict[str, dict[str, list[float]]] = {}
+        today_ok: dict[str, dict[str, bool]] = {}
+        for underlying, refdate, rr25, bfly25, slope in self._fetch(sql, paths, *params):
+            name = str(underlying)
+            series = history.setdefault(
+                name, {"rr25_pct_252": [], "bfly25_pct_252": [], "ts_slope_pct_252": []}
+            )
+            flags = today_ok.setdefault(name, {})
+            for key, value in (
+                ("rr25_pct_252", rr25),
+                ("bfly25_pct_252", bfly25),
+                ("ts_slope_pct_252", slope),
+            ):
+                number = _float_or_none(value)
+                finite = number is not None and math.isfinite(number)
+                if finite:
+                    series[key].append(number)  # type: ignore[arg-type]
+                flags[key] = finite and refdate == session  # a última linha decide
+        return {
+            name: _skew_pct_block(series, today_ok.get(name, {}))
+            for name, series in history.items()
+        }
+
+    def _summary_reading(
+        self,
+        paper: str,
+        session: date,
+        summary: ScreenRow,
+        rows: Sequence[ChainRow],
+        term: Sequence[TermRow],
+        model_version: int,
+    ) -> dict[str, object]:
+        """Blocos `fronts`/`vol_clean`/`skew_pct` do `underlying.summary` (F17.3–F17.5)."""
+        points = list(term)
+        if not points and rows:
+            points = _term_rows(
+                rows,
+                self._stored_term(paper, session),
+                spot_brl=self._spot_brl(paper, session),
+                curve=_dedup_curve(self.rates_curve(session)),
+                with_implied_div=True,
+            )
+        bar_dates: list[date] = []
+        if summary.rv_shock_date is not None:
+            bar_dates = [
+                bar.refdate for bar in self.spot_bars(paper, summary.rv_shock_date, session)
+            ]
+        events = self.strike_events()
+        skew = self._skew_pct_by_paper(session, model_version, paper).get(paper)
+        return {
+            "fronts": _fronts_block(points, _maturity_kinds(rows)),
+            "vol_clean": _vol_clean_block(
+                summary,
+                session=session,
+                bar_dates=bar_dates,
+                ex_dates=dividend_dates(events).get(paper, frozenset()),
+                lake=self.lake_calendar(),
+            ),
+            "skew_pct": skew if skew is not None else _skew_pct_block({}, {}),
+        }
+
+    def screen_readings(
+        self, bundle: ScreenBundle, page: Sequence[ScreenRow], include: Sequence[str]
+    ) -> dict[str, dict[str, object]]:
+        """Blocos `include=` (F17.3–F17.5) das linhas da **página**, em lote (sem `chain` por papel).
+
+        `changes` não é emitido aqui (F17.8). Devolve `papel -> {bloco: valor}`.
+        """
+        papers = [row.underlying for row in page]
+        out: dict[str, dict[str, object]] = {paper: {} for paper in papers}
+        if "fronts" in include:
+            fronts = self._fronts_by_paper(bundle, papers)
+            for paper in papers:
+                out[paper]["fronts"] = fronts[paper]
+        if "vol_clean" in include:
+            shocked = [row.underlying for row in page if row.rv_shock_date is not None]
+            bars = (
+                self._shock_bars_by_paper(bundle.session, shocked, bundle.isin_to_ticker)
+                if shocked
+                else {}
+            )
+            dividends = dividend_dates(self.strike_events())
+            lake = self.lake_calendar()
+            for row in page:
+                out[row.underlying]["vol_clean"] = _vol_clean_block(
+                    row,
+                    session=bundle.session,
+                    bar_dates=[bar[0] for bar in bars.get(row.underlying, [])],
+                    ex_dates=dividends.get(row.underlying, frozenset()),
+                    lake=lake,
+                )
+        if "skew_pct" in include:
+            skew = self._skew_pct_by_paper(bundle.session, bundle.model_version)
+            for paper in papers:
+                out[paper]["skew_pct"] = skew.get(paper) or _skew_pct_block({}, {})
+        return out
+
+    def _shock_bars_by_paper(
         self,
         session: date,
-        rows: list[ScreenRow],
+        papers: Iterable[str],
         isin_to_ticker: Mapping[str, str],
-    ) -> list[ScreenRow]:
-        """Preenche `rv_shock_*` e a flag `rv_shock_day` nas linhas `ok` (ADR-035).
-
-        Uma leitura só para o universo inteiro: barras `010` (com `020` no dia
-        sem lote padrão, como o `spot_bars`) das sessões do lake que cobrem as
-        últimas `SHOCK_WINDOW_BARS` barras de cada papel, casadas pelo ISIN.
-        Fator de escala e datas ex do B2 entram como na RV do pipeline.
-        """
-        ok_papers = {row.underlying for row in rows if row.status == "ok"}
-        if not ok_papers:
-            return rows
+    ) -> dict[str, list[tuple[date, int, int, int, int]]]:
+        """Barras `(data, O, H, L, C)` por papel da janela do dia dominante (uma leitura só)."""
+        wanted = set(papers)
         lake = [day for day in self.lake_calendar() if day <= session]
         span = lake[-(SHOCK_WINDOW_BARS + SHOCK_LOOKBACK_EXTRA) :]
         paths = [
@@ -5786,8 +6000,27 @@ class QueryService:
         by_paper: dict[str, list[tuple[date, int, int, int, int]]] = defaultdict(list)
         for refdate, isin, open_, high, low, close in fetched:
             paper = isin_to_ticker.get(str(isin))
-            if paper in ok_papers:
+            if paper in wanted:
                 by_paper[paper].append((refdate, int(open_), int(high), int(low), int(close)))
+        return by_paper
+
+    def _screen_with_shock(
+        self,
+        session: date,
+        rows: list[ScreenRow],
+        isin_to_ticker: Mapping[str, str],
+    ) -> list[ScreenRow]:
+        """Preenche `rv_shock_*` e a flag `rv_shock_day` nas linhas `ok` (ADR-035).
+
+        Uma leitura só para o universo inteiro: barras `010` (com `020` no dia
+        sem lote padrão, como o `spot_bars`) das sessões do lake que cobrem as
+        últimas `SHOCK_WINDOW_BARS` barras de cada papel, casadas pelo ISIN.
+        Fator de escala e datas ex do B2 entram como na RV do pipeline.
+        """
+        ok_papers = {row.underlying for row in rows if row.status == "ok"}
+        if not ok_papers:
+            return rows
+        by_paper = self._shock_bars_by_paper(session, ok_papers, isin_to_ticker)
         events = self.strike_events()
         factors_by_paper = scale_factors(events)
         dividends_by_paper = dividend_dates(events)
@@ -7329,6 +7562,142 @@ def _implied_div(
         return None, None, ["no_forward"]
     yield_pct = -100.0 * (log_df + math.log(forward_brl / spot_brl)) / t_value
     return pv, yield_pct, []
+
+
+_WEEKLY_TICKER = re.compile(r"\dW\d+$")
+"""Marcador de semanal: `W\d+` **depois de dígito** (armadilha 6: `BOVAW170` é put de novembro)."""
+
+_VOL_WINDOWS: tuple[int, ...] = (20, 30, 60)
+"""Janelas de RV do pipeline (`RV_WINDOWS`), em barras."""
+
+
+def _maturity_kinds(rows: Sequence[ChainRow]) -> dict[date, str]:
+    """`vencimento -> weekly|monthly` por maioria de tickers com `\dW\d+$` (F17.3)."""
+    total: Counter[date] = Counter()
+    weekly: Counter[date] = Counter()
+    for row in rows:
+        total[row.maturity] += 1
+        if _WEEKLY_TICKER.search(row.ticker):
+            weekly[row.maturity] += 1
+    return {
+        maturity: "weekly" if 2 * weekly[maturity] > count else "monthly"
+        for maturity, count in total.items()
+    }
+
+
+def _front_entry(row: TermRow) -> dict[str, object]:
+    return {
+        "maturity": row.maturity.isoformat(),
+        "du": round(row.t * SESSIONS_PER_YEAR),
+        "iv_atm_pct": row.iv_atm,
+        "atm_ticker": row.atm_ticker,
+        "exp_move_1s": row.exp_move_1s,
+        "n_liquid_strikes": row.n_liquid_strikes,
+        "flags": list(row.flags),
+    }
+
+
+def _fronts_block(term: Sequence[TermRow], kinds: Mapping[date, str]) -> dict[str, object]:
+    """Primeiro vencimento real de cada tipo com IV; os anteriores sem IV vão em `skipped` (F17.3).
+
+    Valores copiados do `TermRow` (nada recalculado). Vencimento com `t <= 0` é
+    `iv_expired`; sem IV, a primeira flag do `TermRow` ou `no_iv`.
+    """
+    fronts: dict[str, dict[str, object] | None] = {"weekly": None, "monthly": None}
+    skipped: list[dict[str, object]] = []
+    for row in sorted(term, key=lambda item: item.maturity):
+        kind = kinds.get(row.maturity, "monthly")
+        if fronts[kind] is not None:
+            continue
+        if row.t <= 0:
+            reason = "iv_expired"
+        elif row.iv_atm is None:
+            reason = row.flags[0] if row.flags else "no_iv"
+        else:
+            fronts[kind] = _front_entry(row)
+            continue
+        skipped.append({"maturity": row.maturity.isoformat(), "kind": kind, "reason": reason})
+    return {"weekly": fronts["weekly"], "monthly": fronts["monthly"], "skipped": skipped}
+
+
+def _vol_clean_block(
+    row: ScreenRow,
+    *,
+    session: date,
+    bar_dates: Sequence[date],
+    ex_dates: Collection[date],
+    lake: Sequence[date],
+) -> dict[str, object]:
+    """`vol_clean` (F17.4): quando o dia dominante deixa as janelas de RV (descritivo, ADR-034).
+
+    O Yang-Zhang de janela `W` usa `W − 1` observações (cada barra precisa do
+    fechamento da anterior) e **puxa uma barra para trás por data ex** dentro da
+    janela. A observação do dia `p` sai quando a contagem de barras não-ex de `p`
+    até a sessão chega a `W` — isto é, na sessão `p + (W − 1)` (uma **antes** do
+    `p + W` escrito no contrato §4; o contrato conta `W` retornos, o código `W − 1`).
+    Barras são as do **papel** (`bar_dates`); sessões futuras vêm do calendário
+    estendido (dia útil − feriado) e supõem que o papel negocia em todas.
+    """
+    shock = row.rv_shock_date
+    flags: list[str] = []
+    exits: dict[str, str | None] = {f"rv{window}": None for window in _VOL_WINDOWS}
+    if shock is None:
+        flags.append("shock_unavailable")
+    else:
+        own = {day for day in bar_dates if shock <= day <= session}
+        own.add(shock)
+        counted = sum(1 for day in own if day not in ex_dates)
+        if any(shock < day <= session and day not in own for day in lake):
+            flags.append("rv_window_gaps")
+        future = trading_sessions(
+            session + timedelta(days=1),
+            session + timedelta(days=200),
+            known=[day for day in lake if day > session],
+        )
+        last_lake = lake[-1] if lake else session
+        for window in _VOL_WINDOWS:
+            remaining = window - counted
+            if remaining <= 0:
+                if "shock_outside_window" not in flags:
+                    flags.append("shock_outside_window")
+                continue
+            exit_day = future[remaining - 1]
+            exits[f"rv{window}"] = exit_day.isoformat()
+            if exit_day > last_lake and "calendar_extended" not in flags:
+                flags.append("calendar_extended")
+    return {
+        "vrp_rv20_pts": (
+            None
+            if row.iv_atm_30d is None or row.rv20 is None
+            else row.iv_atm_30d - row.rv20
+        ),
+        "shock_date": None if shock is None else shock.isoformat(),
+        "exits_on": exits,
+        "flags": sorted(flags),
+    }
+
+
+def _skew_pct_block(
+    series: Mapping[str, Sequence[float]], today_ok: Mapping[str, bool]
+) -> dict[str, object]:
+    """Percentil inclusivo de 252 valores (F17.5) — o de `derive.vrp.iv_percentile_252`.
+
+    Hoje nulo → `null` sem flag nova; menos de 252 valores → `null` + `warmup_short`.
+    """
+    block: dict[str, object] = {}
+    flags: list[str] = []
+    for key in ("rr25_pct_252", "bfly25_pct_252", "ts_slope_pct_252"):
+        values = series.get(key, ())
+        if not values or not today_ok.get(key, False):
+            block[key] = None
+        elif len(values) < 252:
+            block[key] = None
+            if "warmup_short" not in flags:
+                flags.append("warmup_short")
+        else:
+            block[key] = iv_percentile_252(list(values)[-252:])
+    block["flags"] = flags
+    return block
 
 
 def _term_rows(

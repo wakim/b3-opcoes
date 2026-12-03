@@ -69,8 +69,9 @@ def screen_payload(
     **antes** da paginação (`meta.total` = total filtrado; `summary` continua
     do universo inteiro e ganha `summary.filter` só quando algum foi usado).
     `fields` recorta colunas (`underlying`, `status`, `exclusion`, `flags`
-    sempre vêm). `include` só é **validado** aqui (`fronts`, `vol_clean`,
-    `skew_pct`, `changes`): os blocos entram nos pacotes F17.3–F17.8.
+    sempre vêm). `include` acrescenta blocos às linhas da página: `fronts`,
+    `vol_clean` e `skew_pct` (F17.3–F17.5, em lote); `changes` é validado mas
+    só entra no F17.8.
 
     `offset` pagina o universo inteiro (289 em 19/11) sem furar o teto de 60 do
     transporte: cada chamada devolve no máximo `limit` linhas e declara
@@ -84,7 +85,7 @@ def screen_payload(
     limit = clamp_page_size(max_rows)
     start = max(0, int(offset))
     wanted_fields = parse_screen_fields(fields)
-    parse_screen_include(include)
+    wanted_include = parse_screen_include(include)
     if isinstance(min_liquid_series, bool) or not isinstance(min_liquid_series, int):
         raise request_error(
             f"min_liquid_series inválido ({min_liquid_series!r})", "use um inteiro >= 0"
@@ -110,6 +111,10 @@ def screen_payload(
     rows = [jsonable(row) for row in page]
     if wanted_fields is not None:
         rows = [{key: row[key] for key in row if key in wanted_fields} for row in rows]
+    if wanted_include:
+        readings = service.screen_readings(bundle, page, wanted_include)
+        for row, source in zip(rows, page, strict=True):
+            row.update(jsonable(readings[source.underlying]))
     if include_stock:
         blocks = service.stock_blocks(bundle.session, [row.underlying for row in page])
         for row, source in zip(rows, page, strict=True):
@@ -163,6 +168,14 @@ def screen_payload(
     return payload
 
 
+def _summary_with_reading(detail: Any) -> Any:
+    """`summary` + os blocos F17 (`fronts`, `vol_clean`, `skew_pct`) — chaves aditivas."""
+    summary = jsonable(detail.summary)
+    if summary is not None and detail.reading:
+        summary.update(jsonable(detail.reading))
+    return summary
+
+
 def underlying_payload(
     service: QueryService,
     ticker: str,
@@ -192,7 +205,7 @@ def underlying_payload(
     data = {
         "ticker": detail.ticker,
         "in_universe": detail.in_universe,
-        "summary": jsonable(detail.summary),
+        "summary": _summary_with_reading(detail),
         "term": term,
         "smile": smile,
         "smile_maturity": (

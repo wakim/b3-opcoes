@@ -38,6 +38,7 @@ from datetime import date
 
 from b3o.derive.conventions import SESSIONS_PER_YEAR, log_df_interp_or_none
 from b3o.derive.iv import black76_call_price, black76_put_price
+from b3o.derive.probability import p_itm_rn
 
 structure_version = 1
 """Versão da matemática on-demand (contrato §0.6: nunca entra no `model_version`)."""
@@ -160,6 +161,22 @@ class ScenarioRow:
 
 
 @dataclass(frozen=True, slots=True)
+class BreakevenRn:
+    """Probabilidade neutra ao risco de `S_T` além de **um** breakeven (F18.14).
+
+    Medida neutra ao risco, não é previsão. `side` é `above` quando o payoff
+    sobe ao cruzar o breakeven (a região de ganho fica acima dele) e `below`
+    quando desce; `null` só com a flag `breakeven_side_undefined`. `p_rn` é
+    adimensional em `[0, 1]`, calculado com a IV ATM do vencimento (não a IV
+    de cada perna) e o forward gravado.
+    """
+
+    breakeven_brl: float
+    side: str | None
+    p_rn: float | None
+
+
+@dataclass(frozen=True, slots=True)
 class StructureResult:
     """O resultado descritivo da estrutura (contrato §3.7, ordem e nomes fixos)."""
 
@@ -198,6 +215,16 @@ class StructureResult:
     flags: list[str]
     """Subconjunto fixo do contrato §3.7, em ordem alfabética."""
 
+    p_breakeven_rn: list[BreakevenRn] | None = None
+    """Por breakeven: `{breakeven_brl, side, p_rn}`; `None` sem IV ATM/forward.
+
+    Medida neutra ao risco, não é previsão. Campo novo da F18.14, calculado na
+    leitura — nunca gravado em `metrics_*` e sem mudar `structure_version`.
+    """
+
+    p_breakeven_rn_flags: list[str] = field(default_factory=list)
+    """`no_atm_iv`, `no_forward` e/ou `breakeven_side_undefined`, quando aplicável."""
+
 
 def evaluate(
     legs: Sequence[StructureLeg],
@@ -210,6 +237,7 @@ def evaluate(
     maturity: date | None = None,
     capital_brl: float | None = None,
     scenarios: bool = True,
+    atm_iv_pct: float | None = None,
 ) -> StructureResult:
     """Avalia a estrutura: payoff, breakevens, capital, gregas e cenários.
 
@@ -221,6 +249,13 @@ def evaluate(
 
     `scenarios=False` devolve `scenarios=None` **sem** flag (o chamador pediu para
     não calcular); indisponibilidade por falta de insumo vira flag.
+
+    `atm_iv_pct` é a IV ATM **do vencimento** (já derivada na `QueryService`, a
+    mesma que a seção `term` publica), em % a.a. Com ela, o forward gravado e o
+    `t` do vencimento, `p_breakeven_rn` traz a probabilidade neutra ao risco de
+    `S_T` além de cada breakeven — medida neutra ao risco, não é previsão. Sem
+    insumo, o campo é `null` e o motivo vai em `p_breakeven_rn_flags`, nunca em
+    `flags` (o subconjunto da §3.7 fica intacto).
     """
     resolved = tuple(legs)
     if not resolved:
@@ -239,6 +274,15 @@ def evaluate(
     slope_inf = _slope_above_strikes(resolved)
 
     breakevens = _breakevens(values, pnl_at, slope_inf)
+    rn_rows, rn_flags = _breakeven_rn(
+        resolved,
+        breakevens,
+        kinks,
+        slope_inf,
+        forward_brl=forward_brl,
+        t=t,
+        atm_iv_pct=atm_iv_pct,
+    )
     pnl_min, pnl_max = _extrema(pnl_at, slope_inf)
     flags: set[str] = set()
     if pnl_min is None:
@@ -313,6 +357,8 @@ def evaluate(
         payoff=payoff,
         scenarios=scenario_rows,
         flags=sorted(flags),
+        p_breakeven_rn=rn_rows,
+        p_breakeven_rn_flags=rn_flags,
     )
 
 
@@ -488,6 +534,116 @@ def _extrema(values: Sequence[float], slope_inf: float) -> tuple[float | None, f
     if slope_inf > 0.0:
         return pnl_min, None
     return pnl_min, pnl_max
+
+
+# --------------------------------------------------------------------------- #
+# Probabilidade neutra ao risco por breakeven (F18.14, ADR-099)
+# --------------------------------------------------------------------------- #
+
+
+def _breakeven_rn(
+    legs: Sequence[StructureLeg],
+    breakevens: Sequence[float],
+    kinks: Sequence[float],
+    slope_inf: float,
+    *,
+    forward_brl: float | None,
+    t: float | None,
+    atm_iv_pct: float | None,
+) -> tuple[list[BreakevenRn] | None, list[str]]:
+    """Uma linha por breakeven, com o **lado** vindo do payoff e `N(±d2)`.
+
+    AIV ATM do vencimento é a que o `term` já publica (seleção, não recálculo),
+    e o forward é o gravado em `metrics_term`. Falta de um deles derruba a lista
+    inteira: `None` + flag nomeada, nunca zero. `breakeven_side_undefined` é a
+    flag própria quando o payoff não tem uma inclinação única em torno da raiz
+    (kink com mudança de sinal) — nesse caso o `side` da linha é `null`.
+    """
+    flags: list[str] = []
+    if atm_iv_pct is None or not math.isfinite(float(atm_iv_pct)) or float(atm_iv_pct) <= 0.0:
+        flags.append("no_atm_iv")
+    if forward_brl is None or not math.isfinite(float(forward_brl)) or float(forward_brl) <= 0.0:
+        flags.append("no_forward")
+    if t is None or not math.isfinite(float(t)) or float(t) <= 0.0:
+        # vencimento no fechamento não tem IV ATM gravada; a flag acima já diz.
+        if "no_atm_iv" not in flags:
+            flags.append("no_atm_iv")
+    if flags:
+        return None, sorted(set(flags))
+
+    F = float(forward_brl)
+    sigma = float(atm_iv_pct) / 100.0
+    time = float(t)
+    rows: list[BreakevenRn] = []
+    ambiguous = False
+    for breakeven in breakevens:
+        side = _breakeven_side(legs, breakeven, kinks, slope_inf)
+        if side is None:
+            ambiguous = True
+            rows.append(BreakevenRn(breakeven_brl=breakeven, side=None, p_rn=None))
+            continue
+        p = p_itm_rn(F, breakeven, time, sigma, is_call=side == "above")
+        rows.append(BreakevenRn(breakeven_brl=breakeven, side=side, p_rn=p))
+    if ambiguous:
+        flags.append("breakeven_side_undefined")
+    return rows, sorted(set(flags))
+
+
+def _breakeven_side(
+    legs: Sequence[StructureLeg],
+    breakeven: float,
+    kinks: Sequence[float],
+    slope_inf: float,
+) -> str | None:
+    """`above` se o payoff sobe ao cruzar a raiz; `below` se desce.
+
+    A inclinação é lida nos dois lados do breakeven com uma sonda de 1 centavo
+    (a unidade do tick); se as duas inclinações divergem em sinal, o ponto é um
+    kink de mínimo/máximo e não há um único lado — `None` + flag do chamador.
+    """
+    eps = 0.01
+    left = breakeven - eps
+    right = breakeven + eps
+    slope_right = _slope_at(legs, right, kinks, slope_inf)
+    slope_left = None if left < 0.0 else _slope_at(legs, left, kinks, slope_inf)
+    if slope_left is not None and slope_left * slope_right < 0.0:
+        return None
+    if slope_right > 0.0:
+        return "above"
+    if slope_right < 0.0:
+        return "below"
+    return None
+
+
+def _slope_at(
+    legs: Sequence[StructureLeg], spot_brl: float, kinks: Sequence[float], slope_inf: float
+) -> float:
+    """Inclinação do payoff linear por partes em `spot_brl` (R$ por R$ de spot).
+
+    Sonda o **meio** do segmento, nunca um kink: ação sempre inclina, call só
+    acima do strike e put só abaixo (é a mesma verdade de `_slope_above_strikes`,
+    aplicada ao segmento em vez de só ao último).
+    """
+    if not kinks or spot_brl > kinks[-1]:
+        return slope_inf
+    low = 0.0
+    high: float | None = None
+    for kink in kinks:
+        if spot_brl < kink:
+            high = kink
+            break
+        low = kink
+    probe = (low + high) / 2.0 if high is not None else spot_brl
+    slope = 0.0
+    for leg in legs:
+        if leg.kind == "stock":
+            slope += _sign(leg.side) * leg.quantity
+        elif leg.option_side == "C":
+            if probe > (leg.strike_brl or 0.0):
+                slope += _sign(leg.side) * leg.quantity
+        elif probe < (leg.strike_brl or 0.0):
+            slope -= _sign(leg.side) * leg.quantity
+    return slope
 
 
 # --------------------------------------------------------------------------- #

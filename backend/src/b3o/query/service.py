@@ -68,6 +68,7 @@ from b3o.derive.position import (
     payoff_snapshot,
     position_flags,
 )
+from b3o.derive.probability import p_itm_rn
 from b3o.derive.realized import (
     DEFAULT_GAP_THRESHOLD,
     SHOCK_SHARE_MIN,
@@ -1348,6 +1349,17 @@ class ChainRow:
     """Flags dos campos F17.2/F18.3 (`no_trade`, `oi_unavailable`, `oi_change_unavailable`,
     `trades_truncated`, `trades_full_unavailable`, `corporate_actions_unavailable`);
     `flags` guarda só o que já existia."""
+
+    p_itm_rn: float | None = None
+    """`N(d2)` (call) / `N(−d2)` (put) com F, K, σ e t **gravados** (F18.14, ADR-099).
+
+    Medida neutra ao risco, não é previsão. Adimensional em `[0, 1]`; `F` vem do
+    forward gravado de `metrics_term` daquele vencimento (nunca de paridade
+    reconstruída na leitura) e `σ = iv_pct/100`. `None` com `no_iv`/`no_forward`
+    em `p_itm_rn_flags` quando falta insumo — não entra na lista de `sort`."""
+
+    p_itm_rn_flags: list[str] = field(default_factory=list)
+    """Flags só da probabilidade (`no_iv`, `no_forward`); não mexem em `flags`."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -4565,6 +4577,7 @@ class QueryService:
         forward_brl: float | None = None
         time_to_expiry: float | None = None
         df: float | None = None
+        atm_iv_pct: float | None = None
         curve_nodes: list[tuple[int, float]] = []
         if maturity is not None:
             term_row = next(
@@ -4588,6 +4601,10 @@ class QueryService:
                 )
             forward_brl = term_row.forward_brl
             time_to_expiry = term_row.t
+            # F18.14: a IV ATM do vencimento é a **seleção** do `_atm_row` usada
+            # pelo `term` — não existe coluna `metrics_term.iv_atm` e não se
+            # recalcula ATM com outra regra aqui.
+            atm_iv_pct = term_row.iv_atm
             curve = self.rates_curve(session)
             curve_nodes = [(node.du, node.rate_annual) for node in curve]
             df = _structure_df(time_to_expiry, curve_nodes)
@@ -4694,6 +4711,7 @@ class QueryService:
             maturity=maturity,
             capital_brl=capital_brl,
             scenarios=scenarios,
+            atm_iv_pct=atm_iv_pct,
         )
         # Book/volume da sessão lido **uma vez** (Fase C e Fase D usam o mesmo):
         # nada de segunda leitura por ticker e nada reconstituído de `qty × avg`.
@@ -6315,12 +6333,15 @@ class QueryService:
         for row in rows:
             factor = int(row[18]) if row[18] else 1
             saved = stored.get(row[1])
+            forward_brl = (
+                None
+                if saved is None or saved.forward_cents is None
+                else saved.forward_cents / 100.0
+            )
             sens, sens_flags = _iv_sensitivity(
                 None if row[8] is None else float(row[8]),
                 None if row[11] is None else float(row[11]),
-                None
-                if saved is None or saved.forward_cents is None
-                else saved.forward_cents / 100.0,
+                forward_brl,
                 spot_brl,
                 has_iv=row[7] is not None,
             )
@@ -6348,6 +6369,15 @@ class QueryService:
                 # §4.9 vale para a linha da cadeia também: `null` sem a flag é o
                 # silêncio que o contrato proíbe (re-revisão, achado 6).
                 flags.append("roundtrip_unavailable")
+            # F18.14: mesma leitura de `metrics_term` que a sensibilidade usa.
+            # Nada de paridade reconstruída nem spot/DF como fallback.
+            p_value, p_flags = _p_itm_rn_fields(
+                iv_pct=None if row[7] is None else float(row[7]),
+                side=str(row[2]),
+                strike_brl=float(row[4]) / 100.0,
+                t=float(row[5]),
+                forward_brl=forward_brl,
+            )
             result.append(
                 ChainRow(
                     ticker=str(row[0]),
@@ -6371,6 +6401,8 @@ class QueryService:
                     flags=flags,
                     iv_fwd_sensitivity_pts=sens,
                     roundtrip_vol_pts=roundtrip,
+                    p_itm_rn=p_value,
+                    p_itm_rn_flags=p_flags,
                 )
             )
         return result
@@ -8459,6 +8491,47 @@ def _with_iv_site(
         curve=curve,
     )
     return replace(row, iv_site_pct=pct, flags=[*row.flags, *flags])
+
+
+def _p_itm_rn_fields(
+    *,
+    iv_pct: float | None,
+    side: str,
+    strike_brl: float,
+    t: float,
+    forward_brl: float | None,
+) -> tuple[float | None, list[str]]:
+    """`(p, flags)` da série (F18.14): `F` é o **gravado** no termo do vencimento.
+
+    `no_iv` cobre IV ausente/inválida e vencimento no fechamento (`t <= 0`);
+    `no_forward` cobre a falta de forward gravado. Um forward de paridade
+    rejeitado pelo pipeline continua rejeitado — nunca spot/DF de fallback.
+    """
+    flags: list[str] = []
+    if (
+        iv_pct is None
+        or not math.isfinite(float(iv_pct))
+        or float(iv_pct) <= 0.0
+        or not math.isfinite(t)
+        or t <= 0.0
+    ):
+        flags.append("no_iv")
+    if forward_brl is None or not math.isfinite(float(forward_brl)) or float(forward_brl) <= 0.0:
+        flags.append("no_forward")
+    if flags:
+        return None, sorted(set(flags))
+    try:
+        value = p_itm_rn(
+            float(forward_brl),
+            strike_brl,
+            t,
+            float(iv_pct) / 100.0,
+            is_call=side == "C",
+        )
+    except ValueError:
+        # Domínio da lognormal: entrada gravada inutilizável. Nunca zero mudo.
+        return None, ["no_iv"]
+    return value, []
 
 
 _SENSITIVITY_FLAGS = frozenset(

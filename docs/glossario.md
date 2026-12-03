@@ -1461,3 +1461,31 @@ Esta parte descreve o que a F17 acrescentou para responder, numa leitura, **o qu
 **Erro comum** — usar a coluna para ordenar, filtrar ou classificar papel. Não há classe nova; `b3o backtest` conta as linhas sem classe como descarte explícito em vez de inventar `none`.
 
 **No painel** — nenhum campo, tool ou tela lê `signal_class` (ADR-024).
+
+# Nível 7 — probabilidade neutra ao risco (F18.14)
+
+Esta parte descreve os dois números de modelo novos da F18.14 (ADR-099). **Medida neutra ao risco, não é previsão**: ambos vêm da mesma lognormal do Black-76 já usada para preço e gregas, com insumos gravados, e nenhum dos dois ordena, filtra, pontua ou recomenda série. O sufixo `_rn` diz que é sob a medida neutra ao risco; nenhum campo leva "sinal", "nota" ou "alvo".
+
+## Probabilidade neutra ao risco da série (`p_itm_rn`)
+
+**O que é** — `N(d2)` para call e `N(−d2)` para put, com `d2 = (ln(F/K) − σ²t/2)/(σ√t)`, `F` o **forward gravado** em `metrics_term` do mesmo vencimento (em R$), `K` o strike da série, `σ = iv_pct/100` e `t = du/252`, todos gravados. Adimensional em `[0, 1]`; vem em `chain` e está na descrição da tool. Medida neutra ao risco, não é previsão.
+
+**Erro comum** — ler como probabilidade real de a opção terminar dentro do dinheiro. O número usa a IV de **uma** série e ignora o resto do smile; forward de paridade rejeitado pelo pipeline continua rejeitado (não se reconstrói paridade nem se usa `S/DF` na leitura). Sem IV ou sem forward gravado o campo é `null`, com `no_iv` ou `no_forward` em `p_itm_rn_flags` — nunca zero.
+
+**No painel** — sessão 2026-12-02: PETRL419W1 (04/12, call, com book) `F = 41,864568`, `K = 41,91`, `σ = 0,33108012`, `t = 0,007937` → `p_itm_rn = 0,479455` contra **0,4794555686** calculado à mão (|Δ| 5,7e−7); VALEX553W2 (11/12, put, com book) **0,262498** e ITUBL433 (18/12, call, sem book) **0,721137**. Prova em `data/out/f18-14-2026-12-03/`.
+
+## Probabilidade neutra ao risco do breakeven (`p_breakeven_rn`)
+
+**O que é** — lista com um item por breakeven do `structure_eval`: `{breakeven_brl, side, p_rn}`. `side` é `above` quando o payoff sobe ao cruzar o breakeven (a região de ganho fica acima dele) e `below` quando desce; `p_rn` é `N(±d2)` com `K = breakeven_brl`, `F` o forward **gravado** do vencimento, `t` gravado e `σ = iv_atm/100`, em que `iv_atm` é a **mesma seleção** da seção `term` (`_atm_row`), não uma coluna nova de `metrics_term`. Medida neutra ao risco, não é previsão.
+
+**Erro comum** — usar a IV de cada perna no lugar da IV ATM do vencimento, ou trocar o lado: a inclinação do payoff em torno da raiz, não o sinal da perna, decide se a cauda é `above` ou `below`. Sem IV ATM, forward ou prazo utilizável a lista é `null` com `no_atm_iv`, `no_forward` ou `no_forward`/`no_atm_iv` em `p_breakeven_rn_flags`; se o payoff não tem inclinação única no breakeven, `side` e `p_rn` são `null` com `breakeven_side_undefined`. Nada disso entra em `flags` (o subconjunto fixo do contrato da estrutura).
+
+**No painel** — sessão 2026-12-02, PETR4 04/12, `iv_atm = 33,418497%` e `F = 41,864568` (insumos brutos do lake: `t = 2/252`): coberta `be 41,34 / above / 0,658601`; straddle `40,92 / below / 0,226132` e `42,90 / above / 0,201708`. O `side` bate com o payoff calculado a ±1 centavo do breakeven e o `p_rn` com CDF própria (pior |Δ| 4,2e−7).
+
+## Flags da probabilidade (`p_itm_rn_flags`, `p_breakeven_rn_flags`)
+
+**O que é** — listas próprias das duas medidas, para que nenhuma resposta antiga mude de valor quando um insumo falta. `no_iv` (série sem IV utilizável ou vencimento no fechamento), `no_forward` (sem forward gravado no vencimento), `no_atm_iv` (estrutura sem IV ATM naquele vencimento) e `breakeven_side_undefined` (payoff sem inclinação única no breakeven).
+
+**Erro comum** — procurar essas flags em `flags` ou `flow_flags`, ou tratar `null` como zero. `p_itm_rn` e `p_breakeven_rn` não entram na lista de `sort` do `screen` (contrato F18 §6.1).
+
+**No painel** — na sessão 2026-12-02, PETRX444W1 sai `null` com `no_iv`; ITUBX384W1 (04/12) sai `null` com `no_forward`+`no_iv` na `chain` e `no_atm_iv`+`no_forward` na estrutura. Não existe série **com IV** em vencimento sem forward nessa sessão (0 no lake), então o caso `no_forward` não aparece isolado.

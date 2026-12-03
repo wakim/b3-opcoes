@@ -417,6 +417,10 @@ export interface ChainRow {
   ex_div_amount_brl?: number | null
   /** F17.2/F18.3 — flags dos campos de fluxo/provento (`no_trade`, `oi_unavailable`, `oi_change_unavailable`, `trades_truncated`, `trades_full_unavailable`, `corporate_actions_unavailable`); `flags` guarda só o que já existia. */
   flow_flags?: string[]
+  /** F18.14 — N(±d2) com F, K, σ e t gravados; medida neutra ao risco, não é previsão. */
+  p_itm_rn?: number | null
+  /** F18.14 — `no_iv` e/ou `no_forward` quando `p_itm_rn` não é calculável. */
+  p_itm_rn_flags?: string[]
 }
 
 export interface ChainData {
@@ -747,6 +751,14 @@ export interface Structure {
   net_premium_low_brl: number | null
   net_premium_high_brl: number | null
   breakeven_brl: number[]
+  /** F18.14 — probabilidade neutra ao risco além de cada breakeven; medida neutra ao risco, não é previsão. */
+  p_breakeven_rn?: Array<{
+    breakeven_brl: number
+    side: 'above' | 'below' | null
+    p_rn: number | null
+  }> | null
+  /** F18.14 — `no_atm_iv`, `no_forward`, `breakeven_side_undefined`. */
+  p_breakeven_rn_flags?: string[]
   max_loss_brl: number | null
   max_gain_brl: number | null
   capital_committed_brl: number | null

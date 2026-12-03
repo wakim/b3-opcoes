@@ -884,6 +884,11 @@ def structure_payload(
             else [jsonable(row) for row in result.scenarios]
         ),
         "flags": list(result.flags),
+        # F18.14: o `envelope` só serializa o que está neste dict — campo novo
+        # em `StructureResult` NÃO aparece sozinho. Medida neutra ao risco,
+        # não é previsão; ausência vai em `p_breakeven_rn_flags`.
+        "p_breakeven_rn": jsonable(result.p_breakeven_rn),
+        "p_breakeven_rn_flags": list(result.p_breakeven_rn_flags),
         "notes": list(detail.notes),
     }
     return envelope(

@@ -38,6 +38,7 @@ from collections.abc import Sequence
 import numpy as np
 
 from b3o.derive.conventions import norm_cdf
+from b3o.derive.probability import d1_d2_black76
 
 IV_MIN = 1e-4
 """Piso da busca de σ (0,01% a.a.): abaixo disso o preço é intrinsicamente indistinguível."""
@@ -65,10 +66,7 @@ def black76_call_price(F: float, K: float, t: float, df: float, sigma: float) ->
     _validate(F, K, t, df, sigma)
     if t == 0.0 or sigma == 0.0:
         return df * max(F - K, 0.0)
-    sqrt_t = math.sqrt(t)
-    vol_t = sigma * sqrt_t
-    d1 = (math.log(F / K) + 0.5 * vol_t * vol_t) / vol_t
-    d2 = d1 - vol_t
+    d1, d2 = d1_d2_black76(F, K, t, sigma)
     return df * (F * norm_cdf(d1) - K * norm_cdf(d2))
 
 
@@ -77,10 +75,7 @@ def black76_put_price(F: float, K: float, t: float, df: float, sigma: float) -> 
     _validate(F, K, t, df, sigma)
     if t == 0.0 or sigma == 0.0:
         return df * max(K - F, 0.0)
-    sqrt_t = math.sqrt(t)
-    vol_t = sigma * sqrt_t
-    d1 = (math.log(F / K) + 0.5 * vol_t * vol_t) / vol_t
-    d2 = d1 - vol_t
+    d1, d2 = d1_d2_black76(F, K, t, sigma)
     return df * (K * norm_cdf(-d2) - F * norm_cdf(-d1))
 
 

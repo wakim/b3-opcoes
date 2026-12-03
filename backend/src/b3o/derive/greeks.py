@@ -40,6 +40,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from b3o.derive.conventions import norm_cdf, norm_pdf
+from b3o.derive.probability import d1_d2_black76
 
 SESSIONS_PER_YEAR = 252
 """Θ por **dia útil**: Θ anual ÷ 252 (spec §6.0)."""
@@ -86,8 +87,7 @@ def greeks_black76(
 
     sqrt_t = math.sqrt(t)
     vol_t = sigma * sqrt_t
-    d1 = (math.log(F / K) + 0.5 * vol_t * vol_t) / vol_t
-    d2 = d1 - vol_t
+    d1, d2 = d1_d2_black76(F, K, t, sigma)
     pdf_d1 = norm_pdf(d1)
     discounted_forward = df * F
     discounted_strike = df * K

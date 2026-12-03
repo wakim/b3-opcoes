@@ -1212,6 +1212,82 @@ e o `AGENTS.md` com o que foi reaberto.
 
 ---
 
+## F19 — funil do universo: ficha de entrada, filtros salvos e histórico condicional (pedido do dono, 03/12/2026)
+
+**Objetivo:** o dono parte de **todas** as opções do universo e chega a poucas séries com regras
+**dele**, cada uma com os números da entrada numa linha só, e consegue medir no histórico se as
+regras dele já funcionaram. Continua descritivo (ADR-023/024): o b3o não escolhe a série, não dá
+nota e não chama nada de "barato". A ordem e o corte vêm de parâmetros e filtros que o dono
+escreveu.
+
+**Por que agora (medido na conversa de 03/12/2026):** para escolher uma série de PETR4 o agente
+precisou de `brief` (104 KB, estourou o limite e foi lido por `jq`), `underlying` e `chain`, e ainda
+calculou à mão breakeven e custo do tempo. O argumento "IV abaixo da rv20" foi usado sem lembrar
+que o F1b reprovou exatamente esse sinal (`cheap` 49,8%, abaixo da base). Só **48** dos 166 papéis
+com opção têm `iv_atm_30d` e só **93** séries são `is_liquid` na sessão de 02/12.
+
+**Pré-requisito:** F18.13 (ordem por métrica, apresentação) e F18.14 (`p_itm_rn`) **antes** do pacote
+A — a ficha usa os dois. F18.15 (histórico de estruturas) é **absorvida** pelo pacote C: o motor e
+o pré-registro são os mesmos, com a condição do filtro no lugar da amostra incondicional.
+
+**Contrato:** `docs/contratos/f19.md`, escrito no F19.0, com fórmula, unidade, flag de ausência e
+verbete de cada campo. Regras do §0 da F17 e da F18 continuam valendo.
+
+### Decisões do dono antes do código (viram ADR-106…111 no F19.0)
+
+| # | Pergunta | Proposta | ADR |
+|---|---|---|---|
+| D1 | Preço de entrada da ficha | `ask` da série (quem compra paga o ask); sem book → `close` + flag `entry_from_close`; lado vendido usa `bid` | 106 |
+| D2 | O MCP pode gravar? | Sim, **só** filtro salvo (tool `filter_save`), pelo mesmo `QueryService` que serve o `POST /api/filters`; continua append-only no PostgreSQL. Lake segue `read_only` | 107 |
+| D3 | Linguagem do filtro | Lista de condições `{field, op, value}` ligadas por **E**; `op ∈ {<, <=, >, >=, =, between, in}`; `field` só da lista branca do contrato; sem OU, sem expressão livre (v1) | 107 |
+| D4 | Ordem da ficha por métrica | Permitida como apresentação (estende ADR-099/F18.13), com nota fixa na resposta | 106 |
+| D5 | Histórico condicional | Só com pré-registro commitado antes; amostra 2024–2025 × 2026; base incondicional obrigatória ao lado; sem taxa de acerto como classe | 108 |
+| D6 | Cobertura da IV | Fallback de vencimento para `iv_atm_30d` → **`model_version` 11** + backfill, só se a sondagem S9 mostrar ganho ≥ 20 papéis | 109 |
+| D7 | Faixas de liquidez | `liquidity_tier` A/B/C calculado na leitura; `is_liquid` não muda | 110 |
+| D8 | IV relativa | contra BOVA11 já; contra setor só com fonte de setor sondada (S10) | 111 |
+
+### Pacotes (um pacote = um agente = um commit + push)
+
+Ordem e paralelismo: **F19.0** sozinho → **A** e **D-sondagem** e **E1** em paralelo → **B** →
+**C** (precisa de B) e **D-backfill** (sozinho na VM) → **F** (interface) → **G** (fecho).
+
+| Pacote | ID | Tarefa | Depende de | Est. |
+|---|---|---|---|---|
+| **0** | F19.0 | Contrato `f19.md` + ADR-106…111 com as respostas D1–D8 + sondagens S9 (ganho de cobertura da IV no lake) e S10 (fonte de setor: classificação setorial da B3) gravadas em `data/out/f19-fontes-*.json` | F18.13, F18.14 | 3 h |
+| **A** ficha | F19.1 | `derive/entry_sheet.py` puro: por série, `entry_price_brl`, `breakeven_brl`, `breakeven_move_pct` (breakeven ÷ spot − 1), `breakeven_move_sigma` (÷ `exp_move_1s` do mesmo vencimento em `metrics_term`), `theta_pct_premium` (θ ÷ preço de entrada), `elasticity` (Δ·S ÷ preço), `roundtrip_cost_pct` (de `derive/cost.py`), `p_itm_rn` (F18.14), `du` | F19.0 | 3 h |
+| | F19.2 | `QueryService.entry_sheets`: todas as séries da sessão (padrão `liquidity_tier ≤ B`), com `events_before_expiry` (resultado, Copom, FOMC, IPCA, data ex), fluxo (`oi_qty`, `oi_change_5d_qty`, `trades_5d`, `trades_full`) e filtros por parâmetro (`tickers`, `side`, `du_min/max`, `delta_min/max`, `max_breakeven_sigma`, `max_theta_pct`, `tier`); `sort` neutro (`ticker`, `maturity`) ou por métrica com `meta.sort_note`; paginação antes do teto de 60 KB | F19.1 | 4 h |
+| | F19.3 | `GET /api/entry-sheets` + tool MCP `entry_sheet`; verbetes (Nível 7 — funil); `entry_sheet_smoke.py`; recálculo independente de `breakeven_move_sigma` e `theta_pct_premium` em 3 séries (script sem `b3o`) | F19.2 | 3 h |
+| **B** filtros | F19.4 | Migration Alembic `0004`: `saved_filter` (id, nome, versão, `definition` jsonb, `created_at`, `archived_at`) append-only — editar = nova versão; validação da lista branca de campos (`screen`, `stock`, `vol_clean`, `skew_pct`, `entry_sheet`) com erro `400` listando os válidos | F19.3 | 3 h |
+| | F19.5 | `derive/filters.py` puro (avalia a definição sobre linhas já montadas) + `QueryService.filter_matches(filter, date)` com nível do filtro (`underlying` ou `series`); `GET/POST /api/filters`, `GET /api/filters/{id}/matches`; tools MCP `filters` (listar/avaliar) e `filter_save` (D2) | F19.4 | 4 h |
+| | F19.6 | Lote: o `prepare-watch`, depois das métricas da sessão, avalia os filtros ativos e grava `filter_hit` (filtro, versão, sessão, papel/série) no PostgreSQL; `brief` ganha `filters` com os acertos da sessão e o que é novo desde a anterior; `health` mostra `filters_evaluated_session` | F19.5 | 3 h |
+| **C** histórico | F19.7 | Pré-registro `docs/preregistro/f19-<filtro>.md` por filtro: estruturas fixas (call ATM ~30 du, put ATM ~30 du, ação), entrada no fechamento da sessão do acerto, saída fixa (vencimento **ou** N sessões **ou** +X/−Y declarados), deduplicação (1 entrada por papel a cada N sessões), amostra 2024–2025 × 2026, `n` mínimo. Commit **antes** de qualquer execução | F19.6 | 2 h |
+| | F19.8 | `b3o filter-history --filter <id> --prereg <arquivo>` com o motor `derive/strategy.py`: avalia o filtro sessão a sessão no lake (sem olhar o futuro), monta as trilhas e devolve a distribuição do P&L líquido de custo (n, mediana, quartis, pior, melhor, `void`) por estrutura e amostra, **lado a lado com a base incondicional** (mesmas estruturas em todas as sessões dos mesmos papéis); grava `data/out/filter-history-<id>-<sha do prereg>.json` | F19.7 | 6 h |
+| | F19.9 | Tool MCP `filter_history` só **lê** o resultado gravado (não roda sob demanda); resposta traz o sha do pré-registro e a nota "distribuição passada, não previsão" | F19.8 | 2 h |
+| **D** cobertura | F19.10 | Sondagem S9 (no F19.0) decide. Se passar: `iv_atm_30d` com fallback para o vencimento de `|t − 30/252|` mínimo com cruzamento ATM e ≥ 5 strikes, `iv_atm_maturity` e flag `iv_atm_fallback_maturity` gravados → **modelo 11** + backfill integral com `app` e `prepare-watch` parados; papel-sessões que já tinham `iv_atm_30d` ficam iguais (`EXCEPT ALL` 0/0) | F19.0 | 4 h |
+| | F19.11 | `liquidity_tier` na leitura (D7): A = `is_liquid`; B = ≥ 1 negócio em 5 sessões, book dos dois lados, spread ≤ 20%; C = resto; em `chain`, `series`, `entry_sheet` e `liquid` | F19.0 | 2 h |
+| **E** relativa | F19.12 | `iv_rel_bova_pts` (IV ATM 30d do papel − a do BOVA11) e `iv_rel_bova_pct_252` (percentil do próprio diferencial) no `screen` com `include=relative` e no `context` | F19.0 | 2 h |
+| | F19.13 | Se S10 passar: mapa papel→setor no lake e `iv_rel_sector_pts` (contra a mediana do setor com ≥ 3 papéis com IV); senão cortado e registrado | F19.12, S10 | 3 h |
+| **F** interface | F19.14 | PWA: tela **Funil** (ficha com filtros, ordem e faixa), tela **Filtros** (criar/versionar/ver acertos e histórico gravado) e bloco de filtros na **Manhã** (F18.9) | B, C | 6 h |
+| **G** fecho | F19.15 | Glossário, spec, `AGENTS.md` (armadilhas de cada pacote), tipos do front, `mcp_smoke` com as tools novas, `brief` ainda < 60 KB | todos | 3 h |
+| | F19.16 | Revisão independente (outro agente, read-only) contra o contrato | F19.15 | 1 h |
+
+**Fora da F19 (cada um pede ADR própria):** alerta no celular (Web Push, backlog); condição com OU
+ou expressão livre; rodar `filter-history` sob demanda pelo MCP; qualquer campo chamado de sinal,
+nota, alvo ou chance de lucro; otimizar parâmetro de filtro olhando o resultado do histórico
+(anti-objetivo: ajustar ruído).
+
+**Aceitação F19** (marcar só quando o critério passar no dado real):
+- [ ] F19.0: ADR-106…111 com a resposta do dono; `f19-fontes-*.json` com S9 e S10; contrato com verbete de cada campo
+- [ ] F19.1–F19.3: `entry_sheet` de 02/12 com as 93 séries `is_liquid` presentes no tier A; `breakeven_move_sigma` e `theta_pct_premium` recalculados por fora em PETRA456, PETRL14 e uma série de VALE3 com diferença ≤ 1e-9; resposta < 60 KB por página; `screen`/`chain` sem parâmetro novo byte a byte iguais
+- [ ] F19.4–F19.6: filtro de exemplo (`ret_20d_pct < -15`, `rsi14 < 35`, `n_liquid_series >= 3`) devolve na sessão 02/12 o mesmo conjunto de uma consulta DuckDB feita à mão; nova versão não apaga a anterior; o `prepare-watch` grava `filter_hit` sem comando manual (log); campo fora da lista branca → `400` com a lista
+- [ ] F19.7–F19.9: pré-registro com data de commit anterior ao primeiro `filter-history` (`git log`); P&L de 3 entradas conferido campo a campo com o motor da F16; base incondicional presente; nenhum acerto usa dado posterior à sessão (prova por permutação, como no F1b)
+- [ ] F19.10: se S9 passou, modelo 11 no lake inteiro, ganho de cobertura igual ao da sondagem e `EXCEPT ALL` 0/0 nas papel-sessões que já tinham IV; se não passou, item cortado no contrato
+- [ ] F19.11–F19.13: `liquidity_tier` A = `is_liquid` em 100% das séries de 02/12; `iv_rel_bova_pts` de PETR4 = 30,169578 − 21,81259 (sessão 02/12)
+- [ ] F19.14: telas em 412/1280 px sem overflow, zero erro de console, número da tela igual ao da API
+- [ ] F19.15–F19.16: smokes verdes, grep sem vocabulário preditivo nos campos e verbetes novos, revisão sem achado alto aberto
+
+---
+
 ## Fontes (medidas em 26/11/2026)
 
 | Fonte | Acesso | O que entrega | Restrição |

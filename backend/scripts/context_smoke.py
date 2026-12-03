@@ -201,6 +201,7 @@ async def main_async() -> int:
         check(len(tickers) > 0, "universo não vazio", str(len(tickers)))
 
         worst_time = 0.0
+        worst_ticker = ""
         biggest = 0
         bad_banned: list[str] = []
         mismatches = 0
@@ -210,7 +211,8 @@ async def main_async() -> int:
             started = time.perf_counter()
             response = await http.get(f"/api/t/{ticker}/context")
             elapsed = time.perf_counter() - started
-            worst_time = max(worst_time, elapsed)
+            if elapsed > worst_time:
+                worst_time, worst_ticker = elapsed, f"{ticker} (#{index})"
             body = response.json()
             size = len(json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode())
             biggest = max(biggest, size)
@@ -272,7 +274,7 @@ async def main_async() -> int:
             "HTTP == MCP em context para todo o universo",
             f"divergências={mismatches}",
         )
-        check(worst_time < MAX_SECONDS, "context < 3 s por papel", f"pior={worst_time:.2f}s")
+        check(worst_time < MAX_SECONDS, "context < 3 s por papel", f"pior={worst_time:.2f}s em {worst_ticker}")
         check(biggest <= MAX_BYTES, "context ≤ 200 KB", f"maior={biggest} bytes")
         check(not bad_banned, "context sem vocabulário proibido", json.dumps(bad_banned[:3]))
 

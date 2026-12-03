@@ -59,7 +59,7 @@ from b3o.derive.cost import CostBreakdown, CostConfig, CostInput, round_trip_cos
 from b3o.derive.dist import implied_div_pv
 from b3o.derive.dividends import declared_ahead, dividend_ttm, projected
 from b3o.derive.iv_site import iv_site
-from b3o.derive.dividends import _published_on
+from b3o.derive.dividends import published_on as _published_on
 from b3o.derive.liquidity import DAYS_WINDOW, VOLUME_MIN_CENTS
 from b3o.derive.position import (
     aggregate_greeks,
@@ -90,6 +90,7 @@ from b3o.ingest.corporate_actions import (
     TABLE_DIR as CORPORATE_ACTIONS_DIR,
     read_corporate_actions,
 )
+from b3o.ingest.earnings import estimated_date as estimated_earnings_date
 from b3o.ingest.errors import SourceError, SourceFailure
 from b3o.ingest.parse import KEPT_MARKETS
 from b3o.journal import (
@@ -1234,6 +1235,9 @@ class ChainRow:
     `None` + `corporate_actions_unavailable` sem a tabela."""
     ex_div_amount_brl: float | None = None
     """Soma bruta (JCP bruto) desses proventos; `None` quando `ex_div_before_expiry` não é `true`."""
+    flow_flags: list[str] = field(default_factory=list)
+    """Flags dos campos F17.2 (`no_trade`, `oi_unavailable`, `oi_change_unavailable`,
+    `trades_truncated`, `corporate_actions_unavailable`); `flags` guarda só o que já existia."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -1519,6 +1523,9 @@ class SeriesDetail:
     `None` + `corporate_actions_unavailable` sem a tabela."""
     ex_div_amount_brl: float | None = None
     """Soma bruta (JCP bruto) desses proventos; `None` quando `ex_div_before_expiry` não é `true`."""
+    flow_flags: list[str] = field(default_factory=list)
+    """Flags dos campos F17.2 (`no_trade`, `oi_unavailable`, `oi_change_unavailable`,
+    `trades_truncated`, `corporate_actions_unavailable`); `flags` guarda só o que já existia."""
 
 
 ALL_CONTEXT_SECTIONS: tuple[str, ...] = (
@@ -2261,6 +2268,49 @@ class QueryService:
             for row in rows
             if wanted is None or row[2].year in wanted
         ]
+
+    def earnings_known_at(self, session: date) -> list[EarningsRow]:
+        """Calendário de resultados como era **conhecido na sessão** (sem look-ahead).
+
+        Sessão igual à última do lake: a tabela como está. Sessão passada: um `actual` com
+        `date > sessão` ainda não era público — vira `estimated` com a data que o `prepare`
+        calcularia então (`estimated_date`, a partir do `actual` do ano anterior se já era
+        público; sem ele, a linha sai). Estimativa que cairia `<= sessão` sai também.
+        """
+        rows = self.earnings_rows()
+        lake = self.lake_calendar()
+        if not lake or session >= lake[-1]:
+            return rows
+        known = {
+            (row.ticker, row.ref_period): row.date
+            for row in rows
+            if row.kind == "actual" and row.date <= session
+        }
+        actual_by_ref = {
+            (row.ticker, row.ref_period): row.date for row in rows if row.kind == "actual"
+        }
+        out: list[EarningsRow] = []
+        for row in rows:
+            if row.kind == "actual" and row.date <= session:
+                out.append(row)
+                continue
+            if row.kind == "actual":
+                source = actual_by_ref.get((row.ticker, _previous_year_ref(row.ref_period)))
+                if source is None or source > session:
+                    continue
+                estimated = estimated_earnings_date(row.ref_period, source)
+                if estimated > session and (row.ticker, row.ref_period) not in known:
+                    out.append(
+                        EarningsRow(
+                            ticker=row.ticker,
+                            ref_period=row.ref_period,
+                            date=estimated,
+                            kind="estimated",
+                        )
+                    )
+            elif row.date > session:
+                out.append(row)
+        return sorted(out, key=lambda r: (r.ticker, r.ref_period, r.kind))
 
     def open_interest_on(self, refdate: date) -> dict[str, int]:
         """`ticker -> total_qty` da sessão (posição na unidade do ativo-objeto).
@@ -3152,7 +3202,7 @@ class QueryService:
             flags.append("roundtrip_unavailable")
         flow = dict(self._flow_fields([code], session)[code])
         div = self._ex_div_by_maturity(paper, session, [maturity])[maturity]
-        flags = [*flags, *flow.pop("flags"), *div["flags"]]  # type: ignore[misc]
+        flow_flags = [*flow.pop("flags"), *div["flags"]]  # type: ignore[misc]
         return SeriesDetail(
             underlying=paper,
             ticker=code,
@@ -3176,6 +3226,7 @@ class QueryService:
             roundtrip_vol_pts=roundtrip,
             ex_div_before_expiry=div["ex_div_before_expiry"],  # type: ignore[arg-type]
             ex_div_amount_brl=div["ex_div_amount_brl"],  # type: ignore[arg-type]
+            flow_flags=flow_flags,
             **flow,  # type: ignore[arg-type]
         )
 
@@ -3515,7 +3566,7 @@ class QueryService:
                 "rv_shock_share_pct": shock_share_pct,
             }
         )
-        earnings = [item for item in self.earnings_rows() if item.ticker == ticker]
+        earnings = [item for item in self.earnings_known_at(session) if item.ticker == ticker]
         moves = earnings_moves(adj, earnings, as_of=session)
         implied = None
         future = [item for item in earnings if item.date > session]
@@ -3614,14 +3665,13 @@ class QueryService:
         limit = session + dt.timedelta(days=horizon_days)
         events: list[ContextEvent] = []
         lake = self.lake_calendar()
-        past_session = bool(lake) and session < lake[-1]
-        for item in self.earnings_rows():
+        for item in self.earnings_known_at(session):
             if item.ticker == ticker and session < item.date <= limit:
                 # §4.5.4: resultado à frente de uma sessão passada era `estimated`
                 # naquele dia, mesmo que o lake de hoje já o traga como entregue. A
                 # flag tem de sair junto do rótulo (antes ela só aparecia por acaso,
                 # via `earnings_implied` da seção `vol` — re-revisão, achado 5).
-                status = "estimated" if past_session else item.kind
+                status = item.kind
                 if status == "estimated" and "earnings_estimated" not in flags:
                     flags.append("earnings_estimated")
                 events.append(
@@ -3775,12 +3825,22 @@ class QueryService:
             _effect_session(date.fromisoformat(str(entry["date"])), str(entry["kind"]), lake, known)
             for entry in wanted
         )
+        others = [
+            (
+                date.fromisoformat(str(entry["date"])),
+                str(entry["kind"]),
+                _effect_session(
+                    date.fromisoformat(str(entry["date"])), str(entry["kind"]), lake, known
+                ),
+            )
+            for entry in wanted
+        ]
         result: list[dict[str, object]] = []
         for item in wanted:
             day = date.fromisoformat(str(item["date"]))
             kind = str(item["kind"])
             effect = _effect_session(day, kind, lake, known)
-            block = _event_move_block(term, session, day, kind, effect, effects_all)
+            block = _event_move_block(term, session, day, kind, effect, effects_all, others)
             past: list[dict[str, object]] = []
             for earlier in sorted(set(history.get(kind, [])), reverse=True):
                 moved = _effect_session(earlier, kind, lake, lake)
@@ -3967,7 +4027,7 @@ class QueryService:
         ]
         earnings_all = [
             EarningsEventRow(date=row.date, ref_period=row.ref_period, kind=row.kind)
-            for row in self.earnings_rows()
+            for row in self.earnings_known_at(session)
             if row.ticker == paper
         ]
         earnings_all.sort(key=lambda row: (row.date, 0 if row.kind == "actual" else 1))
@@ -4787,9 +4847,10 @@ class QueryService:
         sections: dict[str, object] = {}
         sections["health"] = {
             "last_session": health.get("last_session"),
+            "as_of_session": session.isoformat(),
             "age_sessions": health.get("age_sessions"),
             "model_version": health.get("model_version"),
-            "coverage": health.get("coverage"),
+            "coverage": bundle.coverage,
             "last_error": health.get("last_error"),
             "macro_calendar": macro_health,
             "oi_available": (
@@ -4807,13 +4868,12 @@ class QueryService:
         )
         terms, _kinds = self._terms_by_paper(bundle, papers)
         macro, macro_note = self._context_macro()
-        past_session = bool(lake) and session < lake[-1]
         earnings_by_paper: dict[str, list[tuple[date, str]]] = defaultdict(list)
         wanted_papers = set(papers)
-        for item in self.earnings_rows():
+        for item in self.earnings_known_at(session):
             if item.ticker in wanted_papers and session < item.date <= session + timedelta(days=45):
                 earnings_by_paper[item.ticker].append(
-                    (item.date, "estimated" if past_session else item.kind)
+                    (item.date, item.kind)
                 )
         bars = (
             self.stock_bars_many(papers, lake[0], session) if papers and lake else {}
@@ -4848,9 +4908,9 @@ class QueryService:
                     term_rows=terms.get(row.underlying, []),
                 )
                 for entry in block.get("events", []):  # type: ignore[union-attr]
-                    if date_cls_fromiso(str(entry["date"])) <= limit:  # type: ignore[index]
+                    if dt.date.fromisoformat(str(entry["date"])) <= limit:  # type: ignore[index]
                         # o brief é a versão curta: sem `past`, `t1`/`t2`, `status`, `maturity_1`, `iv1/iv2`
-                        # (o `context` traz tudo; ficam `maturity_2`/`maturity_3` e as vols a termo)
+                        # `maturity_2/3` (o `context` traz tudo; ficam as vols a termo e o movimento)
                         compact = {
                             k: v
                             for k, v in entry.items()  # type: ignore[union-attr]
@@ -4957,7 +5017,7 @@ class QueryService:
             when = item.get("date")
             if isinstance(when, dt.date) and session < when <= limit:
                 add(when, str(item.get("kind")), str(item.get("label")), None)
-        for item in self.earnings_rows():
+        for item in self.earnings_known_at(session):
             if item.ticker in universe and session < item.date <= limit:
                 add(item.date, "earnings", "Resultado", [item.ticker])
         for action in read_corporate_actions(self.data_dir):
@@ -5031,7 +5091,7 @@ class QueryService:
             )
         if health.get("last_error"):
             notes.append("A última tentativa de atualização de dados registrou erro (health.last_error).")
-        coverage = health.get("coverage")
+        coverage = bundle.coverage
         if isinstance(coverage, dict) and coverage.get("iv_atm_coverage_low"):
             notes.append("A cobertura de IV ATM de 30 dias da sessão está abaixo do piso (iv_atm_coverage_low).")
         return notes
@@ -5777,7 +5837,7 @@ class QueryService:
             enriched.append(
                 replace(
                     row,
-                    flags=[*row.flags, *extra],
+                    flow_flags=extra,
                     ex_div_before_expiry=div["ex_div_before_expiry"],  # type: ignore[arg-type]
                     ex_div_amount_brl=div["ex_div_amount_brl"],  # type: ignore[arg-type]
                     **fields,  # type: ignore[arg-type]
@@ -6374,7 +6434,11 @@ class QueryService:
         }
 
     def screen_readings(
-        self, bundle: ScreenBundle, page: Sequence[ScreenRow], include: Sequence[str]
+        self,
+        bundle: ScreenBundle,
+        page: Sequence[ScreenRow],
+        include: Sequence[str],
+        meta_out: dict[str, object] | None = None,
     ) -> dict[str, dict[str, object]]:
         """Blocos `include=` (F17.3–F17.5, F17.8) das linhas da **página**, em lote (sem `chain` por papel).
 
@@ -6409,20 +6473,27 @@ class QueryService:
             for paper in papers:
                 out[paper]["skew_pct"] = skew.get(paper) or _skew_pct_block({}, {})
         if "changes" in include:
-            changes = self._changes_by_paper(bundle, papers)
+            unmapped: dict[str, object] = {}
+            changes = self._changes_by_paper(bundle, papers, unmapped)
+            if meta_out is not None:
+                meta_out["oi_unmapped"] = unmapped
             for paper in papers:
                 out[paper]["changes"] = changes[paper]
         return out
 
     def _changes_by_paper(
-        self, bundle: ScreenBundle, papers: Sequence[str]
+        self,
+        bundle: ScreenBundle,
+        papers: Sequence[str],
+        unmapped_out: dict[str, object] | None = None,
     ) -> dict[str, dict[str, object]]:
         """Bloco `changes` (F17.8) em lote: sessão do bundle contra a **sessão anterior do lake**.
 
         Uma leitura de `metrics_underlying`, de `metrics_series` e do OI por sessão para a
         página inteira (nada de chamada por linha). O vínculo série→papel é pelo ISIN do
-        objeto (`option_map`), nunca pelo prefixo do ticker. Diferença com um lado nulo
-        vira `null`; OI ausente num dos dois dias vira `null` + `oi_unavailable`.
+        objeto (`option_map`; no OI, `_oi_option_map`), nunca pelo prefixo do ticker. Diferença
+        com um lado nulo vira `null`; OI ausente num dos dois dias vira `null` + `oi_unavailable`.
+        `unmapped_out`, se dado, recebe o OI da sessão sem papel (`tickers`, `qty`).
         """
         session = bundle.session
         previous = max((day for day in self.lake_calendar() if day < session), default=None)
@@ -6442,17 +6513,26 @@ class QueryService:
         before_counts = self._screen_series_counts(previous, before_map)
         oi = self.open_interest_totals([session, previous])
         oi_now, oi_before = oi.get(session, {}), oi.get(previous, {})
+        # O OI lista séries que não negociaram no dia (24.954 de 38.434 tickers em 01/12), então
+        # o vínculo ticker→papel NÃO pode vir do raw do dia: o mesmo mapa de séries vivas na
+        # sessão vale para os dois dias (senão o conjunto muda entre elas e a diferença mente).
+        oi_map = self._oi_option_map(session, bundle.isin_to_ticker)
+        if unmapped_out is not None:
+            unmapped = {t: q for t, q in oi_now.items() if t not in oi_map}
+            unmapped_out.update(
+                {"tickers": len(unmapped), "qty": sum(unmapped.values()), "session": session.isoformat()}
+            )
 
-        def paper_oi(totals: Mapping[str, int], mapping: Mapping[str, str]) -> dict[str, int]:
+        def paper_oi(totals: Mapping[str, int]) -> dict[str, int]:
             sums: dict[str, int] = {}
             for ticker, quantity in totals.items():
-                paper = mapping.get(ticker)
+                paper = oi_map.get(ticker)
                 if paper is not None:
                     sums[paper] = sums.get(paper, 0) + quantity
             return sums
 
-        sums_now = paper_oi(oi_now, bundle.option_map)
-        sums_before = paper_oi(oi_before, before_map)
+        sums_now = paper_oi(oi_now)
+        sums_before = paper_oi(oi_before)
         out: dict[str, dict[str, object]] = {}
         for paper in papers:
             row = by_paper.get(paper)
@@ -6605,6 +6685,37 @@ class QueryService:
         ticker_by_isin = {str(isin): str(ticker) for ticker, _close, isin in rows}
         return close_by_ticker, ticker_by_isin
 
+    def _oi_option_map(
+        self, session: date, ticker_by_isin: Mapping[str, str]
+    ) -> dict[str, str]:
+        """`ticker de OI -> papel` das séries **vivas** na sessão, pelo ISIN do ativo-objeto.
+
+        O OI traz série que não negociou no dia, então o raw do dia não basta: usa-se o raw
+        do ano da sessão e do anterior (até a sessão), restrito a `maturity >= sessão` (o
+        ticker é reciclado entre anos), com o ISIN da linha mais recente do ticker.
+        Nunca prefixo de ticker. Ticker sem linha viva fica fora do mapa.
+        """
+        paths = [
+            path for year in (session.year - 1, session.year) for path in self._partitions(year)
+        ]
+        if not paths:
+            raise _missing_lake_failure(self.data_dir)
+        rows = self._fetch(
+            "SELECT ticker, arg_max(isin_underlying, refdate) FROM read_parquet(?)"
+            " WHERE tpmerc IN ('070', '080') AND isin_underlying <> ''"
+            "   AND refdate <= ? AND maturity >= ?"
+            " GROUP BY ticker",
+            paths,
+            session,
+            session,
+        )
+        mapping: dict[str, str] = {}
+        for ticker, isin in rows:
+            paper = ticker_by_isin.get(str(isin))
+            if paper is not None:
+                mapping[str(ticker)] = paper
+        return mapping
+
     def _screen_option_map(
         self, session: date, ticker_by_isin: Mapping[str, str]
     ) -> dict[str, str]:
@@ -6724,8 +6835,8 @@ class QueryService:
         o relatório avisa, em vez de mostrar o primeiro documento da CVM como se
         fosse o resultado seguinte daquele papel (P-N).
         """
-        rows = self.earnings_rows()
-        coverage_start = min((row.date for row in rows), default=None)
+        rows = self.earnings_known_at(session)
+        coverage_start = min((row.date for row in self.earnings_rows()), default=None)
         if coverage_start is None or session < coverage_start:
             return {}, coverage_start
         next_by_ticker: dict[str, tuple[tuple[date, int], date, str]] = {}
@@ -8209,12 +8320,12 @@ def _vol_clean_block(
 
 
 _BRIEF_EVENT_DROP: frozenset[str] = frozenset(
-    {"past", "t1", "t2", "status", "maturity_1", "iv1_pct", "iv2_pct"}
+    {"past", "t1", "t2", "status", "maturity_1", "maturity_2", "maturity_3", "iv1_pct", "iv2_pct"}
 )
 
 
-def date_cls_fromiso(value: str) -> date:
-    return dt.date.fromisoformat(value)
+def _previous_year_ref(ref: date) -> date:
+    return date(ref.year - 1, ref.month, ref.day)
 
 
 def _brief_fronts(block: object) -> object:
@@ -8252,13 +8363,17 @@ def _event_move_block(
     kind: str,
     effect: date,
     effects_all: Sequence[date] = (),
+    others: Sequence[tuple[date, str, date]] = (),
 ) -> dict[str, object]:
     """Par de vencimentos e variância a termo em volta da sessão de efeito (§6.2–6.4).
 
     Revisto em 03/12/2026 (ADR-095): o excesso é medido contra a vol a termo do intervalo
     **seguinte** `(T2, T3]` (`σ_base`), não contra a vol do 1º vencimento — a fórmula antiga
     reduzia a `(σ2²−σ1²)·t2` e zerava com o termo invertido. `T3` só vale se nenhuma
-    sessão de efeito da lista `effects_all` cair em `(T2, T3]`.
+    sessão de efeito da lista `effects_all` cair em `(T2, T3]`. `others` são os eventos
+    considerados `(data, tipo, sessão de efeito)`: os demais cuja sessão de efeito cai no mesmo
+    `(T1, T2]` dividem o mesmo excesso — o número é o do par inteiro, não é repartido (não há
+    base para repartir), e o evento ganha `shared_bracket` + `shared_with`.
     """
     candidates = [row for row in term if row.iv_atm is not None and row.iv_atm > 0]
     lower = [row for row in candidates if row.t > 0 and row.maturity < effect]
@@ -8274,6 +8389,7 @@ def _event_move_block(
         "fwd_vol_pct": None,
         "base_vol_pct": None,
         "implied_move_pct": None,
+        "shared_with": [],
         "flags": [],
     }
     flags: list[str] = block["flags"]  # type: ignore[assignment]
@@ -8296,6 +8412,15 @@ def _event_move_block(
     if t2 <= t1:
         flags.append("no_event_bracket")
         return block
+    shared = [
+        {"date": other_day.isoformat(), "kind": other_kind}
+        for other_day, other_kind, other_effect in others
+        if (other_day, other_kind) != (event_day, kind)
+        and first.maturity < other_effect <= second.maturity
+    ]
+    if shared:
+        block["shared_with"] = shared
+        flags.append("shared_bracket")
     total = sigma2 * sigma2 * t2 - sigma1 * sigma1 * t1
     if total > 0:
         block["fwd_vol_pct"] = 100.0 * math.sqrt(total / (t2 - t1))

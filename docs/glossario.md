@@ -1118,7 +1118,7 @@ Esta parte descreve o que a F17 acrescentou para responder, numa leitura, **o qu
 
 ## Ausência de OI (`oi_unavailable`, `oi_change_unavailable`)
 
-**O que é** — `oi_unavailable`: a série (ou o papel) não tem posição em aberto publicada na sessão. `oi_change_unavailable`: falta o OI de um dos dois dias da diferença. Os campos derivados saem `null`, nunca zero.
+**O que é** — `oi_unavailable`: a série (ou o papel) não tem posição em aberto publicada na sessão. `oi_change_unavailable`: falta o OI de um dos dois dias da diferença. Os campos derivados saem `null`, nunca zero. Na `chain` e na `series` essas flags (e `no_trade`, `trades_truncated`, `corporate_actions_unavailable`) ficam em `flow_flags`; `flags` guarda só o que já existia.
 
 **Erro comum** — concluir "sem posição em aberto". É falta de **publicação** ou de linha, não ausência de contratos; a sessão pode ser completada depois que o BDI publica (`b3o metrics --date`).
 
@@ -1136,7 +1136,7 @@ Esta parte descreve o que a F17 acrescentou para responder, numa leitura, **o qu
 
 **O que é** — `true` quando há provento **em dinheiro declarado** do ativo-objeto com data ex entre a sessão (exclusive) e o vencimento da série (inclusive) e já publicado até a sessão — sem olhar o futuro. `false` quando não há; `null` + `corporate_actions_unavailable` quando a tabela de proventos não existe.
 
-**Erro comum** — ler como previsão de provento. Só entra o que já foi declarado; um provento ainda não anunciado não aparece. E a call americana ou a europeia sofre o efeito no strike de forma diferente: o campo avisa, não corrige preço.
+**Erro comum** — tratar como provento que ainda vai ser anunciado. Só entra o que já foi declarado; um provento ainda não anunciado não aparece. E a call americana ou a europeia sofre o efeito no strike de forma diferente: o campo avisa, não corrige preço.
 
 **No painel** — em 01/12/2026, PETR4, VALE3, BBAS3 e ITUB4 não têm provento declarado antes de 18/12: todas as séries do vencimento saem `false`.
 
@@ -1192,7 +1192,7 @@ Esta parte descreve o que a F17 acrescentou para responder, numa leitura, **o qu
 
 **O que é** — objeto `{rv20, rv30, rv60}` com a **sessão** em que o pregão de choque (`shock_date`) deixa de afetar a rv de cada janela `W`: a posição do dia do choque no calendário mais `W − 1`, mais 1 sessão por data ex dentro da janela (o código conta barras sem ex-dividendo). Sessões depois da última do lake usam o calendário estendido (dia útil menos feriado). `null` quando a data já passou.
 
-**Erro comum** — ler como previsão de que a vol vai cair. É apenas contagem de calendário; a rv da sessão da saída pode ser alta por outras razões.
+**Erro comum** — tratar como a data em que a vol vai cair. É apenas contagem de calendário; a rv da sessão da saída pode ser alta por outras razões.
 
 **No painel** — BOVA11 em 02/12/2026: `rv20` **null** (já saiu), `rv30` **2026-12-08**, `rv60` **2027-01-25**.
 
@@ -1272,7 +1272,7 @@ Esta parte descreve o que a F17 acrescentou para responder, numa leitura, **o qu
 
 **O que é** — seção do `context` (e resumo no `brief`) com um item por evento de Copom, FOMC, IPCA e resultado dentro do horizonte. Para cada um: a sessão de efeito, o par de vencimentos que o cerca (`maturity_1`, `maturity_2`), o terceiro vencimento da vol de base (`maturity_3`), as IVs, a vol a termo do intervalo do evento (`fwd_vol_pct`), a vol de base (`base_vol_pct`), o `implied_move_pct` e o realizado nas últimas ocorrências (`past`). Tudo calculado na leitura, nada gravado.
 
-**Erro comum** — ler como previsão. É o que a estrutura a termo **atribui** ao evento acima de um intervalo sem evento; o mercado pode andar mais, menos ou em outro dia.
+**Erro comum** — tratar como o movimento que vai acontecer. É o que a estrutura a termo **atribui** ao evento acima de um intervalo sem evento; o mercado pode andar mais, menos ou em outro dia. Eventos que caem no mesmo par de vencimentos repetem o mesmo número (`shared_bracket`, com `shared_with` listando os outros): o excesso é do par inteiro, não de cada evento.
 
 **No painel** — Copom de 09/12/2026 em VALE3 e PETR4 (sessão de efeito 10/12): a estrutura a termo não atribui excesso (`no_excess_variance`).
 
@@ -1398,11 +1398,11 @@ Esta parte descreve o que a F17 acrescentou para responder, numa leitura, **o qu
 
 ## Variação do OI total do papel (`oi_total_change_qty`)
 
-**O que é** — soma de `total_qty` das opções do papel (por ISIN, nunca por prefixo de ticker), sessão menos sessão anterior, em ações. `null` + `oi_unavailable` se um dos dois dias não tem OI.
+**O que é** — soma de `total_qty` das opções do papel (por ISIN de séries vivas, nunca por prefixo de ticker; o mesmo mapa nos dois dias), sessão menos sessão anterior, em ações. O OI de ticker sem papel mapeado fica em `summary.oi_unmapped`. `null` + `oi_unavailable` se um dos dois dias não tem OI.
 
 **Erro comum** — ler como fluxo comprador ou vendedor. É posição aberta a mais ou a menos.
 
-**No painel** — PETR4 em 01/12/2026: **+27.566.400** ações; em 02/12/2026, `null` (OI não publicado).
+**No painel** — PETR4 em 01/12/2026: **+41.344.000** ações; em 02/12/2026, `null` (OI não publicado).
 
 ## Resumo do dia (`brief`)
 

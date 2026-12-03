@@ -239,6 +239,8 @@ export interface ScreenSummary {
   coverage: Coverage | null
   /** F17.1 — só quando algum filtro foi usado; `summary` continua do universo inteiro. */
   filter?: ScreenFilter
+  /** F17.8 — só com `include=changes`: OI da sessão (tickers/ações) sem série viva mapeada a papel pelo ISIN. */
+  oi_unmapped?: { tickers: number; qty: number; session: string }
 }
 
 export interface ScreenRow {
@@ -411,6 +413,8 @@ export interface ChainRow {
   /** F17.2 — provento em dinheiro declarado entre a sessão e o vencimento (sem olhar o futuro). */
   ex_div_before_expiry?: boolean | null
   ex_div_amount_brl?: number | null
+  /** F17.2 — flags dos campos de fluxo/provento (`no_trade`, `oi_unavailable`, `oi_change_unavailable`, `trades_truncated`, `corporate_actions_unavailable`); `flags` guarda só o que já existia. */
+  flow_flags?: string[]
 }
 
 export interface ChainData {
@@ -541,6 +545,8 @@ export interface SeriesDetail {
   /** F17.2 — provento em dinheiro declarado entre a sessão e o vencimento (sem olhar o futuro). */
   ex_div_before_expiry?: boolean | null
   ex_div_amount_brl?: number | null
+  /** F17.2 — flags dos campos de fluxo/provento (`no_trade`, `oi_unavailable`, `oi_change_unavailable`, `trades_truncated`, `corporate_actions_unavailable`); `flags` guarda só o que já existia. */
+  flow_flags?: string[]
   last: SeriesPoint
   history: SeriesPoint[]
   counts: { history: number }
@@ -1241,7 +1247,9 @@ export interface EventMove {
   past?: { date: string; move_pct: number }[]
   past_median_pct: number | null
   n_past: number
-  /** `no_event_bracket`, `no_base_interval`, `no_excess_variance`, `few_occurrences`, `timing_assumed`. */
+  /** Outros eventos cuja sessão de efeito cai no mesmo par `(T1, T2]` (o número é do par inteiro, não repartido); com `shared_bracket`. */
+  shared_with?: { date: string; kind: string }[]
+  /** `no_event_bracket`, `no_base_interval`, `no_excess_variance`, `few_occurrences`, `timing_assumed`, `shared_bracket`. */
   flags: string[]
 }
 
@@ -1287,7 +1295,10 @@ export interface ContextData {
 
 /** F17.9 — resumo do dia numa leitura; seções em ordem fixa, sem classificação por mérito. */
 export interface BriefHealth {
+  /** Última sessão do lake (não a pedida). */
   last_session: string | null
+  /** Sessão do brief (`date` pedido, ou a última); `coverage` é desta sessão. */
+  as_of_session?: string
   age_sessions: number | { code?: string; message?: string } | null
   model_version: number
   coverage: Coverage | null

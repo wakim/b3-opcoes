@@ -31,7 +31,7 @@ BANNED = re.compile(
 SECTIONS = ["health", "positions", "liquid", "agenda", "notes"]
 INCLUDE = "fronts,vol_clean,skew_pct,changes"
 # O brief resume os eventos: estes campos do `event_moves` do `context` ficam de fora.
-EVENT_DROP = {"past", "t1", "t2", "status", "maturity_1", "iv1_pct", "iv2_pct"}
+EVENT_DROP = {"past", "t1", "t2", "status", "maturity_1", "maturity_2", "maturity_3", "iv1_pct", "iv2_pct"}
 
 RESULTS: list[tuple[bool, str]] = []
 

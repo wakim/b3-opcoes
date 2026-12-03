@@ -84,7 +84,7 @@ TOOL_CHAIN = (
     "(negócios na sessão e em 5 sessões), `oi_qty` (posição em aberto em ações, `null` com "
     "`oi_unavailable` se o OI da sessão não foi publicado) com `oi_change_1d_qty` e "
     "`oi_change_5d_qty`, e `ex_div_before_expiry`/`ex_div_amount_brl` (provento em dinheiro "
-    "já declarado antes do vencimento). Não use para histórico (use series) nem para o resumo do papel (use underlying)."
+    "já declarado antes do vencimento); as flags desses campos vêm em `flow_flags`. Não use para histórico (use series) nem para o resumo do papel (use underlying)."
 )
 TOOL_SERIES = (
     "Identidade, última linha e histórico de uma série (ticker + vencimento): preço, IV, "

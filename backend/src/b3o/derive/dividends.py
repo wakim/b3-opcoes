@@ -638,6 +638,10 @@ def _published_on(action: ActionLike | Mapping[str, object]) -> date | None:
     return _date_field(action, "approved_on") or _date_field(action, "last_date_prior")
 
 
+published_on = _published_on
+"""Nome público de `_published_on` (a consulta o importa sem tocar em privado)."""
+
+
 def _bar_index(dates: Sequence[date], as_of: date) -> int | None:
     """Índice da última barra com data `<= as_of` (precondição: `dates` crescente)."""
     if not dates:

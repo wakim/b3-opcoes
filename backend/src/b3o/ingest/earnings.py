@@ -693,6 +693,15 @@ def _next_year_same_weekday(actual: date) -> date:
     return monday + timedelta(days=actual.weekday())
 
 
+def estimated_date(ref: date, previous_year_actual: date) -> date:
+    """Data estimada do resultado de `ref` (mesma regra do `build`), exposta para a consulta.
+
+    A consulta usa para sessão passada: um `actual` posterior à sessão não era público, e o
+    que se sabia era esta estimativa a partir do `actual` do ano anterior.
+    """
+    return min(_next_year_same_weekday(previous_year_actual), _regulatory_deadline(ref))
+
+
 def _regulatory_deadline(ref: date) -> date:
     """ITR: 45 dias após o trimestre. DFP: 3 meses após o exercício."""
     if ref.month == 12:

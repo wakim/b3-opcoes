@@ -233,15 +233,20 @@ if csv_path.exists():
 else:
     check(False, "CSV do BDI de 25/11 existe", str(csv_path))
 
-# série sem OI → null + oi_unavailable (02/12: OI ainda não publicado)
+# série sem OI → null + oi_unavailable (nas `flow_flags`; `flags` mantém só o que já existia)
 has_oi_last = q("SELECT count(*) FROM read_parquet($f) WHERE refdate = $d", f=OI, d=LAST)[0][0]
 chain_last = api("/api/t/PETR4/chain", expiry="2026-12-18", liquidity="all", delta_min=0, delta_max=1,
                  max_rows=60, include_without_delta="true", sort="liquidity")["data"]["rows"]
 missing = [r for r in chain_last if r["oi_qty"] is None]
-check(has_oi_last == 0 and len(missing) == len(chain_last) > 0
-      and all("oi_unavailable" in r["flags"] and r["oi_refdate"] is None
-              and r["oi_change_1d_qty"] is None for r in chain_last),
-      f"{LAST}: sem OI no lake → oi_qty null + oi_unavailable (nunca 0)",
+oi_tickers = {r[0] for r in q("SELECT ticker FROM read_parquet($f) WHERE refdate = $d", f=OI, d=LAST)}
+if has_oi_last == 0:
+    expect_missing = len(missing) == len(chain_last) > 0
+else:  # OI da sessão já publicado: só falta quem o arquivo não lista
+    expect_missing = len(missing) > 0 and all(r["ticker"] not in oi_tickers for r in missing)         and all(r["oi_qty"] is not None for r in chain_last if r["ticker"] in oi_tickers)
+check(expect_missing
+      and all("oi_unavailable" in r["flow_flags"] and "oi_unavailable" not in r["flags"]
+              and r["oi_refdate"] is None and r["oi_change_1d_qty"] is None for r in missing),
+      f"{LAST}: série sem OI → oi_qty null + oi_unavailable em flow_flags (nunca 0)",
       f"{len(missing)}/{len(chain_last)} linhas, {has_oi_last} linhas de OI no lake")
 
 # --------------------------------------------------------------------------------------
@@ -403,6 +408,36 @@ check(bracket is not None and bracket[1]["implied_move_pct"] is None
       and bracket[1]["fwd_vol_pct"] is None,
       "evento sem par de vencimentos → null + no_event_bracket",
       "nenhum caso real na amostra" if bracket is None else f"{bracket[0]} {bracket[1]['date']} {bracket[1]['kind']}")
+
+print("=== (f) ΔOI por papel (screen.changes.oi_total_change_qty) — OI mapeado por ISIN de séries vivas")
+# Independente do código: ticker de OI -> ISIN do ativo-objeto pela linha MAIS RECENTE do raw (janela
+# 2025-06 .. sessão) com vencimento >= sessão; o mesmo mapa nos dois dias; nunca prefixo de ticker.
+SESSION_OI = dtm.date(2026, 12, 1)
+PREV_OI = max(d for d in LAKE if d < SESSION_OI)
+changes_api = api(
+    "/api/screen", include="changes", has_options="true", min_liquid_series=1,
+    date=SESSION_OI.isoformat(), max_rows=60,
+)["data"]
+by_paper = {r["underlying"]: r["changes"] for r in changes_api["rows"]}
+for paper in ("PETR4", "VALE3", "BBAS3"):
+    isin = isin_of(paper, SESSION_OI)
+    sums = dict(
+        q(
+            "WITH m AS (SELECT ticker, arg_max(isin_underlying, refdate) AS isin FROM read_parquet($raw)"
+            " WHERE tpmerc IN ('070','080') AND isin_underlying <> '' AND refdate >= DATE '2025-06-01'"
+            "   AND refdate <= $s AND maturity >= $s GROUP BY ticker)"
+            " SELECT o.refdate, sum(o.total_qty) FROM read_parquet($oi) o JOIN m ON m.ticker = o.ticker"
+            " WHERE m.isin = $i AND o.refdate IN ($s, $p) AND o.total_qty IS NOT NULL GROUP BY o.refdate",
+            raw=RAW, oi=OI, s=SESSION_OI, p=PREV_OI, i=isin,
+        )
+    )
+    mine = int(sums[SESSION_OI]) - int(sums[PREV_OI])
+    got = by_paper[paper]["oi_total_change_qty"]
+    print(f"   {paper}: OI {int(sums[PREV_OI]):,} -> {int(sums[SESSION_OI]):,}  Δ {mine:+,}  api {got:+,}")
+    check(mine == got, f"{paper} ΔOI {PREV_OI} -> {SESSION_OI} = API", f"{mine} × {got}")
+unm = changes_api["summary"].get("oi_unmapped")
+check(isinstance(unm, dict) and unm.get("tickers", -1) >= 0 and unm.get("qty", -1) >= 0,
+      "summary.oi_unmapped presente (OI da sessão sem papel)", str(unm))
 
 failed = [label for ok, label in RESULTS if not ok]
 print(f"\n{len(RESULTS) - len(failed)}/{len(RESULTS)} critérios PASS")

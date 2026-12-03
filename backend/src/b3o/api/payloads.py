@@ -110,8 +110,9 @@ def screen_payload(
     rows = [jsonable(row) for row in page]
     if wanted_fields is not None:
         rows = [{key: row[key] for key in row if key in wanted_fields} for row in rows]
+    readings_meta: dict[str, object] = {}
     if wanted_include:
-        readings = service.screen_readings(bundle, page, wanted_include)
+        readings = service.screen_readings(bundle, page, wanted_include, readings_meta)
         for row, source in zip(rows, page, strict=True):
             row.update(jsonable(readings[source.underlying]))
     if include_stock:
@@ -145,6 +146,8 @@ def screen_payload(
         },
         "rows": rows,
     }
+    if "oi_unmapped" in readings_meta:
+        data["summary"]["oi_unmapped"] = readings_meta["oi_unmapped"]
     if filtered:
         data["summary"]["filter"] = {
             "has_options": has_options,
@@ -629,6 +632,7 @@ def series_payload(
         "oi_change_5d_qty": detail.oi_change_5d_qty,
         "ex_div_before_expiry": detail.ex_div_before_expiry,
         "ex_div_amount_brl": detail.ex_div_amount_brl,
+        "flow_flags": list(detail.flow_flags),
         "last": jsonable(detail.last),
         "history": history,
         "counts": {"history": len(detail.history)},

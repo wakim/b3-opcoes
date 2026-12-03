@@ -1225,3 +1225,118 @@ Em qualquer outro caso: adote o default, registre, siga.
 - **Prova (01/12/2026, `scripts/f16_strategy_proof.py`):** payoff de cinco formas × `structure_eval` com diferença **0.0** em todos os pontos publicados; posição estática 100 PETRL44 (30/11 → 01/12) bruto R$ 9,00, custos R$ 1,64536 + R$ 3,66192, líquido **R$ 3,69272** (mão = motor); perna sem negócio marca 61,00 com `mark_stale` e P&L 0; pós-vencimento marca o intrínseco 177,00 com `settled_at_expiry`; break-even put caixa **3,5558106272030536 pts** e straddle **6,655181363331618 pts**; baseline ATM 18/12 K **42,41**, capacidade **9.679,546762589927×**. Varredura de identificadores: **zero** `ranking`, `score`, `recomend`, `sugest`, `best_`, `signal_class`, `premium_rich` e `premium_cheap`.
 - **Consequência:** existe um objeto auditável para comparar uma heurística com a baseline dela **depois** do custo, sem transformar o histórico em confirmação. Não há rota HTTP, tool MCP nem CLI do motor nesta fase; a interface é script.
 - **Revisar em:** quando o dono quiser expor o motor (rota/tool/CLI), ou quando houver protocolo pré-registrado (Fase F) para usar o histórico fora da amostra.
+
+## ADR-093 — F17: a leitura da decisão é calculada na consulta, sem gravar fórmula nova
+
+- **Data:** 2026-12-02 · **Status:** aplicada (P1 `d274ee1`, P2 `1105724`) · **Custo de reverter:** barato
+- **Contexto:** o dono pediu que o b3o entregue toda informação relevante para decidir. Responder "o que olhar amanhã" exigiu 8 chamadas e ~260 KB (`docs/contratos/f17.md`).
+- **Decisão:** os campos da F17 (filtros do `screen`, fluxo por série, `fronts`, `vol_clean`, `skew_pct`, `event_moves`, `changes`, `brief`) são calculados no `QueryService` a partir das tabelas existentes. `metrics_*` não muda, `model_version` fica **9** e `STOCK_VERSION` fica **4**. Toda resposta antiga, sem os parâmetros novos, sai byte a byte igual; campo novo em linha é aditivo e o `screen` só ganha bloco com `include=`. A ordem do `screen` só aceita chave neutra (`ticker`, `n_liquid_series`).
+- **Por quê:** mais reversível; nenhum backfill; não mistura modelo no rank.
+- **Consequência:** cada chamada paga o cálculo (medido: `screen?include=fronts,vol_clean,skew_pct` 0,93 s com 60 linhas). OI da sessão mais recente sai `null` + `oi_unavailable` até o BDI publicar.
+- **Revisar em:** se o custo de leitura passar de 10 s em alguma rota, ou quando um campo virar insumo de métrica gravada.
+
+## ADR-094 — F17: saída do choque em `p + W − 1` e percentil de skew em 252 sessões com ≥ 60 valores
+
+- **Data:** 2026-12-02 · **Status:** aplicada no contrato (`fc2ca79`); percentil em implementação (P3) · **Custo de reverter:** barato
+- **Contexto:** o contrato original dizia que o choque sai da janela de `W` em `p + W` e que o percentil exigia os 252 valores não nulos mais recentes. Medido no P2: (1) Yang-Zhang com `W` barras usa `W − 1` observações; perturbar a barra do choque muda a rv até `p + W − 2` e não muda em `p + W − 1`; (2) `rr25`/`bfly25` têm só 166–211 valores em 3 anos nos papéis líquidos, e a regra deixava o percentil nulo em 268 de 269 papéis.
+- **Decisão:** `exits_on = p + W − 1`, mais 1 sessão por data ex dentro da janela (o código conta barras sem ex-div). Percentil de skew = valores não nulos dentro das 252 sessões do lake, exigindo **≥ 60** (mesmo piso do `_pct_252` do `context`), com `n_obs` publicado.
+- **Por quê:** o campo tem que dizer o que o código faz; percentil sempre nulo não informa.
+- **Consequência:** o percentil de skew usa janela mais curta que o da IV; quem compara os dois precisa do `n_obs`.
+- **Revisar em:** F18.5 (skew com mais cobertura, modelo 10).
+
+## ADR-095 — F17: movimento implícito até o evento pela variância a termo, sem previsão
+
+- **Data:** 2026-12-02 · **Status:** provisória (P3) · **Custo de reverter:** barato
+- **Contexto:** a decisão de swing depende de quanto o mercado precifica até Copom, FOMC, IPCA e resultado.
+- **Decisão:** sessão de efeito por tipo (IPCA e FOMC no dia; Copom e resultado na sessão seguinte, resultado com `timing_assumed`); par de vencimentos com IV que cerca o efeito; `w = σ2²t2 − σ1²t1`; `implied_move = sqrt(w − σ1²(t2 − t1))` quando positivo, senão `null` + `no_excess_variance`; realizado nas até 8 ocorrências anteriores com o fechamento ajustado. Texto e verbete dizem que é o movimento de 1 desvio atribuído pela estrutura a termo, **não** previsão nem probabilidade.
+- **Por quê:** é a medida padrão de mercado, calculável só com o que o lake tem.
+- **Consequência:** evento sem dois vencimentos com IV em volta fica `null`; macro tem poucas ocorrências passadas no YAML (`few_occurrences`).
+- **Revisar em:** depois de 30 dias de uso, comparando o implícito com o realizado.
+
+## ADR-096 — F17: calendário macro pela sessão do lake e atualização só de fonte oficial
+
+- **Data:** 2026-12-02 · **Status:** provisória (P3) · **Custo de reverter:** barato
+- **Contexto:** `stale` e `next_event` usavam `date.today()` (contra a regra "a data vem do arquivo"), e o YAML era mantido à mão.
+- **Decisão:** `stale`/`next_event` pela última sessão do lake; cobertura por tipo no `health`; `macro_calendar_expired` quando `valid_until < sessão`; `scripts/macro_refresh.py` só acrescenta data lida na fonte oficial (sondagem gravada em `data/out/f17-macro-fontes-*.json`); falha vai para `f15_failures` sem derrubar o ciclo. O limiar de 60 dias **não** muda.
+- **Por quê:** nenhuma data inventada; o limiar é decisão do dono (pendência 1 da F16).
+- **Consequência:** `stale` continua `true` enquanto o IBGE não publicar o IPCA de 2027.
+- **Revisar em:** F18.4 ou quando o dono rever o limiar.
+
+## ADR-097 — F18: o dono reabre anti-objetivos, com portão de fontes antes de qualquer código
+
+- **Data:** 2026-12-02 · **Status:** ratificada pelo dono (direção); implementação pendente · **Custo de reverter:** médio
+- **Contexto:** o dono decidiu incluir tudo o que ficou fora da F17: lacunas de dado, achados laterais, interface e as expansões que o plano tratava como anti-objetivo.
+- **Decisão:** a F18 começa pela sondagem de fontes S1–S8 (`data/out/f18-fontes-*.json`). Item sem fonte `ok`/`partial` é **cortado e registrado**, nunca preenchido à mão. As regras do `AGENTS.md` continuam: o Python calcula, nenhum número nasce de LLM, EOD é o dado das métricas, falha explícita, `model_version` sobe a cada fórmula. Cada expansão tem a sua ADR (098–105) com o limite que a mantém dentro dessas regras.
+- **Por quê:** "fonte antes de código" foi o que segurou o projeto até aqui (F0, F15.0).
+- **Consequência:** a lista de Anti-objetivos do `PLAN.md` passa a apontar o que foi reaberto.
+- **Revisar em:** fim da F18.
+
+## ADR-098 — ordenação do `screen` por métrica é apresentação (revisa a ADR-024 neste ponto)
+
+- **Data:** 2026-12-02 · **Status:** ratificada pelo dono; implementação na F18.13 · **Custo de reverter:** barato
+- **Contexto:** a ADR-024 deixou o `screen` em ordem alfabética para não virar ranking.
+- **Decisão:** `sort` aceita `iv_atm_30d`, `iv_pct_252`, `vrp_rv20_pts`, `rr25_pct_252` e `days_to_liquidate`, asc/desc, com nota fixa no `meta`: "ordem de apresentação; não é recomendação nem classe de sinal". Sem score composto, sem corte "top N", sem combinar métricas.
+- **Por quê:** ordenar por uma métrica é o que o usuário faria com a tabela na mão; o limite está em não criar nota.
+- **Consequência:** a ADR-024 continua valendo para classe de sinal e score; só a ordem é liberada.
+- **Revisar em:** se surgir pedido de score composto (exige reabrir o portão F1b).
+
+## ADR-099 — probabilidade neutra ao risco, com rótulo obrigatório
+
+- **Data:** 2026-12-02 · **Status:** ratificada pelo dono; implementação na F18.14 · **Custo de reverter:** barato
+- **Contexto:** "PoP" era anti-objetivo porque se lê como chance real de lucro.
+- **Decisão:** `p_itm_rn = N(±d2)` do Black-76 com a IV, o forward e o `t` gravados da série; por estrutura, a probabilidade neutra ao risco de terminar além do breakeven com a IV ATM do vencimento. O nome termina em `_rn`, o verbete e a tool dizem "medida neutra ao risco, não é previsão", e nada é ordenado por ela.
+- **Por quê:** é número de modelo, reproduzível à mão, e o mercado inteiro usa; o risco é de leitura, que o rótulo cobre.
+- **Consequência:** a probabilidade herda o smile ignorado (IV de uma série ou ATM); o verbete diz isso.
+- **Revisar em:** depois de 30 dias de uso.
+
+## ADR-100 — histórico de estruturas só com pré-registro e amostra fora da amostra
+
+- **Data:** 2026-12-02 · **Status:** ratificada pelo dono; implementação na F18.15 · **Custo de reverter:** médio
+- **Contexto:** a ADR-092 deixou o motor da F16 sem rota e sem uso do histórico para escolher regra; o F1b mostrou o custo de olhar o resultado antes da hipótese.
+- **Decisão:** `docs/preregistro/f18-estruturas.md` (estruturas, delta, prazo, regra de saída, custo, amostra 2024–2025 de desenvolvimento e 2026 fora da amostra) é commitado **antes** do primeiro `b3o struct-history`. A saída é distribuição de P&L líquido de custo por estrutura e papel, com resolução de 1 ponto de vol; sem classe, sem "melhor estrutura", sem otimizar parâmetro no mesmo dado (P-L).
+- **Por quê:** é a única forma de o histórico informar sem virar confirmação.
+- **Consequência:** mudar parâmetro depois de ver o resultado exige pré-registro novo e amostra nova.
+- **Revisar em:** fim da F18 e a cada pré-registro novo.
+
+## ADR-101 — preço vivo só para marcar a Carteira, fora do lake
+
+- **Data:** 2026-12-02 · **Status:** ratificada pelo dono, **condicionada à fonte S7** · **Custo de reverter:** barato
+- **Contexto:** a regra 2 do `AGENTS.md` diz que preço vivo, se existir, nunca entra em IV, grega, forward ou estrutura.
+- **Decisão:** só entra fonte com **hora da cotação** e atraso declarado; sem isso o item é cortado. Tabela `live_quotes` separada do lake; a Carteira mostra a marcação viva com a hora; nenhum módulo de `metrics/` ou `derive/` lê a tabela (prova por grep na aceitação).
+- **Por quê:** preço sem hora não marca nada; misturar com EOD quebraria o rank e o histórico.
+- **Consequência:** a marcação viva e a EOD podem divergir no mesmo dia; a tela mostra as duas.
+- **Revisar em:** F18.0 (se a fonte falhar, esta ADR vira "cortada").
+
+## ADR-102 — notícias são documentos IPE da CVM, sem resumo ou sentimento por LLM
+
+- **Data:** 2026-12-02 · **Status:** ratificada pelo dono, condicionada à fonte S5 · **Custo de reverter:** barato
+- **Decisão:** ingestão do IPE (fatos relevantes, comunicados, avisos) em `filings`, ligada ao papel pelo mapa CNPJ→ticker do F0; o produto mostra data de entrega, categoria, assunto e link. Nenhum texto é resumido, classificado ou pontuado por LLM no pipeline; papel sem mapa → `null` + `filings_unmapped`.
+- **Por quê:** fonte oficial e auditável; regra 1 (nenhum número nasce de LLM).
+- **Consequência:** sem notícia de imprensa; só o que a companhia protocolou.
+- **Revisar em:** F18.0.
+
+## ADR-103 — fundamentos calculados das demonstrações DFP/ITR da CVM
+
+- **Data:** 2026-12-02 · **Status:** ratificada pelo dono, condicionada à fonte S6 · **Custo de reverter:** médio
+- **Decisão:** ingestão das demonstrações (BPA/BPP/DRE/DFC) da última versão entregue até a sessão (sem look-ahead, mesma regra da `VERSAO` do calendário de resultados); indicadores em Python com fórmula e verbete (receita, lucro, margem, dívida líquida, PL, ROE, P/L com o preço EOD). Consolidado quando existir, senão individual, com flag. BDR/ETF/unit sem mapa → `null` + `fundamentals_unmapped`.
+- **Por quê:** a CVM é a mesma fonte do calendário de resultados, já medida.
+- **Consequência:** banco e seguradora têm plano de contas diferente; indicador que não se aplica é `null` com flag, não zero.
+- **Revisar em:** F18.0.
+
+## ADR-104 — skew no primeiro vencimento com ≥ 5 strikes na banda; fim do `signal_class`
+
+- **Data:** 2026-12-02 · **Status:** ratificada pelo dono; implementação na F18.5/F18.6 · **Custo de reverter:** caro (backfill)
+- **Contexto:** `rr25`/`bfly25` só existem em 166–211 sessões de 3 anos nos papéis líquidos, porque a banda exige 5 strikes no vencimento curto; `signal_class` ainda é calculado e gravado sem consumidor (ADR-023/024).
+- **Decisão:** o skew passa a usar o primeiro vencimento com ≥ 5 strikes na banda, gravando `skew_maturity`; `signal_class` deixa de ser calculado (coluna nula). Sobe para **`model_version` 10** com backfill integral; nas sessões em que o vencimento do skew não muda, `rr25`/`bfly25` ficam iguais ao modelo 9.
+- **Por quê:** a regra 6 manda subir versão e recalcular tudo; juntar as duas mudanças evita dois backfills.
+- **Consequência:** skew de vencimentos diferentes entre sessões; o campo `skew_maturity` diz qual.
+- **Revisar em:** F18.0 (medição S8 decide se o ganho de cobertura compensa).
+
+## ADR-105 — OI publicado depois do `prepare` é incorporado automaticamente
+
+- **Data:** 2026-12-02 · **Status:** ratificada pelo dono, condicionada à fonte S1 · **Custo de reverter:** barato
+- **Contexto:** o BDI publica o OI depois do COTAHIST; hoje o `days_to_liquidate` da sessão fica nulo até alguém rodar `b3o metrics --date` (F16).
+- **Decisão:** o `prepare-watch` consulta o status de publicação do BDI; quando o OI de uma sessão que já tem métrica é publicado, roda o recálculo daquela sessão **uma vez**. `health` mostra `oi_pending_session`. A data nunca é forçada pelo calendário (AGENTS).
+- **Por quê:** o recálculo é idempotente e já foi provado sem mudar IV (F16).
+- **Consequência:** a mesma sessão pode ter `days_to_liquidate` nulo de manhã e preenchido à noite.
+- **Revisar em:** F18.0.

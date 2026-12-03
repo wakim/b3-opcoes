@@ -1155,7 +1155,7 @@ item conforme o status; nada da F18 usa fonte sem registro ali.
 
 ### F18.1 — ADRs das decisões do dono
 
-Uma ADR por expansão, cada uma com o limite que mantém as regras: ordenação por métrica
+**Escritas em 02/12/2026:** ADR-093…096 (F17) e ADR-097…105 (F18) em `docs/decisoes.md`. Na F18.1 cada uma é revista com o resultado do F18.0 (fonte que falhou → ADR marcada "cortada"). Uma ADR por expansão, cada uma com o limite que mantém as regras: ordenação por métrica
 (apresentação, não recomendação — revisa a ADR-024 nesse ponto); probabilidade neutra ao risco
 (rótulo obrigatório "medida neutra ao risco, não é previsão"); histórico de estruturas
 (pré-registro escrito e commitado **antes** de rodar, amostra fora da amostra, sem otimizar

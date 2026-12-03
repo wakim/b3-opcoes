@@ -1072,17 +1072,17 @@ Esta parte descreve o que a F17 acrescentou para responder, numa leitura, **o qu
 
 **O que é** — número de negócios da série na sessão (campo `trades` do COTAHIST). Sem negócio: `null` + `no_trade`.
 
-**Erro comum** — comparar com outra fonte em série muito negociada: o campo da B3 tem 5 dígitos e **trunca em 99.999**. Quando vale exatamente 99.999 a linha ganha a flag `trades_truncated`, e o número real é maior.
+**Erro comum** — comparar com outra fonte em série muito negociada: o campo da B3 tem 5 dígitos e, acima de 99.999, **perde o dígito dos cem mil** (B3SA3 em 27/11/2026: 113.724 negócios gravados como 13.698). Um número baixo pode ser um número truncado, e o valor não mostra isso.
 
 **No painel** — PETRL436 em 01/12/2026: **423** negócios; PETRL44: **836**.
 
 ## Negócios truncados (`trades_truncated`)
 
-**O que é** — flag de série cujo `trades` vale exatamente 99.999, o teto do campo de 5 dígitos do COTAHIST. Indica que a contagem real é **maior ou igual** a esse valor.
+**O que é** — flag prevista para série cujo `trades` do COTAHIST está truncado. Hoje ela só liga quando `trades` vale exatamente 99.999 — e **isso não acontece**: medido em 03/12/2026, o campo de 5 dígitos não para em 99.999, ele perde o dígito dos cem mil (BBAS3 156.015 → 55.992; SMAL11 107.953 → 7.952). Portanto a ausência da flag **não** garante que a contagem está certa.
 
-**Erro comum** — somar o valor como se fosse exato ou usá-lo para medir liquidez relativa entre séries muito negociadas. Quando a flag aparece, prefira `volume_brl`, que não trunca.
+**Erro comum** — tratar `trades` sem a flag como exato em série muito negociada, ou usá-lo para comparar liquidez entre séries muito ativas. Prefira `volume_brl`, que não trunca. A F18.3 vai trazer a contagem sem truncamento do BDI (só nas sessões que a fonte cobre) e refazer a flag a partir dela.
 
-**No painel** — é a mesma limitação do papel à vista (B3SA3 em 27/11/2026 grava 13.698 negócios contra 113.724 do outro sistema); em opção a flag só aparece nas séries mais ativas.
+**No painel** — mesma limitação do papel à vista (B3SA3 em 27/11/2026 grava 13.698 negócios contra 113.724 do BDI).
 
 ## Negócios em 5 sessões (`trades_5d`)
 

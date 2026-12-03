@@ -1173,8 +1173,8 @@ e o `AGENTS.md` com o que foi reaberto.
 | **Lacunas de dado** | | | |
 | F18.2 | OI tardio: o `prepare-watch` consulta o status do BDI e, quando o OI da sessão já com métrica é publicado, roda o recálculo da sessão (`metrics --date`) uma vez; `health` mostra `oi_pending_session` | S1 | 3 h |
 | F18.3 | Negócios sem truncamento: tabela do BDI → `trades_full` na `chain`/`series`/liquidez quando a fonte cobre; senão `trades_truncated` continua | S2 | 3 h |
-| F18.4 | Calendário macro: o YAML mora **dentro da imagem** (`src/b3o/data`), então o `macro_refresh.py` da F17.7 roda à mão no `test`; mover a agenda para um arquivo no lake (`/data/macro_calendar.yaml`, com o da imagem como semente) e ligar o refresh no `prepare-watch`; Copom (página do BCB é SPA sem datas — achar a API oficial) e payroll pela fonte que responder. IPCA (IBGE `/api/v3/calendario/9256`) e FOMC (HTML do Fed) já leem | S3, S4 | 3 h |
-| F18.5 | Skew com cobertura maior: `rr25`/`bfly25` no primeiro vencimento com ≥ 5 strikes na banda (com `skew_maturity` gravado) → **`model_version` 10** + backfill integral; valores das sessões que já tinham `rr25` no mesmo vencimento ficam iguais | S8 | 4 h |
+| F18.4 | Calendário macro: o YAML mora **dentro da imagem** (`src/b3o/data`), então o `macro_refresh.py` da F17.7 roda à mão no `test`; mover a agenda para um arquivo no lake (`/data/macro_calendar.yaml`, com o da imagem como semente) e ligar o refresh no `prepare-watch`, só para IPCA (IBGE `/api/v3/calendario/9256`, filtrando `produto_id`) e FOMC (HTML do Fed). **Payroll cortado (S4 `fail`); Copom sem leitor automático (fonte não sondada)** — `f18.md` §2 | S3 | 2 h |
+| F18.5 | Skew com cobertura maior: `rr25`/`bfly25` no vencimento de hoje quando ele tem `rr25`, senão no de `|t − 30/252|` mínimo com `rr25` (ADR-104 revista; `skew_maturity`/`skew_t` gravados; `front_*` continua do ATM) → **`model_version` 10** + backfill integral; valores das sessões que já tinham `rr25` no mesmo vencimento ficam iguais | S8 | 4 h |
 | **Achados laterais** | | | |
 | F18.6 | Parar de calcular e gravar `signal_class` (coluna fica nula; junto com o backfill do F18.5, sem backfill próprio) | F18.5 | 1 h |
 | F18.7 | `series.history[].close_brl` passa a ser o fechamento da barra (hoje é o `mid` da métrica); `mid_brl` continua o gravado | — | 1 h |
@@ -1190,24 +1190,24 @@ e o `AGENTS.md` com o que foi reaberto.
 | F18.15 | Histórico de estruturas: pré-registro em `docs/preregistro/f18-estruturas.md` (estruturas, delta, prazo, regra de saída, amostra 2024–2025 × 2026) commitado antes; depois `b3o struct-history` com o motor da F16 (`derive/strategy.py`) → distribuição de P&L líquido de custo por estrutura e papel; sem taxa de acerto como classe | F18.1, F16 | 6 h |
 | F18.16 | Notícias: ingestão IPE da CVM → tabela `filings` (CNPJ→papel pelo mapa do F0), eventos no `context.events_ahead`/passados e no `brief` (data, categoria, assunto, link) | S5, F18.1 | 4 h |
 | F18.17 | Fundamentos: ingestão DFP/ITR → `fundamentals` por papel e trimestre (receita, lucro, margem, dívida líquida, PL, ROE, P/L com o preço EOD); seção `fundamentals` no `context` | S6, F18.1 | 6 h |
-| F18.18 | Preço vivo para marcação (se S7 passar): tabela `live_quotes` fora do lake, Carteira mostra marcação viva com hora e atraso; métricas e IV não leem a tabela | S7, F18.1 | 3 h |
+| ~~F18.18~~ | ~~Preço vivo para marcação~~ — **cortada** no F18.0 (S7 sem hora da cotação e sem opção; ADR-101) | — | — |
 | **Fecho** | | | |
 | F18.19 | Glossário, spec, `AGENTS.md`, tipos, smokes (`mcp_smoke` com as tools novas), recálculo independente por tarefa, validação da UI no navegador (zero erro de console) | todas | 4 h |
 | F18.20 | Revisão independente (outro agente, read-only) | F18.19 | 1 h |
 
 **Aceitação F18** (marcar só quando o critério passar no dado real):
-- [ ] F18.0: `data/out/f18-fontes-*.json` com S1–S8; cada item da F18 aponta para a linha da fonte ou foi cortado no contrato
+- [x] F18.0: `data/out/f18-fontes-*.json` com S1–S8; cada item da F18 aponta para a linha da fonte ou foi cortado no contrato — **feito (03/12/2026):** `data/out/f18-fontes-2026-12-03.json` (S1/S5/S6/S8 `ok`, S2/S3 `partial`, S4/S7 `fail`), `docs/contratos/f18.md` §1–§2 (preço vivo e payroll cortados, Copom sem leitor), ADR-097…105 revistas
 - [ ] F18.2: numa sessão em que o OI chegou depois do `prepare`, o `days_to_liquidate` da sessão é preenchido sem comando manual (log do watch), com `iv_atm_30d` inalterado
-- [ ] F18.3: `trades_full` igual ao COTAHIST em 3 séries abaixo de 99.999 e maior que 99.999 em B3SA3/BOVA11 (referência: B3SA3 27/11 = 113.724 no OBM) — ou o item cortado no F18.0
+- [ ] F18.3: `trades_full` igual ao COTAHIST em 3 séries abaixo de 100 mil e maior que 100 mil em B3SA3/BOVA11 (referência: B3SA3 27/11 = 113.724 no BDI/OBM); `trades_truncated` refeita a partir do BDI (a regra `= 99999` da F17 nunca dispara — `f18.md` §2)
 - [ ] F18.4: datas novas no YAML com URL oficial por linha, lidas pelo script; nenhuma digitada
-- [ ] F18.5: modelo 10 no lake inteiro (backfill exit 0); cobertura de `rr25` antes/depois por ano; nas sessões em que o vencimento do skew não mudou, `rr25`/`bfly25` iguais ao modelo 9
+- [ ] F18.5: modelo 10 no lake inteiro (backfill exit 0); cobertura de `rr25` antes/depois por ano (referência S8: 8,74% → 16,9%); **todas** as papel-sessões com `rr25` no modelo 9 ficam com `rr25`/`bfly25` iguais (`EXCEPT ALL`)
 - [ ] F18.6–F18.8: `signal_class` nulo em todo o modelo 10; `close_brl` do histórico = `raw.close` em 3 pontos; `tsc --noEmit` verde
 - [ ] F18.9–F18.12: telas no navegador em 412/1280 px sem overflow e com zero erro de console; cada número da tela igual ao da API
 - [ ] F18.13: ordem por métrica igual a ordenar a resposta sem ordem à mão; nota de apresentação presente
 - [ ] F18.14: `p_itm_rn` recalculado à mão em 3 séries (N(d2) com F, K, σ, t gravados) com diferença ≤ 1e-6
 - [ ] F18.15: pré-registro commitado com data anterior ao primeiro `struct-history`; P&L de 3 trades da amostra conferido campo a campo com o motor da F16
 - [ ] F18.16/F18.17: 3 documentos IPE e 3 contas DFP/ITR conferidos contra o arquivo da CVM; papel sem mapa → `null` + `filings_unmapped`/`fundamentals_unmapped`
-- [ ] F18.18: marcação viva com hora da fonte; grep prova que nenhum cálculo de `metrics/` ou `derive/` lê `live_quotes` — ou o item cortado no F18.0
+- [x] F18.18: **cortada no F18.0** (S7 `fail`, ADR-101); nada a implementar
 - [ ] F18.19/F18.20: smokes verdes, verbetes de todo campo novo, revisão sem achado alto aberto
 
 ---
@@ -1422,11 +1422,11 @@ Porta: `8443` (app + `/mcp`), **TLS no próprio processo** (`uvicorn --ssl-*`, c
 
 ## Anti-objetivos (não fazer agora)
 
-> **Reaberto pela F18 (decisão do dono, 02/12/2026), cada item com ADR e limite:** preço vivo só para marcação da Carteira, probabilidade neutra ao risco, notícias (IPE da CVM) e fundamentos (DFP/ITR). O restante continua valendo.
+> **Reaberto pela F18 (decisão do dono, 02/12/2026), cada item com ADR e limite:** probabilidade neutra ao risco (ADR-099), notícias como documentos IPE da CVM (ADR-102) e fundamentos das DFP/ITR (ADR-103). **Preço vivo continua anti-objetivo:** a reabertura (ADR-101) foi cortada no F18.0 em 03/12/2026 — nenhuma fonte com hora da cotação e cobertura de opção. O restante continua valendo.
 
-- Intraday, book em tempo real, WebSocket, **qualquer preço vivo**
-- Fundamentos, notícias (o calendário de resultados entra só como data, derivada da CVM)
-- Densidade neutra ao risco, PoP, prêmio de exercício antecipado
+- Intraday, book em tempo real, WebSocket, **qualquer preço vivo** (F18.18 cortada no portão de fontes)
+- ~~Fundamentos, notícias~~ — reabertos pela F18 só como dado da CVM (ADR-102/103), sem resumo ou sentimento por LLM
+- Densidade neutra ao risco, PoP como chance de lucro, prêmio de exercício antecipado (a F18.14 expõe só `p_itm_rn`, rotulada "medida neutra ao risco, não é previsão" — ADR-099)
 - Múltiplos usuários, permissões, billing
 - App nativo, biblioteca de gráfico (os gráficos continuam em SVG)
 - SSR ou framework full-stack no frontend

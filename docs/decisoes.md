@@ -1271,6 +1271,7 @@ Em qualquer outro caso: adote o default, registre, siga.
 - **Por quê:** "fonte antes de código" foi o que segurou o projeto até aqui (F0, F15.0).
 - **Consequência:** a lista de Anti-objetivos do `PLAN.md` passa a apontar o que foi reaberto.
 - **Revisar em:** fim da F18.
+- **Revisão F18.1 (03/12/2026, sondagem `data/out/f18-fontes-2026-12-03.json`):** S1, S5, S6, S8 `ok`; S2, S3 `partial`; S4 e S7 `fail`. Cortados: preço vivo (ADR-101) e payroll. Copom sem leitor automático (fonte não sondada). Limites por item em `docs/contratos/f18.md` §1–§2.
 
 ## ADR-098 — ordenação do `screen` por métrica é apresentação (revisa a ADR-024 neste ponto)
 
@@ -1280,6 +1281,7 @@ Em qualquer outro caso: adote o default, registre, siga.
 - **Por quê:** ordenar por uma métrica é o que o usuário faria com a tabela na mão; o limite está em não criar nota.
 - **Consequência:** a ADR-024 continua valendo para classe de sinal e score; só a ordem é liberada.
 - **Revisar em:** se surgir pedido de score composto (exige reabrir o portão F1b).
+- **Revisão F18.1 (03/12/2026, sondagem `data/out/f18-fontes-2026-12-03.json`):** sem fonte externa; mantida. `null` no fim da ordem, empate por papel (`f18.md` §6.1).
 
 ## ADR-099 — probabilidade neutra ao risco, com rótulo obrigatório
 
@@ -1289,6 +1291,7 @@ Em qualquer outro caso: adote o default, registre, siga.
 - **Por quê:** é número de modelo, reproduzível à mão, e o mercado inteiro usa; o risco é de leitura, que o rótulo cobre.
 - **Consequência:** a probabilidade herda o smile ignorado (IV de uma série ou ATM); o verbete diz isso.
 - **Revisar em:** depois de 30 dias de uso.
+- **Revisão F18.1 (03/12/2026, sondagem `data/out/f18-fontes-2026-12-03.json`):** sem fonte externa; mantida (`f18.md` §6.2).
 
 ## ADR-100 — histórico de estruturas só com pré-registro e amostra fora da amostra
 
@@ -1298,15 +1301,17 @@ Em qualquer outro caso: adote o default, registre, siga.
 - **Por quê:** é a única forma de o histórico informar sem virar confirmação.
 - **Consequência:** mudar parâmetro depois de ver o resultado exige pré-registro novo e amostra nova.
 - **Revisar em:** fim da F18 e a cada pré-registro novo.
+- **Revisão F18.1 (03/12/2026, sondagem `data/out/f18-fontes-2026-12-03.json`):** sem fonte externa; mantida. Job roda com `app`/`prepare-watch` parados (memória da VM).
 
 ## ADR-101 — preço vivo só para marcar a Carteira, fora do lake
 
-- **Data:** 2026-12-02 · **Status:** ratificada pelo dono, **condicionada à fonte S7** · **Custo de reverter:** barato
+- **Data:** 2026-12-02 · **Status:** **cortada** em 03/12/2026 (fonte S7 falhou) · **Custo de reverter:** barato
 - **Contexto:** a regra 2 do `AGENTS.md` diz que preço vivo, se existir, nunca entra em IV, grega, forward ou estrutura.
 - **Decisão:** só entra fonte com **hora da cotação** e atraso declarado; sem isso o item é cortado. Tabela `live_quotes` separada do lake; a Carteira mostra a marcação viva com a hora; nenhum módulo de `metrics/` ou `derive/` lê a tabela (prova por grep na aceitação).
 - **Por quê:** preço sem hora não marca nada; misturar com EOD quebraria o rank e o histórico.
 - **Consequência:** a marcação viva e a EOD podem divergir no mesmo dia; a tela mostra as duas.
 - **Revisar em:** F18.0 (se a fonte falhar, esta ADR vira "cortada").
+- **Revisão F18.1 (03/12/2026, sondagem `data/out/f18-fontes-2026-12-03.json`):** **CORTADA.** S7 `fail`: `cotacao.b3.com.br` devolve a hora da resposta, não da cotação; brapi sem token cobre 4 ações, nenhuma opção, com `regularMarketTime` igual entre papéis (lote). A regra 2 do `AGENTS.md` fica como estava. Reabrir exige fonte com hora da cotação e cobertura de opção, sondada.
 
 ## ADR-102 — notícias são documentos IPE da CVM, sem resumo ou sentimento por LLM
 
@@ -1315,6 +1320,7 @@ Em qualquer outro caso: adote o default, registre, siga.
 - **Por quê:** fonte oficial e auditável; regra 1 (nenhum número nasce de LLM).
 - **Consequência:** sem notícia de imprensa; só o que a companhia protocolou.
 - **Revisar em:** F18.0.
+- **Revisão F18.1 (03/12/2026, sondagem `data/out/f18-fontes-2026-12-03.json`):** S5 `ok`, mantida com limite: só metadados + link; o arquivo anual chega com dias de atraso (03/12: última entrega 28/11) e o atraso é exposto (`filings_source_as_of`).
 
 ## ADR-103 — fundamentos calculados das demonstrações DFP/ITR da CVM
 
@@ -1323,6 +1329,7 @@ Em qualquer outro caso: adote o default, registre, siga.
 - **Por quê:** a CVM é a mesma fonte do calendário de resultados, já medida.
 - **Consequência:** banco e seguradora têm plano de contas diferente; indicador que não se aplica é `null` com flag, não zero.
 - **Revisar em:** F18.0.
+- **Revisão F18.1 (03/12/2026, sondagem `data/out/f18-fontes-2026-12-03.json`):** S6 `ok`, mantida com limite: contas fixas só nos níveis padronizados; dívida bruta só quando `DS_CONTA` confirma (senão `null` + `debt_account_unmapped`); `ESCALA_MOEDA` normalizada.
 
 ## ADR-104 — skew no primeiro vencimento com ≥ 5 strikes na banda; fim do `signal_class`
 
@@ -1332,6 +1339,7 @@ Em qualquer outro caso: adote o default, registre, siga.
 - **Por quê:** a regra 6 manda subir versão e recalcular tudo; juntar as duas mudanças evita dois backfills.
 - **Consequência:** skew de vencimentos diferentes entre sessões; o campo `skew_maturity` diz qual.
 - **Revisar em:** F18.0 (medição S8 decide se o ganho de cobertura compensa).
+- **Revisão F18.1 (03/12/2026, sondagem `data/out/f18-fontes-2026-12-03.json`):** S8 `ok`. **Regra revista:** fica o vencimento de hoje quando ele tem `rr25`; senão, o de `|t − 30/252|` mínimo com `rr25`. "Primeiro vencimento com ≥ 5 strikes" mudaria o vencimento em 350 das 10.330 papel-sessões que já têm `rr25`; a regra revista muda 0 e ganha os mesmos +9.649 (cobertura 8,74% → 16,9%). Grava `skew_maturity`/`skew_t` e flag `skew_fallback_maturity`; `front_*` continua do ATM.
 
 ## ADR-105 — OI publicado depois do `prepare` é incorporado automaticamente
 
@@ -1341,3 +1349,4 @@ Em qualquer outro caso: adote o default, registre, siga.
 - **Por quê:** o recálculo é idempotente e já foi provado sem mudar IV (F16).
 - **Consequência:** a mesma sessão pode ter `days_to_liquidate` nulo de manhã e preenchido à noite.
 - **Revisar em:** F18.0.
+- **Revisão F18.1 (03/12/2026, sondagem `data/out/f18-fontes-2026-12-03.json`):** S1 `ok`, mantida com limite: o status do BDI é por capítulo e `Republished` não é ausência — a prova de publicação é a página 1 da tabela com `pageCount > 0`, sondada no ciclo do `prepare-watch`.

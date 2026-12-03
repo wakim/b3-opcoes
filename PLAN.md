@@ -1049,6 +1049,70 @@ prospectiva, não código desta rodada. `model_version` sobe **8 → 9** só pel
 
 ---
 
+## F17 — tudo que a decisão precisa, numa leitura (pedido do dono, 02/12/2026)
+
+**Objetivo:** o b3o entrega **toda informação relevante para decidir** uma operação de swing em
+opções — sem dizer qual. Continua descritivo (ADR-023/024): nenhum campo é sinal, alvo,
+probabilidade ou nota. Muda o que falta, não o que já existe: `model_version` só sobe se uma tarefa
+gravar fórmula nova em `metrics_*`.
+
+**Por que agora (medido na leitura de 01/12/2026, sessão do agente):** para responder "o que olhar
+amanhã" foram precisas **8 chamadas** e ~**260 KB**; o `screen` lista em ordem alfabética 271 papéis
+dos quais **116** não têm opção, e os **23** com série líquida (soma **92** de **94** `is_liquid`)
+só aparecem lendo as 5 páginas. A `chain` não traz volume, negócios nem posição em aberto da série;
+o VRP de **46/46** papéis está negativo (mediana **−46,8**, z entre −2 e −4) porque rv30/rv60 ainda
+contêm o choque de 26/10 (rv20 de BOVA11 **23,2** × IV **21,8**); o calendário macro está `stale`
+com Copom/FOMC em 09/12.
+
+### As perguntas da decisão e onde cada resposta mora
+
+| # | Pergunta | Hoje | Falta (tarefa) |
+|---|---|---|---|
+| 1 | O dado é confiável hoje? | `health`, `coverage`, flags | macro sem atualização (F17.7) |
+| 2 | Consigo entrar e sair? | `is_liquid`, spread, `roundtrip_vol_pts`, custo F16 | volume, negócios 5d e OI **por série** (F17.2) |
+| 3 | O que o mercado precifica? | IV 30d, termo, smile, `exp_move` | IV do semanal e do mensal mais próximos no `screen` (F17.3); movimento implícito até cada evento (F17.6) |
+| 4 | O que está acontecendo de fato? | rv20/30/60, `stock`, `context` | leitura limpa da janela contaminada (F17.4) |
+| 5 | Isso é alto ou baixo para o papel? | percentil da IV | percentil de skew, borboleta e termo (F17.5) |
+| 6 | O que vem pela frente? | `events_ahead` por papel | data ex antes do vencimento na série (F17.2); agenda única do universo (F17.9) |
+| 7 | O que mudou desde ontem? | `context.changes` por papel | variação d/d de IV, skew e OI no `screen` (F17.8) |
+| 8 | O que eu já tenho? | `positions`, diário | entra no `brief` (F17.9) |
+
+| ID | Tarefa | Depende de | Est. |
+|---|---|---|---|
+| F17.0 | [x] Contrato `docs/contratos/f17.md`: cada campo novo com fórmula, unidade, flag de ausência e verbete | — | 2 h |
+| F17.1 | `screen`: `has_options`, `min_liquid_series`, `fields` (recorte de colunas) e `sort` só por chave neutra (`ticker`, `n_liquid_series`, `next_event_date`) | F17.0 | 1 h 30 |
+| F17.2 | `chain`/`series`: `volume_brl`, `trades`, `trades_5d`, `oi_qty` (unidade do ativo-objeto), `oi_change_1d`/`_5d`, `oi_refdate`, flag `ex_div_before_expiry` (provento **declarado** com data ex ≤ vencimento) | F17.0 | 3 h |
+| F17.3 | `screen`/`underlying`: `iv_atm_front_weekly`, `iv_atm_front_monthly`, com `du`, `n_liquid_strikes` e `exp_move_1s` de cada um, lidos de `metrics_term` | F17.0 | 2 h |
+| F17.4 | `vrp_rv20` (IV − rv20) e, por janela, `rv_shock_exits_on` (sessão em que o dia de choque sai da janela de 20/30/60) — sem excluir o dia (ADR-034) | F17.0 | 2 h |
+| F17.5 | `rr25_pct_252`, `bfly25_pct_252`, `ts_slope_pct_252` (mesma regra do percentil da IV: só modelo corrente, janela completa ou `null` + `warmup_short`) | F17.0 | 2 h |
+| F17.6 | Movimento implícito até o evento: variância a termo entre os vencimentos que cercam cada evento de `events_ahead` (resultado, Copom, FOMC, IPCA) e o movimento realizado nas N ocorrências anteriores do mesmo tipo; `null` + `no_event_bracket` sem par de vencimentos | F17.0, F17.3 | 4 h |
+| F17.7 | Calendário macro: leitura das páginas oficiais já listadas no YAML no `prepare-watch`; data só entra se lida na fonte; `health` com erro `macro_calendar_expired` quando vencer | — | 3 h |
+| F17.8 | `screen.changes`: Δ1d de `iv_atm_30d`, `rr25`, `n_liquid_series` e OI total do papel, contra a sessão anterior do lake | F17.2, F17.5 | 1 h 30 |
+| F17.9 | Tool MCP + rota `brief`: saúde e cobertura, posições abertas, papéis com série líquida (com F17.3/F17.4), agenda do universo nos próximos N pregões e `changes`; ordem fixa e declarada, sem ranking por métrica | F17.1–F17.8 | 3 h |
+| F17.10 | Verbetes, spec, ADRs, `AGENTS.md`, smokes (`mcp_smoke` com 10 tools, `brief_smoke`), recálculo independente de 1 campo por tarefa | todas | 3 h |
+| F17.11 | Revisão independente (outro agente, read-only) contra o contrato | F17.10 | 1 h |
+
+**Fora da F17 sem decisão do dono (cada uma pede ADR):**
+- ordenar o `screen` por IV, VRP ou percentil — é ranking entre papéis (ADR-024; F15 deixou fora);
+- distribuição histórica de P&L de estruturas — fica a um passo do sinal barrado no F1b (P-L);
+- probabilidade de lucro, densidade neutra ao risco — anti-objetivo;
+- preço vivo — regra 2; se entrar, só para marcação, nunca em IV/forward/grega;
+- notícias e fundamentos — anti-objetivo.
+
+**Aceitação F17** (marcar só quando o critério passar no dado real):
+- [ ] `screen?has_options=true&min_liquid_series=1` em 2026-12-01 devolve exatamente os papéis com `n_liquid_series ≥ 1` (referência da leitura: **23** papéis, soma **92**; a diferença para os **94** `is_liquid` do `coverage` precisa ser explicada — série de papel fora do universo — antes de marcar); sem parâmetros, o `screen` sai byte a byte igual ao de antes
+- [ ] `chain` de PETR4 18/12 traz `volume_brl` igual a `raw.volume/100` e `oi_qty` igual à linha do CSV do BDI da mesma série, conferidos à mão em 3 séries; série sem OI → `null` + `oi_unavailable`, nunca 0
+- [ ] `iv_atm_front_monthly` de PETR4 em 01/12 = `iv_atm` do 18/12 em `metrics_term` (**33,461781**); `iv_atm_front_weekly` = 11/12 (**35,465998**), com o 04/12 sem IV registrado como motivo, não pulado em silêncio
+- [ ] `rv_shock_exits_on` de BOVA11 para a janela de 20 confere com a contagem à mão de pregões a partir de 2026-10-26 no calendário do lake
+- [ ] percentis F17.5 reproduzidos por script independente (sem importar `b3o`) em PETR4/VALE3/BBAS3 com diferença ≤ 1e-9
+- [ ] F17.6 em VALE3/PETR4 para o Copom de 09/12: variância a termo recalculada à mão a partir dos dois vencimentos que cercam a data; evento sem par de vencimentos → `null` + `no_event_bracket`
+- [ ] calendário macro: `stale`/`next_event` pela sessão do lake (não pelo relógio), cobertura por tipo no `health`, `macro_refresh.py` só acrescenta data lida na fonte oficial (sondagem gravada); `stale = false` depende do IBGE publicar e do limiar (pendência 1 da F16) — não se marca por data digitada
+- [ ] `brief` responde em < 10 s e < 60 KB, com `as_of_session`/`model_version`, e substitui as 8 chamadas da leitura de 01/12 (mesmos números, conferidos campo a campo)
+- [ ] grep sem vocabulário preditivo nos campos, tools e verbetes novos; todo campo novo com verbete
+- [ ] revisão independente sem achado alto aberto
+
+---
+
 ## Fontes (medidas em 26/11/2026)
 
 | Fonte | Acesso | O que entrega | Restrição |

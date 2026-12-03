@@ -26,6 +26,8 @@ from b3o.api.serialize import (
     jsonable,
     parse_date,
     parse_offset,
+    parse_screen_fields,
+    parse_screen_include,
     parse_sections,
     request_error,
 )
@@ -55,8 +57,20 @@ def screen_payload(
     max_rows: int | None = None,
     offset: int = 0,
     include_stock: bool = False,
+    has_options: bool | None = None,
+    min_liquid_series: int = 0,
+    sort: str = "ticker",
+    fields: str | None = None,
+    include: str | None = None,
 ) -> dict[str, Any]:
     """Painel descritivo da sessão: resumo + uma página de linhas (alfabéticas).
+
+    F17.1: `has_options`/`min_liquid_series`/`sort` filtram e ordenam o universo
+    **antes** da paginação (`meta.total` = total filtrado; `summary` continua
+    do universo inteiro e ganha `summary.filter` só quando algum foi usado).
+    `fields` recorta colunas (`underlying`, `status`, `exclusion`, `flags`
+    sempre vêm). `include` só é **validado** aqui (`fronts`, `vol_clean`,
+    `skew_pct`, `changes`): os blocos entram nos pacotes F17.3–F17.8.
 
     `offset` pagina o universo inteiro (289 em 19/11) sem furar o teto de 60 do
     transporte: cada chamada devolve no máximo `limit` linhas e declara
@@ -69,7 +83,21 @@ def screen_payload(
     """
     limit = clamp_page_size(max_rows)
     start = max(0, int(offset))
+    wanted_fields = parse_screen_fields(fields)
+    parse_screen_include(include)
+    if isinstance(min_liquid_series, bool) or not isinstance(min_liquid_series, int):
+        raise request_error(
+            f"min_liquid_series inválido ({min_liquid_series!r})", "use um inteiro >= 0"
+        )
+    filtered = has_options is not None or min_liquid_series != 0 or sort != "ticker"
     bundle = service.screen_bundle(_as_date(date))
+    selected = (
+        service.screen_select(
+            bundle.rows, has_options=has_options, min_liquid_series=min_liquid_series, sort=sort
+        )
+        if filtered
+        else bundle.rows
+    )
     summary = aggregate(
         bundle.rows,
         session=bundle.session,
@@ -78,8 +106,10 @@ def screen_payload(
         earnings_coverage_start=bundle.earnings_coverage_start,
         coverage=bundle.coverage,
     )
-    page = bundle.rows[start:start + limit]
+    page = selected[start:start + limit]
     rows = [jsonable(row) for row in page]
+    if wanted_fields is not None:
+        rows = [{key: row[key] for key in row if key in wanted_fields} for row in rows]
     if include_stock:
         blocks = service.stock_blocks(bundle.session, [row.underlying for row in page])
         for row, source in zip(rows, page, strict=True):
@@ -111,18 +141,25 @@ def screen_payload(
         },
         "rows": rows,
     }
+    if filtered:
+        data["summary"]["filter"] = {
+            "has_options": has_options,
+            "min_liquid_series": min_liquid_series,
+            "sort": sort,
+            "matched": len(selected),
+        }
     payload = envelope(
         data,
         as_of_session=bundle.session,
         model_version=bundle.model_version,
         list_key="rows",
-        total=len(bundle.rows),
+        total=len(selected),
     )
     meta = payload.get("meta")
     if meta is not None:
         meta["offset"] = start
         next_offset = start + int(meta.get("returned", 0))
-        meta["next_offset"] = next_offset if next_offset < len(bundle.rows) else None
+        meta["next_offset"] = next_offset if next_offset < len(selected) else None
     return payload
 
 
@@ -557,6 +594,15 @@ def series_payload(
         "iv_fwd_sensitivity_pts": detail.iv_fwd_sensitivity_pts,
         "iv_site_pct": detail.iv_site_pct,
         "roundtrip_vol_pts": detail.roundtrip_vol_pts,
+        "volume_brl": detail.volume_brl,
+        "trades": detail.trades,
+        "trades_5d": detail.trades_5d,
+        "oi_qty": detail.oi_qty,
+        "oi_refdate": jsonable(detail.oi_refdate),
+        "oi_change_1d_qty": detail.oi_change_1d_qty,
+        "oi_change_5d_qty": detail.oi_change_5d_qty,
+        "ex_div_before_expiry": detail.ex_div_before_expiry,
+        "ex_div_amount_brl": detail.ex_div_amount_brl,
         "last": jsonable(detail.last),
         "history": history,
         "counts": {"history": len(detail.history)},

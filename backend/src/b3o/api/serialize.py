@@ -277,3 +277,48 @@ def parse_liquidity(value: str | None) -> str:
         )
     return normalized
 
+
+
+SCREEN_ALWAYS_FIELDS: tuple[str, ...] = ("underlying", "status", "exclusion", "flags")
+"""Colunas do `screen` que o recorte `fields` nunca remove (F17.1)."""
+
+SCREEN_INCLUDES: tuple[str, ...] = ("fronts", "vol_clean", "skew_pct", "changes")
+"""Blocos opcionais por linha do `screen` (`include=`; F17.3–F17.8)."""
+
+
+def parse_screen_fields(value: str | None) -> frozenset[str] | None:
+    """`fields` do `screen`: lista de colunas; `None` = todas.
+
+    Os nomes válidos são os campos de `ScreenRow`; os quatro de
+    `SCREEN_ALWAYS_FIELDS` entram sempre. Nome desconhecido → `bad_request`
+    com a lista válida.
+    """
+    if value is None or not str(value).strip():
+        return None
+    from dataclasses import fields as dataclass_fields
+
+    from b3o.query.service import ScreenRow
+
+    valid = tuple(item.name for item in dataclass_fields(ScreenRow))
+    wanted = {part.strip() for part in str(value).split(",") if part.strip()}
+    unknown = sorted(wanted - set(valid))
+    if unknown:
+        raise request_error(
+            f"campos desconhecidos em fields: {unknown}",
+            f"os campos válidos são {list(valid)}",
+        )
+    return frozenset(wanted | set(SCREEN_ALWAYS_FIELDS))
+
+
+def parse_screen_include(value: str | None) -> tuple[str, ...]:
+    """`include` do `screen`: lista de blocos; desconhecido → `bad_request`."""
+    if value is None or not str(value).strip():
+        return ()
+    wanted = tuple(part.strip() for part in str(value).split(",") if part.strip())
+    unknown = sorted(set(wanted) - set(SCREEN_INCLUDES))
+    if unknown:
+        raise request_error(
+            f"blocos desconhecidos em include: {unknown}",
+            f"os blocos válidos são {list(SCREEN_INCLUDES)}",
+        )
+    return wanted

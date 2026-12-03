@@ -58,6 +58,7 @@ from b3o.derive.cost import CostBreakdown, CostConfig, CostInput, round_trip_cos
 from b3o.derive.dist import implied_div_pv
 from b3o.derive.dividends import declared_ahead, dividend_ttm, projected
 from b3o.derive.iv_site import iv_site
+from b3o.derive.dividends import _published_on
 from b3o.derive.liquidity import DAYS_WINDOW, VOLUME_MIN_CENTS
 from b3o.derive.position import (
     aggregate_greeks,
@@ -82,7 +83,12 @@ from b3o.derive.vol_context import (
     rv_snapshot,
 )
 from b3o.fsutil import replace_file
-from b3o.ingest.corporate_actions import CASH_KINDS, read_corporate_actions
+from b3o.ingest.corporate_actions import (
+    CASH_KINDS,
+    PART_FILE as CORPORATE_ACTIONS_FILE,
+    TABLE_DIR as CORPORATE_ACTIONS_DIR,
+    read_corporate_actions,
+)
 from b3o.ingest.errors import SourceError, SourceFailure
 from b3o.ingest.parse import KEPT_MARKETS
 from b3o.journal import (
@@ -946,6 +952,15 @@ GAP_PRICE_FLOOR_BRL = 1.0
 """Piso do fechamento anterior para a marca `gap` (`2 ¢ → 3 ¢` é +50% e não é nada)."""
 
 
+SCREEN_SORTS = ("ticker", "n_liquid_series")
+"""Ordens neutras do `screen` (F17.1)."""
+
+DAYS_WINDOW_TRADES = 5
+"""Sessões da soma `trades_5d` (a janela da regra §6.9)."""
+
+TRADES_FIELD_CAP = 99_999
+"""O campo `trades` do COTAHIST tem 5 dígitos e trunca acima disso (AGENTS)."""
+
 @dataclass(frozen=True, slots=True)
 class ScreenRow:
     """Uma linha do painel descritivo (F2d = contrato onda-h §2).
@@ -1191,6 +1206,25 @@ class ChainRow:
     """IV no padrão dos sites, `F = S·e^(rT)` sem dividendo (F11.3, ADR-063); só referência."""
     roundtrip_vol_pts: float | None = None
     """Custo de ida e volta em pontos de vol: `spread_brl / vega_brl` (F15.13, §4.9)."""
+    volume_brl: float | None = None
+    """Financeiro da série na sessão (`raw.volume / 100`, FATCOT já aplicado); `None` + `no_trade` (F17.2)."""
+    trades: int | None = None
+    """Negócios da série na sessão; `99999` é teto do campo de 5 dígitos (`trades_truncated`)."""
+    trades_5d: int | None = None
+    """Soma de negócios nas 5 sessões do lake que terminam na sessão (0 é contagem real)."""
+    oi_qty: int | None = None
+    """Posição em aberto da sessão, **na unidade do ativo-objeto (ações)**; `None` + `oi_unavailable`."""
+    oi_refdate: date | None = None
+    """Data do OI usado (= sessão); `None` junto com `oi_qty`."""
+    oi_change_1d_qty: int | None = None
+    """`oi_qty` menos o da sessão anterior do lake; `None` + `oi_change_unavailable`."""
+    oi_change_5d_qty: int | None = None
+    """`oi_qty` menos o de 5 sessões antes; `None` + `oi_change_unavailable`."""
+    ex_div_before_expiry: bool | None = None
+    """Provento em dinheiro **já declarado** com data ex até o vencimento (sem look-ahead);
+    `None` + `corporate_actions_unavailable` sem a tabela."""
+    ex_div_amount_brl: float | None = None
+    """Soma bruta (JCP bruto) desses proventos; `None` quando `ex_div_before_expiry` não é `true`."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -1448,6 +1482,25 @@ class SeriesDetail:
     """IV no padrão dos sites na última linha da série (F11.3, ADR-063)."""
     roundtrip_vol_pts: float | None = None
     """Custo de ida e volta em pontos de vol na última linha (F15.13, §4.9)."""
+    volume_brl: float | None = None
+    """Financeiro da série na sessão (`raw.volume / 100`, FATCOT já aplicado); `None` + `no_trade` (F17.2)."""
+    trades: int | None = None
+    """Negócios da série na sessão; `99999` é teto do campo de 5 dígitos (`trades_truncated`)."""
+    trades_5d: int | None = None
+    """Soma de negócios nas 5 sessões do lake que terminam na sessão (0 é contagem real)."""
+    oi_qty: int | None = None
+    """Posição em aberto da sessão, **na unidade do ativo-objeto (ações)**; `None` + `oi_unavailable`."""
+    oi_refdate: date | None = None
+    """Data do OI usado (= sessão); `None` junto com `oi_qty`."""
+    oi_change_1d_qty: int | None = None
+    """`oi_qty` menos o da sessão anterior do lake; `None` + `oi_change_unavailable`."""
+    oi_change_5d_qty: int | None = None
+    """`oi_qty` menos o de 5 sessões antes; `None` + `oi_change_unavailable`."""
+    ex_div_before_expiry: bool | None = None
+    """Provento em dinheiro **já declarado** com data ex até o vencimento (sem look-ahead);
+    `None` + `corporate_actions_unavailable` sem a tabela."""
+    ex_div_amount_brl: float | None = None
+    """Soma bruta (JCP bruto) desses proventos; `None` quando `ex_div_before_expiry` não é `true`."""
 
 
 ALL_CONTEXT_SECTIONS: tuple[str, ...] = (
@@ -2355,6 +2408,55 @@ class QueryService:
             return list(rows)
         return list(rows[: max(0, int(max_rows))])
 
+    @staticmethod
+    def screen_select(
+        rows: Sequence[ScreenRow],
+        has_options: bool | None = None,
+        min_liquid_series: int = 0,
+        sort: str = "ticker",
+    ) -> list[ScreenRow]:
+        """Filtro e ordem **neutros** do painel (F17.1) — antes da paginação.
+
+        `has_options`: `True` = `n_expiries > 0`; `False` = `n_expiries == 0`;
+        `None` = todas. `min_liquid_series`: `n_liquid_series >=` valor. `sort`:
+        `ticker` (a ordem do universo) ou `n_liquid_series` (desc, depois
+        `n_expiries` desc, `n_series` desc, `underlying` asc — a ordem do bloco
+        de liquidez do F5-E). Não existe ordem por IV/VRP/percentil (ADR-024).
+        """
+        if sort not in SCREEN_SORTS:
+            raise SourceFailure(
+                SourceError(
+                    code="bad_request",
+                    message=f"sort inválido ({sort!r})",
+                    hint=f"use um de {list(SCREEN_SORTS)} (ordenar por IV/VRP não existe — ADR-024)",
+                )
+            )
+        if min_liquid_series < 0:
+            raise SourceFailure(
+                SourceError(
+                    code="bad_request",
+                    message=f"min_liquid_series inválido ({min_liquid_series})",
+                    hint="use um inteiro >= 0",
+                )
+            )
+        selected = list(rows)
+        if has_options is True:
+            selected = [row for row in selected if row.n_expiries > 0]
+        elif has_options is False:
+            selected = [row for row in selected if row.n_expiries == 0]
+        if min_liquid_series > 0:
+            selected = [row for row in selected if row.n_liquid_series >= min_liquid_series]
+        if sort == "n_liquid_series":
+            selected.sort(
+                key=lambda row: (
+                    -row.n_liquid_series,
+                    -row.n_expiries,
+                    -row.n_series,
+                    row.underlying,
+                )
+            )
+        return selected
+
     def screen_bundle(self, date: date | None = None) -> ScreenBundle:
         """Mesma computação de `screen`, com a sessão e os papéis fora do universo.
 
@@ -2796,6 +2898,7 @@ class QueryService:
             spot_brl = self._spot_brl(paper, session)
             curve = _dedup_curve(self.rates_curve(session))
             shown = [_with_iv_site(row, spot_brl, curve) for row in shown]
+            shown = self._with_flow(shown, paper, session)
         return ChainResult(
             ticker=paper,
             as_of_session=session,
@@ -3015,6 +3118,9 @@ class QueryService:
             # §4.9: `spread`/`vega` ausente deixa o campo `null` COM a flag — o
             # silêncio do `None` não é resposta.
             flags.append("roundtrip_unavailable")
+        flow = dict(self._flow_fields([code], session)[code])
+        div = self._ex_div_by_maturity(paper, session, [maturity])[maturity]
+        flags = [*flags, *flow.pop("flags"), *div["flags"]]  # type: ignore[misc]
         return SeriesDetail(
             underlying=paper,
             ticker=code,
@@ -3036,6 +3142,9 @@ class QueryService:
             iv_fwd_sensitivity_pts=sens,
             iv_site_pct=site_pct,
             roundtrip_vol_pts=roundtrip,
+            ex_div_before_expiry=div["ex_div_before_expiry"],  # type: ignore[arg-type]
+            ex_div_amount_brl=div["ex_div_amount_brl"],  # type: ignore[arg-type]
+            **flow,  # type: ignore[arg-type]
         )
 
     def context(
@@ -5205,6 +5314,164 @@ class QueryService:
                 ),
             )
         )
+
+    def _with_flow(
+        self, rows: list[ChainRow], paper: str | None, session: date
+    ) -> list[ChainRow]:
+        """Acrescenta aos `rows` os campos de fluxo e provento (F17.2), em lote."""
+        flow = self._flow_fields([row.ticker for row in rows], session)
+        divs = self._ex_div_by_maturity(paper, session, {row.maturity for row in rows})
+        enriched: list[ChainRow] = []
+        for row in rows:
+            fields = dict(flow[row.ticker])
+            div = divs[row.maturity]
+            extra = [*fields.pop("flags"), *div["flags"]]  # type: ignore[misc]
+            enriched.append(
+                replace(
+                    row,
+                    flags=[*row.flags, *extra],
+                    ex_div_before_expiry=div["ex_div_before_expiry"],  # type: ignore[arg-type]
+                    ex_div_amount_brl=div["ex_div_amount_brl"],  # type: ignore[arg-type]
+                    **fields,  # type: ignore[arg-type]
+                )
+            )
+        return enriched
+
+    # ------------------ fluxo por série e provento (F17.2) ------------------ #
+
+    def _flow_fields(self, tickers: Sequence[str], session: date) -> dict[str, dict[str, object]]:
+        """Campos de fluxo da F17.2 por ticker de opção, **em lote** (contrato F17 §2).
+
+        Uma consulta de raw para a janela de 5 sessões do lake que terminam na
+        sessão (a linha de maior `volume` por `(ticker, refdate)`, como
+        `option_trades_on`) e **uma** de OI para as até três datas necessárias.
+        `volume_brl = volume / 100` (FATCOT já aplicado, centavos). OI só da
+        **própria** sessão (decisão do dono na F16): outra data não substitui.
+        Devolve `{ticker: {campo: valor, "flags": [...]}}` com todas as chaves.
+        """
+        wanted = sorted({str(ticker) for ticker in tickers})
+        if not wanted:
+            return {}
+        lake = [day for day in self.lake_calendar() if day <= session]
+        window = lake[-DAYS_WINDOW_TRADES:]
+        paths = [
+            path
+            for year in sorted({day.year for day in window} or {session.year})
+            for path in self._partitions(year)
+        ]
+        by_day: dict[str, dict[date, tuple[int, int]]] = {}
+        if paths and window:
+            for ticker, day, trades, volume in self._fetch_named(
+                "SELECT ticker, refdate, trades, volume FROM ("
+                "  SELECT ticker, refdate, trades, volume,"
+                "         row_number() OVER (PARTITION BY ticker, refdate"
+                "           ORDER BY volume DESC) AS rn"
+                "  FROM read_parquet($raw)"
+                "  WHERE tpmerc IN ('070', '080')"
+                "    AND ticker IN (SELECT unnest($tickers::VARCHAR[]))"
+                "    AND refdate IN (SELECT unnest($days::DATE[]))"
+                ") WHERE rn = 1",
+                {
+                    "raw": [str(path) for path in paths],
+                    "tickers": wanted,
+                    "days": window,
+                },
+            ):
+                by_day.setdefault(str(ticker), {})[day] = (int(trades), int(volume))
+
+        before_1d = lake[-2] if len(lake) >= 2 else None
+        before_5d = lake[-6] if len(lake) >= 6 else None
+        oi_dates = [day for day in (session, before_1d, before_5d) if day is not None]
+        oi = self.open_interest_totals(oi_dates)
+
+        result: dict[str, dict[str, object]] = {}
+        for ticker in wanted:
+            days = by_day.get(ticker, {})
+            flags: list[str] = []
+            today = days.get(session)
+            volume_brl: float | None = None
+            trades: int | None = None
+            if today is None:
+                flags.append("no_trade")
+            else:
+                trades, volume = today
+                volume_brl = volume / 100.0
+                if trades >= TRADES_FIELD_CAP:
+                    flags.append("trades_truncated")
+            oi_now = oi.get(session, {}).get(ticker)
+            oi_refdate: date | None = None
+            change_1d: int | None = None
+            change_5d: int | None = None
+            if oi_now is None:
+                flags.append("oi_unavailable")
+                flags.append("oi_change_unavailable")
+            else:
+                oi_refdate = session
+                prev_1d = None if before_1d is None else oi.get(before_1d, {}).get(ticker)
+                prev_5d = None if before_5d is None else oi.get(before_5d, {}).get(ticker)
+                change_1d = None if prev_1d is None else oi_now - prev_1d
+                change_5d = None if prev_5d is None else oi_now - prev_5d
+                if change_1d is None or change_5d is None:
+                    flags.append("oi_change_unavailable")
+            result[ticker] = {
+                "volume_brl": volume_brl,
+                "trades": trades,
+                "trades_5d": sum(item[0] for item in days.values()),
+                "oi_qty": oi_now,
+                "oi_refdate": oi_refdate,
+                "oi_change_1d_qty": change_1d,
+                "oi_change_5d_qty": change_5d,
+                "flags": flags,
+            }
+        return result
+
+    def _ex_div_by_maturity(
+        self, paper: str | None, session: date, maturities: Iterable[date]
+    ) -> dict[date, dict[str, object]]:
+        """`{vencimento: {ex_div_before_expiry, ex_div_amount_brl, flags}}` do papel.
+
+        Provento em dinheiro (`CASH_KINDS`) **declarado** com `sessão < ex_date <=
+        vencimento` e `published_on <= sessão` (`_published_on`; sem as duas datas
+        a publicação é tratada como a própria data ex, que cai depois da sessão —
+        sem look-ahead). Soma o valor **bruto** (JCP bruto — AGENTS). Tabela
+        `corporate_actions` inexistente → `None` + `corporate_actions_unavailable`
+        (a ausência de evento é `false`, não indisponibilidade). Papel não
+        resolvido → `None` sem flag própria (quem chama já levanta
+        `underlying_unresolved`).
+        """
+        wanted = sorted(set(maturities))
+        if paper is None:
+            unresolved: dict[str, object] = {
+                "ex_div_before_expiry": None, "ex_div_amount_brl": None, "flags": []
+            }
+            return {maturity: dict(unresolved) for maturity in wanted}
+        table = Path(self.data_dir) / CORPORATE_ACTIONS_DIR / CORPORATE_ACTIONS_FILE
+        if not table.is_file():
+            unavailable: dict[str, object] = {
+                "ex_div_before_expiry": None,
+                "ex_div_amount_brl": None,
+                "flags": ["corporate_actions_unavailable"],
+            }
+            return {maturity: dict(unavailable) for maturity in wanted}
+        events = [
+            (action.ex_date, float(action.amount_brl))
+            for action in read_corporate_actions(self.data_dir)
+            if action.ticker == paper
+            and action.kind in CASH_KINDS
+            and action.ex_date is not None
+            and action.amount_brl is not None
+            and action.ex_date > session
+            and (_published_on(action) or action.ex_date) <= session
+        ]
+        result: dict[date, dict[str, object]] = {}
+        for maturity in wanted:
+            amounts = [value for ex_date, value in events if ex_date <= maturity]
+            result[maturity] = {
+                "ex_div_before_expiry": bool(amounts),
+                "ex_div_amount_brl": sum(amounts) if amounts else None,
+                "flags": [],
+            }
+        return result
 
     def _chain_rows(self, ticker: str, session: date) -> list[ChainRow]:
         """Séries do papel na sessão: `metrics_series` + book/fechamento do raw.

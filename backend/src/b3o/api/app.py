@@ -301,8 +301,18 @@ def create_app() -> FastAPI:
         max_rows: int = DEFAULT_MAX_ROWS,
         offset: int = 0,
         include_stock: bool = False,
+        has_options: bool | None = None,
+        min_liquid_series: int = 0,
+        sort: str = "ticker",
+        fields: str | None = None,
+        include: str | None = None,
     ) -> dict[str, Any]:
         """Painel descritivo da sessão (resumo + uma página alfabética via `offset`).
+
+        F17.1: `has_options`, `min_liquid_series` e `sort` (`ticker` |
+        `n_liquid_series`) filtram/ordenam antes da paginação; `fields` recorta
+        colunas; `include` pede blocos opcionais (validado; blocos chegam nos
+        pacotes seguintes).
 
         `include_stock=true` acrescenta o bloco `stock` (recorte de
         `metrics_stock`) a cada linha da página; sem ele a resposta é a de antes.
@@ -313,6 +323,11 @@ def create_app() -> FastAPI:
             max_rows=max_rows,
             offset=offset,
             include_stock=include_stock,
+            has_options=has_options,
+            min_liquid_series=min_liquid_series,
+            sort=sort,
+            fields=fields,
+            include=include,
         )
 
     @app.get("/api/tickers")

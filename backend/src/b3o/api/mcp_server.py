@@ -140,12 +140,21 @@ def screen(
     max_rows: int = DEFAULT_MAX_ROWS,
     offset: int = 0,
     include_stock: bool = False,
+    has_options: bool | None = None,
+    min_liquid_series: int = 0,
+    sort: str = "ticker",
+    fields: str | None = None,
+    include: str | None = None,
 ) -> dict[str, Any]:
     """Painel descritivo do universo líquido na sessão (`date` ISO, default última).
 
     `offset` pagina o universo inteiro; `meta.next_offset` é `null` na última
     página (mesmo contrato de `GET /api/screen`). `include_stock=true` põe o
-    bloco `stock` em cada linha da página.
+    bloco `stock` em cada linha da página. F17.1: `has_options`,
+    `min_liquid_series` e `sort` (`ticker` | `n_liquid_series`) filtram e
+    ordenam antes da paginação (`meta.total` = total filtrado); `fields`
+    recorta colunas; `include` aceita `fronts`, `vol_clean`, `skew_pct`,
+    `changes`.
     """
     return _safe(
         lambda: payloads.screen_payload(
@@ -154,6 +163,11 @@ def screen(
             max_rows=max_rows,
             offset=offset,
             include_stock=include_stock,
+            has_options=has_options,
+            min_liquid_series=min_liquid_series,
+            sort=sort,
+            fields=fields,
+            include=include,
         )
     )
 

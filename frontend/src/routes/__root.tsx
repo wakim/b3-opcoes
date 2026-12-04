@@ -28,6 +28,8 @@ export const Route = createRootRoute({
 
 const NAV = [
   { to: '/', label: 'Hoje' },
+  { to: '/funil', label: 'Funil' },
+  { to: '/filtros', label: 'Filtros' },
   { to: '/carteira', label: 'Carteira' },
   { to: '/diario', label: 'Diário' },
   { to: '/aprender', label: 'Aprender' },
@@ -91,7 +93,7 @@ function AppShell() {
         <Outlet />
       </main>
       <nav
-        className="fixed inset-x-0 bottom-0 z-10 grid grid-cols-[repeat(4,1fr)] border-t border-border bg-card"
+        className="fixed inset-x-0 bottom-0 z-10 grid grid-cols-[repeat(6,1fr)] border-t border-border bg-card"
         aria-label={navigationLabel}
       >
         {NAV.map((item) => (

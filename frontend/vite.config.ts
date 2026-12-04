@@ -97,6 +97,12 @@ export default defineConfig({
             handler: 'NetworkOnly',
           },
           {
+            // F19: um GET cacheado não pode esconder um filtro recém-gravado
+            // (`POST /api/filters`) nem servir acertos/histórico velhos.
+            urlPattern: /\/api\/filters(?:[/?]|$)/,
+            handler: 'NetworkOnly',
+          },
+          {
             urlPattern: /\/api\//,
             handler: 'NetworkFirst',
             options: {

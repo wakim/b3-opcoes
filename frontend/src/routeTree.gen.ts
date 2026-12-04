@@ -13,6 +13,8 @@ import { Route as IndexRouteImport } from './routes/index'
 import { Route as AprenderRouteImport } from './routes/aprender'
 import { Route as CarteiraRouteImport } from './routes/carteira'
 import { Route as DiarioRouteImport } from './routes/diario'
+import { Route as FiltrosRouteImport } from './routes/filtros'
+import { Route as FunilRouteImport } from './routes/funil'
 import { Route as CarteiraPositionIdRouteImport } from './routes/carteira_.$positionId'
 import { Route as TTickerRouteImport } from './routes/t.$ticker'
 import { Route as STickerMaturityRouteImport } from './routes/s.$ticker.$maturity'
@@ -37,6 +39,16 @@ const DiarioRoute = DiarioRouteImport.update({
   path: '/diario',
   getParentRoute: () => rootRouteImport,
 } as any)
+const FiltrosRoute = FiltrosRouteImport.update({
+  id: '/filtros',
+  path: '/filtros',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const FunilRoute = FunilRouteImport.update({
+  id: '/funil',
+  path: '/funil',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const CarteiraPositionIdRoute = CarteiraPositionIdRouteImport.update({
   id: '/carteira_/$positionId',
   path: '/carteira/$positionId',
@@ -58,6 +70,8 @@ export interface FileRoutesByFullPath {
   '/aprender': typeof AprenderRoute
   '/carteira': typeof CarteiraRoute
   '/diario': typeof DiarioRoute
+  '/filtros': typeof FiltrosRoute
+  '/funil': typeof FunilRoute
   '/carteira/$positionId': typeof CarteiraPositionIdRoute
   '/t/$ticker': typeof TTickerRoute
   '/s/$ticker/$maturity': typeof STickerMaturityRoute
@@ -67,6 +81,8 @@ export interface FileRoutesByTo {
   '/aprender': typeof AprenderRoute
   '/carteira': typeof CarteiraRoute
   '/diario': typeof DiarioRoute
+  '/filtros': typeof FiltrosRoute
+  '/funil': typeof FunilRoute
   '/carteira/$positionId': typeof CarteiraPositionIdRoute
   '/t/$ticker': typeof TTickerRoute
   '/s/$ticker/$maturity': typeof STickerMaturityRoute
@@ -77,6 +93,8 @@ export interface FileRoutesById {
   '/aprender': typeof AprenderRoute
   '/carteira': typeof CarteiraRoute
   '/diario': typeof DiarioRoute
+  '/filtros': typeof FiltrosRoute
+  '/funil': typeof FunilRoute
   '/carteira_/$positionId': typeof CarteiraPositionIdRoute
   '/t/$ticker': typeof TTickerRoute
   '/s/$ticker/$maturity': typeof STickerMaturityRoute
@@ -88,6 +106,8 @@ export interface FileRouteTypes {
     | '/aprender'
     | '/carteira'
     | '/diario'
+    | '/filtros'
+    | '/funil'
     | '/carteira/$positionId'
     | '/t/$ticker'
     | '/s/$ticker/$maturity'
@@ -97,6 +117,8 @@ export interface FileRouteTypes {
     | '/aprender'
     | '/carteira'
     | '/diario'
+    | '/filtros'
+    | '/funil'
     | '/carteira/$positionId'
     | '/t/$ticker'
     | '/s/$ticker/$maturity'
@@ -106,6 +128,8 @@ export interface FileRouteTypes {
     | '/aprender'
     | '/carteira'
     | '/diario'
+    | '/filtros'
+    | '/funil'
     | '/carteira_/$positionId'
     | '/t/$ticker'
     | '/s/$ticker/$maturity'
@@ -116,6 +140,8 @@ export interface RootRouteChildren {
   AprenderRoute: typeof AprenderRoute
   CarteiraRoute: typeof CarteiraRoute
   DiarioRoute: typeof DiarioRoute
+  FiltrosRoute: typeof FiltrosRoute
+  FunilRoute: typeof FunilRoute
   CarteiraPositionIdRoute: typeof CarteiraPositionIdRoute
   TTickerRoute: typeof TTickerRoute
   STickerMaturityRoute: typeof STickerMaturityRoute
@@ -151,6 +177,20 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof DiarioRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/filtros': {
+      id: '/filtros'
+      path: '/filtros'
+      fullPath: '/filtros'
+      preLoaderRoute: typeof FiltrosRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/funil': {
+      id: '/funil'
+      path: '/funil'
+      fullPath: '/funil'
+      preLoaderRoute: typeof FunilRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/carteira_/$positionId': {
       id: '/carteira_/$positionId'
       path: '/carteira/$positionId'
@@ -180,6 +220,8 @@ const rootRouteChildren: RootRouteChildren = {
   AprenderRoute: AprenderRoute,
   CarteiraRoute: CarteiraRoute,
   DiarioRoute: DiarioRoute,
+  FiltrosRoute: FiltrosRoute,
+  FunilRoute: FunilRoute,
   CarteiraPositionIdRoute: CarteiraPositionIdRoute,
   TTickerRoute: TTickerRoute,
   STickerMaturityRoute: STickerMaturityRoute,

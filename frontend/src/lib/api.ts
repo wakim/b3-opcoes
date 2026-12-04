@@ -560,6 +560,222 @@ export interface EntrySheetData {
   notes: string[]
 }
 
+/** Parâmetros da ficha (§3.1 do contrato f19): filtram **antes** da paginação. */
+export interface EntrySheetParams {
+  tickers?: string
+  side?: 'C' | 'P' | ''
+  direction?: 'bought' | 'sold'
+  du_min?: string
+  du_max?: string
+  delta_min?: string
+  delta_max?: string
+  max_breakeven_sigma?: string
+  max_theta_pct?: string
+  tier?: 'A' | 'B' | 'C'
+  sort?: string
+  order?: 'asc' | 'desc' | ''
+}
+
+/** Uma página da ficha (o teto de 60 KB pode devolver menos que `max_rows`). */
+export function fetchEntrySheets(
+  params: EntrySheetParams,
+  offset = 0,
+  signal?: AbortSignal,
+): Promise<Envelope<EntrySheetData>> {
+  const query = new URLSearchParams()
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== '') query.set(key, String(value))
+  }
+  query.set('max_rows', String(60))
+  query.set('offset', String(offset))
+  return apiGet<EntrySheetData>(`/api/entry-sheets?${query.toString()}`, signal)
+}
+
+// ---------------------------------------------------------------------------
+// F19 — filtros salvos, acertos e histórico condicional (contrato f19 §3.2–§3.3)
+// ---------------------------------------------------------------------------
+
+export type FilterOperator = '<' | '<=' | '>' | '>=' | '=' | 'between' | 'in'
+export type FilterValue = number | string | Array<number | string>
+
+export interface FilterCondition {
+  field: string
+  op: FilterOperator
+  value: FilterValue
+}
+
+/** Versão salva (append-only): editar é gravar versão nova, nunca `UPDATE`. */
+export interface FilterView {
+  id: string
+  name: string
+  version: number
+  definition: FilterCondition[]
+  level: 'underlying' | 'series' | string
+  created_at: string
+  /** Sempre `null` hoje: não existe arquivamento (ADR-107). */
+  archived_at: string | null
+  /** `true` na última versão do nome; versões antigas continuam avaliando. */
+  active: boolean
+}
+
+export interface FiltersData {
+  filters: FilterView[]
+}
+
+export function fetchFilters(
+  options: { history?: boolean; signal?: AbortSignal } = {},
+): Promise<Envelope<FiltersData>> {
+  const query = new URLSearchParams({ max_rows: '60', offset: '0' })
+  if (options.history) query.set('history', 'true')
+  return apiGet<FiltersData>(`/api/filters?${query.toString()}`, options.signal)
+}
+
+/** Linha de acerto: `screen` (papel) ou ficha (série) + valores das condições. */
+export interface FilterMatchRow {
+  underlying: string
+  ticker?: string
+  maturity?: string
+  side?: string
+  status?: string
+  spot_brl?: number | null
+  iv_atm_30d?: number | null
+  n_liquid_series?: number
+  n_expiries?: number
+  entry_price_brl?: number | null
+  delta?: number | null
+  filter_values?: Record<string, number | string | null>
+  [key: string]: unknown
+}
+
+export interface FilterMatchesData {
+  filter: FilterView
+  level: string
+  rows: FilterMatchRow[]
+  /** Denominador da sessão (`papers_evaluated`/`series_evaluated`) e acertos. */
+  counts: Record<string, number>
+  notes: string[]
+  flags: string[]
+}
+
+export function fetchFilterMatches(
+  filterId: string,
+  options: { offset?: number; maxRows?: number; signal?: AbortSignal } = {},
+): Promise<Envelope<FilterMatchesData>> {
+  const query = new URLSearchParams({
+    max_rows: String(options.maxRows ?? 60),
+    offset: String(options.offset ?? 0),
+  })
+  return apiGet<FilterMatchesData>(
+    `/api/filters/${encodeURIComponent(filterId)}/matches?${query.toString()}`,
+    options.signal,
+  )
+}
+
+export interface FilterPnlDistribution {
+  median: number | null
+  p25: number | null
+  p75: number | null
+  min: number | null
+  max: number | null
+}
+
+export interface FilterHistoryStructureStats {
+  n: number
+  n_candidates: number
+  n_pct: number
+  n_void: number
+  n_below_min: boolean
+  n_mark_stale: number
+  n_shock_window: number
+  pnl_brl: FilterPnlDistribution | null
+  pnl_pct_gross: FilterPnlDistribution | null
+  /** Trilhas sem saída válida, por motivo. */
+  void: Record<string, number> | null
+}
+
+export interface FilterHistoryBlock {
+  call_atm_30du: FilterHistoryStructureStats
+  put_atm_30du: FilterHistoryStructureStats
+  stock: FilterHistoryStructureStats
+}
+
+export interface FilterHistorySample {
+  label: string
+  role: 'desenvolvimento' | 'fora_da_amostra' | string
+  start: string
+  end: string
+  sessions: number
+  papers_eligible: number
+  papers_hit: number
+  entries_base: number
+  entries_conditional: number
+}
+
+export interface FilterHistoryStructure {
+  id: string
+  kind: string
+  side: string
+  option_side: string | null
+  qty: number
+  basis: string
+}
+
+/** `GET /api/filters/{id}/history`: só o arquivo gravado por `b3o filter-history`. */
+export interface FilterHistoryData {
+  as_of_session: string
+  data_through_session: string
+  model_version: number
+  stock_version: number
+  strategy_version: number
+  schema_version: number
+  kind: string
+  filter: {
+    id: string
+    nome: string
+    versao: number
+    level: string
+    definition: FilterCondition[]
+    definition_sha256: string
+  }
+  prereg: {
+    path: string
+    sha256: string
+    commit: string
+    committed_at: string
+  }
+  samples: FilterHistorySample[]
+  results: Record<
+    string,
+    {
+      conditional: FilterHistoryBlock
+      base_incondicional: FilterHistoryBlock
+      base_mesmos_papeis: FilterHistoryBlock
+    }
+  >
+  counts: Record<string, Record<string, number>>
+  structures: FilterHistoryStructure[]
+  checks: Record<string, unknown>
+  audit: { trails_path: string; trails_rows: number; trails_sha256: string }
+  notes: string[]
+}
+
+export function fetchFilterHistory(
+  filterId: string,
+  signal?: AbortSignal,
+): Promise<Envelope<FilterHistoryData>> {
+  return apiGet<FilterHistoryData>(
+    `/api/filters/${encodeURIComponent(filterId)}/history`,
+    signal,
+  )
+}
+
+/** Grava versão nova de um filtro (POST /api/filters); nunca edita a anterior. */
+export function saveFilter(
+  body: { name: string; definition: FilterCondition[] },
+): Promise<Envelope<{ filter: FilterView }>> {
+  return apiWrite<{ filter: FilterView }>('/api/filters', body)
+}
+
 export interface SeriesPoint {
   date: string
   close_brl: number | null
@@ -1424,9 +1640,34 @@ export interface BriefAgendaItem {
   tickers: string[] | null
 }
 
+/** F19.6 — acerto de filtro gravado na sessão pelo `prepare-watch` (append-only). */
+export interface BriefFilterRow {
+  filter_id: string
+  name: string | null
+  version: number
+  level: string | null
+  /** `false` = versão superada do nome (continua avaliando e pode ter acerto). */
+  active: boolean
+  matched: number
+  subjects: string[]
+  new_since_previous: number
+  new_subjects: string[]
+  truncated: boolean
+}
+
+export interface BriefFilters {
+  session: string
+  previous_session: string | null
+  evaluated_session: string | null
+  rows: BriefFilterRow[]
+  /** `filters_not_evaluated` / `filters_unavailable`. */
+  flags: string[]
+}
+
 export interface Brief {
   health: BriefHealth
   positions: BriefPositions
+  filters?: BriefFilters
   liquid: { order: string; rows: BriefLiquidRow[] }
   agenda: { horizon_sessions: number; until: string; items: BriefAgendaItem[] }
   /** Texto fixo por flag; nunca opinião. */

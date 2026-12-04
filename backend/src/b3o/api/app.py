@@ -96,6 +96,7 @@ _API_HINT = (
     "/api/t/{ticker}, /api/t/{ticker}/chain, /api/t/{ticker}/events, /api/liquid, "
     "/api/positions, /api/positions/{id}, /api/journal, /api/journal/calibration, "
     "/api/journal/{id}, /api/filters, /api/filters/{id}/matches, "
+    "/api/filters/{id}/history, /api/entry-sheets, "
     "/api/s/{ticker}/{maturity} e POST /api/structure"
 )
 
@@ -530,6 +531,21 @@ def create_app() -> FastAPI:
             direction=direction,
             max_rows=max_rows,
             offset=offset,
+        )
+
+    @app.get("/api/filters/{filter_id}/history")
+    def api_filter_history(
+        filter_id: str,
+        prereg_sha256: str | None = None,
+    ) -> dict[str, Any]:
+        """Histórico condicional **gravado** do filtro (F19.9, F19.14).
+
+        Só lê `data/out/filter-history-<id>-<sha>.json`; não roda o comando,
+        não lê o lake e não recalcula nada — a mesma função da tool
+        `filter_history`. Sem arquivo gravado: `filter_history_missing`.
+        """
+        return payloads.filter_history_payload(
+            _service(), filter_id, prereg_sha256=prereg_sha256
         )
 
     @app.get("/api/journal")

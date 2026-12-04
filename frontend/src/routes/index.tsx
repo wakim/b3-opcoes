@@ -10,6 +10,7 @@ import { GlossaryMetric, Metric, MetricGrid } from '../components/Metric'
 import { MetricModal } from '../components/MetricModal'
 import { TickerSearch } from '../components/TickerSearch'
 import { LiquidityPanel } from '../components/LiquidityPanel'
+import { FilterBlock } from '../components/FilterBlock'
 import { InfoTip } from '../components/InfoTip'
 import { ScreenTable } from '../components/ScreenTable'
 import { Button } from '../components/ui/button'
@@ -176,6 +177,8 @@ function Hoje() {
       )}
 
       <LiquidityPanel rows={rows} />
+
+      <FilterBlock />
 
       <section className="min-w-0 max-w-full">
         <h2 className="mb-[8px] mt-[24px] text-[calc(13px*var(--font-scale))] font-medium lg:text-block-title lg:leading-title">

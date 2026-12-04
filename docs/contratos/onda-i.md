@@ -102,9 +102,10 @@ UnderlyingDetail(as_of_session, model_version, ticker, in_universe,
   nota.
 - `TermRow(maturity, t, iv_atm, atm_strike_brl, atm_ticker, atm_side, forward_brl,
   forward_method, exp_move_1s, n_strikes, n_liquid_strikes)`:
-  - `iv_atm` = IV da série com `|Δ|` mais próximo de 0,5 naquele vencimento (seleção sobre o
-    que está gravado; não recalcula IV);
-  - `atm_ticker`/`atm_side` = código e lado dessa mesma série; `null` quando não há ATM.
+  - `iv_atm` = IV ATM do vencimento de `derive/atm.py` (variância total linear em ln(K/F) até
+    o dinheiro, ADR-114); não é a IV da série de `|Δ|` ≈ 0,5 (como era até 04/12/2026);
+  - `atm_ticker`/`atm_side` = código e lado da série de referência de `|Δ|` mais próximo de
+    0,5, só identificação (a IV não sai dela); `null` quando não há ATM.
     Não são inferidos pelo strike nem pela série líquida da `chain`;
   - `forward_brl` = paridade put-call **reconstruída dos mids gravados** com
     `derive.forward.forward_by_parity` (mesma função pura do pipeline; `method` diz

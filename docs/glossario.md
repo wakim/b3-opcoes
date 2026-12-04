@@ -120,15 +120,15 @@ O gráfico "Fechamento do papel" mostra esse número pregão a pregão. Desdobra
 
 **No painel** — `IV ATM 30d 28,4` é comparável com a de ontem, com a de outro papel e com a sua própria média de 12 meses.
 
-**Na estrutura a termo (F3)** — cada vencimento mostra um `iv_atm` **selecionado** na série com `|Δ|` mais próximo de 0,5 do que está gravado (as puts têm Δ negativo; o `side` diz o sinal). É leitura para olhar o formato da curva, não substitui o ATM 30d oficial, que é interpolado em variância total e mora em `metrics_underlying`.
+**Na estrutura a termo (F3)** — cada vencimento mostra o `iv_atm` calculado pela mesma regra desta IV (variância total interpolada em ln(K/F) até o dinheiro, `derive/atm.py`; ADR-114), não a IV de uma série escolhida por `|Δ|`. A IV ATM 30d é essa curva levada a 30/252 entre os dois vencimentos em volta e mora em `metrics_underlying`. Veja **Estrutura a termo**.
 
 ## IV ATM 30 dias corridos (comparação)
 
 **O que é** — a IV no dinheiro levada a **30 dias corridos**, o prazo que o OBM usa ("VI no dinheiro, 30 dias"). É uma **referência de comparação**: a IV do painel segue sendo a **IV ATM 30d** (30 pregões, ~42 corridos); este número nunca é gravado nem entra em rank, VRP ou estrutura.
 
-**Como é calculada** — na leitura, a partir do `iv_atm` de cada vencimento da estrutura a termo (os mesmos pontos da tabela). Tempo em dias corridos ÷ 365: `τ = (vencimento − sessão)/365`. A variância total `IV²·τ` é interpolada em linha reta em `τ` entre o último vencimento com 30 corridos ou menos e o primeiro além deles; a IV é `√(variância / (30/365))`. O vencimento do próprio dia e os sem IV ficam de fora.
+**Como é calculada** — na leitura, a partir da IV ATM por vencimento de `derive/atm.py` (os mesmos pontos da tabela do termo). Tempo em dias corridos ÷ 365: `τ = (vencimento − sessão)/365`. A variância total `IV²·τ` é interpolada em linha reta em `τ` entre o último vencimento com 30 corridos ou menos e o primeiro além deles; a IV é `√(variância / (30/365))`. O vencimento do próprio dia e os sem IV ficam de fora.
 
-**Por que difere da 30d do painel** — a do painel é interpolada em **pregões** (30/252, ~42 corridos). Com a curva inclinada (prazo mais longo com IV maior ou menor), prazos diferentes dão números diferentes; a diferença some quando a curva é plana. Medido em 27/11/2026 contra o OBM (modelo 7), diferença da 30d do painel → da 30 corridos: PETR4 −1,46 → −0,24 ponto, VALE3 −1,31 → −0,40, ITUB4 −0,85 → −0,43, BOVA11 −0,77 → +0,20.
+**Por que difere da 30d do painel** — a diferença para a 30d do painel é só o prazo (30 corridos × 30 pregões): como as duas leem a **mesma** ATM por vencimento, com a curva plana os dois números coincidem. Antes de 04/12/2026 o termo publicava a IV da série de |Δ|≈0,5 e a diferença podia chegar a 15 pontos (GGBR4 03/12/2026: 51,56 contra 36,72 agora); a explicação "~1 ponto de prazo" valia só para a mediana. Medido em 27/11/2026 contra o OBM (modelo 7), diferença da 30d do painel → da 30 corridos: PETR4 −1,46 → −0,24 ponto, VALE3 −1,31 → −0,40, ITUB4 −0,85 → −0,43, BOVA11 −0,77 → +0,20.
 
 **Erro comum** — achar que as duas IV competem. Uma é a do painel (comparável com a própria história e com a RV, que também é em pregões); a outra só traduz o prazo para comparar com sites.
 
@@ -196,11 +196,17 @@ O gráfico "Fechamento do papel" mostra esse número pregão a pregão. Desdobra
 
 ## Estrutura a termo
 
-**O que é** — a IV por vencimento. Normalmente sobe com o prazo (contango). Quando o curto prazo fica mais caro que o longo, o mercado está com medo de algo próximo.
+**O que é** — a IV por vencimento. Normalmente sobe com o prazo (contango). Quando o curto prazo fica mais caro que o longo, o mercado está com medo de algo próximo. A IV de cada vencimento é a **IV ATM por vencimento** (variância linear em ln(K/F)), a mesma que gera a IV ATM 30d; vencimentos de grade rala aparecem sem número e com a flag de causa.
 
 **Erro comum** — olhar um vencimento só. Um evento (resultado, decisão de dividendos) aparece como "degrau" na estrutura a termo e desaparece depois.
 
 **No painel** — `28,4 (nov) / 30,1 (dez) / 31,8 (jan)`: contango normal, sem evento concentrado no curto prazo.
+
+**IV ATM por vencimento (`iv_atm` do termo)** — a IV no dinheiro de **um vencimento**: a mesma regra que gera a IV ATM 30d do papel. A variância total `w = (σ/100)²·t` de cada strike (média das IVs da call e da put do strike) é interpolada em linha reta em `x = ln(K/F)` até `x = 0`, com o forward gravado do vencimento; a IV é `100·√(w₀/t)`. Exige pelo menos 3 strikes com IV e `F` dentro da faixa de strikes (nunca extrapola). A IV ATM 30d é essa mesma curva levada a 30/252 entre os dois vencimentos em volta (diferença 0 nas sessões 02 e 03/12/2026, para todos os papéis com IV ATM 30d). `atm_ticker`/`atm_side` do termo só **identificam** a série de referência (a de |Δ| mais próximo de 0,5); o número da coluna não sai dela. Também é erro ler o `exp_move_1s` da mesma linha como "o straddle da IV ATM": ele vem de `metrics_term`, do strike do straddle mais perto do forward — outra regra de strike. PETR4, 03/12/2026: 18/12 **32,8518** (a série de referência dava 32,7740); 19/03/2027 **30,0907** (referência 33,0016). CSAN3 19/03/2027: **27,7496** (referência 54,8752).
+
+**Flags da ATM por vencimento** — motivos de a IV ATM de um vencimento ser `null` no termo, as mesmas de `derive/atm.py`: `sparse_chain` (menos de 3 strikes com IV), `no_forward` (sem forward gravado), `smile_outside_range` (o forward cai fora da faixa de strikes), `invalid_tenor` (`t` ≤ 0, vencimento do próprio dia com grade) e `invalid_variance`. `null` não é zero nem "sem opção negociada": o vencimento pode ter muitas séries e ainda assim não ter ATM honesta (grade rala, sem forward); em PETR4 03/12/2026, 30/12 tem série com IV e sai `sparse_chain`. Vencimento sem valor nunca cai na série de |Δ| ≈ 0,5. A flag aparece junto das do `metrics_term` em `flags` do vencimento; em `fronts`, o primeiro vencimento sem IV entra em `skipped` com a primeira flag.
+
+**No MCP (F3)** — cada vencimento traz `iv_atm` (a ATM de `derive/atm.py`), `atm_ticker`/`atm_side` (código e lado da série de referência de |Δ| ≈ 0,5, só identificação: a IV não sai dela), `forward_brl`/`forward_method`, `exp_move_1s` e as contagens `n_strikes` (strikes distintos com série no dia) e `n_liquid_strikes` (quantos têm ao menos uma série na regra §6.9). A contagem é do dia, não do histórico.
 
 ## Perda máxima, ganho máximo e capital comprometido
 
@@ -225,8 +231,6 @@ O gráfico "Fechamento do papel" mostra esse número pregão a pregão. Desdobra
 **Erro comum** — somar prêmios como se fossem gregas, ou esquecer o sinal da perna vendida. Numa coberta, o delta agregado é ~49 ações (100 da ação − 51 da call), não 100.
 
 **Na estrutura (F4)** — `delta`, `gamma`, `theta_brl` e `vega_brl` agregados. Perna de opção sem alguma grega gravada (por exemplo, série sem IV) contribui 0 naquela grega e a estrutura sai com a flag **`gregas_parciais`** — inclusive com `scenarios=false` —, a mesma convenção da posição da carteira: o total subestima a exposição e não deve ser lido como completo. Sem a flag, todas as pernas têm grega.
-
-**No MCP (F3)** — cada vencimento traz `iv_atm`, `atm_ticker`/`atm_side` (código e lado da série usada nessa IV), `forward_brl`/`forward_method`, `exp_move_1s` e as contagens `n_strikes` (strikes distintos com série no dia) e `n_liquid_strikes` (quantos têm ao menos uma série na regra §6.9). A contagem é do dia, não do histórico.
 
 ## Volume e open interest
 
@@ -772,11 +776,11 @@ Os campos `_pct` são porcento (0–100, não fração), `_brl` são reais por a
 
 ## Variância implícita do evento (`earnings_implied`)
 
-**O que é** — com dois vencimentos do termo em volta do próximo resultado (um antes, um depois, ambos com IV ATM), `var_evento = (σ2² − σ1²) × t2`; devolve `implied_event_move_pct` e `implied_2s_move_pct` (`100 × raiz(2/π) × raiz(var_evento + 2σ1²/252)`), em % e em R$ por ação.
+**O que é** — o próximo resultado do papel visto pelos preços das opções, **o mesmo número do `event_moves`** para o mesmo evento (ADR-113): excesso de variância entre os dois vencimentos que cercam a sessão de efeito, contra a vol a termo do intervalo seguinte, em **1 desvio**. `implied_event_move_pct` é o `implied_move_pct` do evento; `event_variance` é o excesso (adimensional); `implied_2s_move_pct = 100·√(excesso + 2·σ_base²/252)` soma 2 pregões da vol de base. A IV de cada vencimento é a ATM de `derive/atm.py`.
 
-**Erro comum** — ler como previsão de movimento. É o que o **preço das opções** implica, com o mesmo intervalo do histórico; rótulo: "movimento absoluto implícito nos preços das opções, não previsão". `var_evento <= 0` → `null` com `no_event_variance`; sem par de vencimentos → `no_event_bracket`.
+**Erro comum** — ler como previsão, ou comparar com `earnings_moves` achando que é a mesma escala: o histórico usa a variação de 2 pregões e a mediana do módulo; o implícito é de 1 desvio. Também é erro esperar número sempre: sem par de vencimentos em volta (`no_event_bracket`), sem intervalo de base limpo (`no_base_interval`) ou com termo invertido (`no_excess_variance`) o campo é `null`, com as **mesmas** flags do `event_moves`; a flag antiga `no_event_variance` deixou de existir. Resultado à frente é sempre `estimated` (`earnings_estimated`).
 
-**No painel** — resultado futuro visto de uma sessão passada é sempre tratado como `estimated` (`earnings_estimated`), mesmo que o lake hoje o tenha como entregue.
+**No painel** — PETR4 em 03/12/2026, resultado de 04/03/2027: **7,426154 %** nos dois campos (antes: 6,09 em `earnings_implied` e 10,24 em `event_moves`), ambos com `shared_bracket` (outro evento cai no mesmo par de vencimentos). Resultado futuro visto de uma sessão passada é sempre tratado como `estimated`, mesmo que o lake hoje o tenha como entregue.
 
 ## Custo de ida e volta em pontos de vol (`roundtrip_vol_pts`)
 
@@ -1278,7 +1282,7 @@ Esta parte descreve o que a F17 acrescentou para responder, numa leitura, **o qu
 
 ## Movimento implícito até o evento (`event_moves`)
 
-**O que é** — seção do `context` (e resumo no `brief`) com um item por evento de Copom, FOMC, IPCA e resultado dentro do horizonte. Para cada um: a sessão de efeito, o par de vencimentos que o cerca (`maturity_1`, `maturity_2`), o terceiro vencimento da vol de base (`maturity_3`), as IVs, a vol a termo do intervalo do evento (`fwd_vol_pct`), a vol de base (`base_vol_pct`), o `implied_move_pct` e o realizado nas últimas ocorrências (`past`). Tudo calculado na leitura, nada gravado.
+**O que é** — seção do `context` (e resumo no `brief`) com um item por evento de Copom, FOMC, IPCA e resultado dentro do horizonte. Para cada um: a sessão de efeito, o par de vencimentos que o cerca (`maturity_1`, `maturity_2`), o terceiro vencimento da vol de base (`maturity_3`), as IVs, a vol a termo do intervalo do evento (`fwd_vol_pct`), a vol de base (`base_vol_pct`), o `implied_move_pct` e o realizado nas últimas ocorrências (`past`). Tudo calculado na leitura, nada gravado. `iv1_pct`/`iv2_pct`/a vol de base usam a IV ATM por vencimento de `derive/atm.py` (ADR-114), a mesma do termo e da IV ATM 30d; a conta é um helper único (`derive/event_move.py`) compartilhado com `earnings_implied`. Vencimento sem ATM (grade rala, sem forward) não entra como `T1`/`T2`/`T3`, então `no_event_bracket` e `no_base_interval` ficam mais frequentes do que quando a IV era a da série de |Δ|≈0,5.
 
 **Erro comum** — tratar como o movimento que vai acontecer. É o que a estrutura a termo **atribui** ao evento acima de um intervalo sem evento; o mercado pode andar mais, menos ou em outro dia. Eventos que caem no mesmo par de vencimentos repetem o mesmo número (`shared_bracket`, com `shared_with` listando os outros): o excesso é do par inteiro, não de cada evento.
 
@@ -1476,11 +1480,11 @@ Esta parte descreve os dois números de modelo novos da F18.14 (ADR-099). **Medi
 
 ## Probabilidade neutra ao risco do breakeven (`p_breakeven_rn`)
 
-**O que é** — lista com um item por breakeven do `structure_eval`: `{breakeven_brl, side, p_rn}`. `side` é `above` quando o payoff sobe ao cruzar o breakeven (a região de ganho fica acima dele) e `below` quando desce; `p_rn` é `N(±d2)` com `K = breakeven_brl`, `F` o forward **gravado** do vencimento, `t` gravado e `σ = iv_atm/100`, em que `iv_atm` é a **mesma seleção** da seção `term` (`_atm_row`), não uma coluna nova de `metrics_term`. Medida neutra ao risco, não é previsão.
+**O que é** — lista com um item por breakeven do `structure_eval`: `{breakeven_brl, side, p_rn}`. `side` é `above` quando o payoff sobe ao cruzar o breakeven (a região de ganho fica acima dele) e `below` quando desce; `p_rn` é `N(±d2)` com `K = breakeven_brl`, `F` o forward **gravado** do vencimento, `t` gravado e `σ = iv_atm/100`, em que `iv_atm` é a **IV ATM do vencimento** da seção `term` (`derive/atm.py`, ADR-114; calculada na leitura, não é coluna de `metrics_term`). Medida neutra ao risco, não é previsão.
 
-**Erro comum** — usar a IV de cada perna no lugar da IV ATM do vencimento, ou trocar o lado: a inclinação do payoff em torno da raiz, não o sinal da perna, decide se a cauda é `above` ou `below`. Sem IV ATM, forward ou prazo utilizável a lista é `null` com `no_atm_iv`, `no_forward` ou `no_forward`/`no_atm_iv` em `p_breakeven_rn_flags`; se o payoff não tem inclinação única no breakeven, `side` e `p_rn` são `null` com `breakeven_side_undefined`. Nada disso entra em `flags` (o subconjunto fixo do contrato da estrutura).
+**Erro comum** — usar a IV de cada perna no lugar da IV ATM do vencimento, ou trocar o lado: a inclinação do payoff em torno da raiz, não o sinal da perna, decide se a cauda é `above` ou `below`. Sem IV ATM, forward ou prazo utilizável a lista é `null` com `no_atm_iv`, `no_forward` ou `no_forward`/`no_atm_iv` em `p_breakeven_rn_flags` (`no_atm_iv` cobre também o vencimento em que `atm.py` não dá valor: grade rala, sem forward, forward fora da faixa); se o payoff não tem inclinação única no breakeven, `side` e `p_rn` são `null` com `breakeven_side_undefined`. Nada disso entra em `flags` (o subconjunto fixo do contrato da estrutura).
 
-**No painel** — sessão 2026-12-02, PETR4 04/12, `iv_atm = 33,418497%` e `F = 41,864568` (insumos brutos do lake: `t = 2/252`): coberta `be 41,34 / above / 0,658601`; straddle `40,92 / below / 0,226132` e `42,90 / above / 0,201708`. O `side` bate com o payoff calculado a ±1 centavo do breakeven e o `p_rn` com CDF própria (pior |Δ| 4,2e−7).
+**No painel** — sessão 2026-12-02, PETR4 04/12, `iv_atm = 33,364564%` e `F = 41,864568` (insumos brutos do lake: `t = 2/252`): coberta (100 PETR4 + PETRL419W1 vendida) `be 41,34 / above / 0,658861` (API); straddle PETRL419W1+PETRX419W1 `40,92 / below / 0,225752` e `42,90 / above / 0,201342` (recálculo por fora e API iguais). Straddle longo PETRL451+PETRX451, 18/12, em 03/12/2026: `iv_atm = 32,851803%`, `F = 41,476327`, `t = 11/252`; `39,15 / below / 0,209929` e `43,67 / above / 0,216165`. O `side` bate com o payoff calculado a ±1 centavo do breakeven.
 
 ## Flags da probabilidade (`p_itm_rn_flags`, `p_breakeven_rn_flags`)
 

@@ -39,10 +39,12 @@ import math
 from bisect import bisect_left, bisect_right
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Protocol
 
 import numpy as np
+
+from b3o.derive.event_move import event_move_detail
 
 SESSIONS_PER_YEAR = 252
 """Base de anualização (AGENTS.md: `T` em dias úteis / 252; contrato §4.5.1)."""
@@ -70,7 +72,7 @@ LABEL_IV_VS_RV = (
 )
 """Rótulo obrigatório do §4.5.1 — literal do contrato, não traduzir nem encurtar."""
 
-LABEL_EVENT_MOVE = "movimento absoluto implícito nos preços das opções, não previsão"
+LABEL_EVENT_MOVE = "movimento implícito (1 desvio) nos preços das opções, não previsão"
 """Rótulo obrigatório do §4.5.3 — literal do contrato."""
 
 INSUFFICIENT_HISTORY = "insufficient_history"
@@ -224,16 +226,17 @@ class EarningsImplied:
     """IV ATM do vencimento longo, % a.a. (`TermRow.iv_atm`)."""
 
     event_variance: float | None
-    """`(σ2² − σ1²)·t2`, adimensional; `None` se não deu para separar o evento."""
+    """Variância em excesso do `event_moves` (ADR-113), adimensional; `None` sem vol de base."""
 
     implied_event_move_pct: float | None
-    """`100·√(2/π)·√var_evento` — movimento absoluto esperado do evento, em %."""
+    """`implied_move_pct` do `event_moves` (1 desvio, em %): `100·√(excesso)`."""
 
     implied_2s_move_pct: float | None
-    """`100·√(2/π)·√(var_evento + 2·σ1²/252)` — o mesmo intervalo de 2 pregões do §4.5.2."""
+    """`100·√(excesso + 2·σ_base²/252)` — excesso mais 2 pregões da vol de base, 1 desvio."""
 
     flags: tuple[str, ...]
-    """`no_event_bracket`, `no_event_variance`, `earnings_estimated` (contrato §5)."""
+    """`earnings_estimated` + as do `event_moves` (`no_event_bracket`, `no_base_interval`,
+    `no_excess_variance`, `shared_bracket`)."""
 
     label: str = LABEL_EVENT_MOVE
     """Rótulo obrigatório do §4.5.3, literal: não é previsão."""
@@ -409,26 +412,29 @@ def earnings_implied(
     earnings_next: object | None,
     *,
     as_of: date,
+    effect: date | None = None,
+    effects_all: Sequence[date] = (),
+    others: Sequence[tuple[date, str, date]] = (),
 ) -> EarningsImplied:
-    """§4.5.3 — variância do evento nas opções entre dois vencimentos que cercam `E`.
+    """§4.5.3 (ADR-113) — o movimento implícito do resultado é **o do `event_moves`**.
 
-    `term_rows` são os `TermRow` da **leitura do termo** (`_term_rows`): a IV ATM por
-    vencimento é selecionada na leitura e não existe em `metrics_term`. Cada linha,
-    por duck typing, precisa de `maturity` (`date`), `t` (dias úteis / 252) e `iv_atm`
-    (% a.a.). `earnings_next` é o resultado **futuro** (`date > as_of`); sem ele, os
-    campos saem `None` e o chamador mostra ausência de evento, não de métrica.
+    Repassa a conta de `derive/event_move.py` (ADR-095 revista: excesso de variância
+    contra a vol a termo do intervalo seguinte, **1 desvio**), com as mesmas flags de
+    ausência (`no_event_bracket`, `no_base_interval`, `no_excess_variance`,
+    `shared_bracket`). Mesmo evento, mesma entrada → mesmo número nos dois campos.
+    `term_rows` são os `TermRow` da leitura do termo (`maturity`, `t`, `iv_atm` — a ATM
+    de `derive/atm.py`, ADR-114). `effect`/`effects_all`/`others` são os do chamador
+    para o `event_moves` (sessão de efeito do resultado = sessão seguinte; ver
+    `QueryService._effect_session`); sem `effect`, a sessão seguinte a `E` em dia
+    útil simples (só para uso fora do `QueryService`).
 
-    `T1` = vencimento com IV mais próximo **antes** de `E`, `T2` = o mais próximo
-    **depois** (vencimento exatamente em `E` não serve de cerca). Com `σ = iv_atm/100`:
-
-        var_evento = (σ2² − σ1²)·t2
-        implied_event_move_pct = 100·√(2/π)·√var_evento
-        implied_2s_move_pct    = 100·√(2/π)·√(var_evento + 2·σ1²/252)
-
-    o segundo na mesma base do `move_2s_pct` do §4.5.2 (2 pregões). Ambos em porcento de
-    preço; `var_evento` é adimensional. `var_evento <= 0` → `None` + `no_event_variance`;
-    sem o par → `None` + `no_event_bracket`. Rótulo `LABEL_EVENT_MOVE`: é o que os preços
-    das opções já cobram, **não** uma previsão do que vai acontecer.
+    Campos: `event_variance` = variância em excesso (adimensional; só existe com a vol
+    de base e pode vir ≤ 0 junto de `no_excess_variance`); `implied_event_move_pct` = o
+    `implied_move_pct` do `event_moves`; `implied_2s_move_pct` =
+    `100·√(event_variance + 2·σ_base²/252)` — o mesmo excesso somado a 2 pregões da vol
+    de base, em 1 desvio (antes: `√(2/π)` e `σ1`). Ausentes quando o movimento é `None`.
+    Rótulo `LABEL_EVENT_MOVE`: é o que os preços das opções já cobram, **não** uma
+    previsão do que vai acontecer.
 
     §4.5.4: todo resultado à frente é `estimated` + `earnings_estimated`, ainda que o
     lake de hoje o tenha como `actual` — em `as_of` ele não tinha sido entregue.
@@ -450,79 +456,37 @@ def earnings_implied(
             flags=(),
         )
 
-    usable: list[tuple[date, float, float]] = []
-    for row in term_rows:
-        maturity = _as_date(_field(row, "maturity"))
-        t_value = _as_float(_field(row, "t"))
-        iv = _as_float(_field(row, "iv_atm"))
-        if maturity is None or t_value is None or t_value <= 0.0:
-            continue
-        if iv is None or iv <= 0.0:
-            continue
-        usable.append((maturity, t_value, iv))
-
-    shorter = [item for item in usable if item[0] < day]
-    longer = [item for item in usable if item[0] > day]
-    skeleton = {
-        "date": day,
-        "kind": ESTIMATED_KIND,
-        "flags": (EARNINGS_ESTIMATED,),
-    }
-    if not shorter or not longer:
-        return EarningsImplied(
-            maturity1=None,
-            maturity2=None,
-            t1=None,
-            t2=None,
-            iv1_pct=None,
-            iv2_pct=None,
-            event_variance=None,
-            implied_event_move_pct=None,
-            implied_2s_move_pct=None,
-            **skeleton,
-        )
-
-    maturity1, t1, iv1 = max(shorter, key=lambda item: item[0])
-    maturity2, t2, iv2 = min(longer, key=lambda item: item[0])
-    fields = {
-        "maturity1": maturity1,
-        "maturity2": maturity2,
-        "t1": t1,
-        "t2": t2,
-        "iv1_pct": iv1,
-        "iv2_pct": iv2,
-    }
-
-    if t2 <= t1:
-        # Cerca que não cresce no tempo não é cerca: o termo está torto, não há evento
-        # separável — a resposta é a mesma de não haver par.
-        return EarningsImplied(
-            event_variance=None,
-            implied_event_move_pct=None,
-            implied_2s_move_pct=None,
-            **fields,
-            **{**skeleton, "flags": (EARNINGS_ESTIMATED, NO_EVENT_BRACKET)},
-        )
-
-    sigma1 = iv1 / 100.0
-    sigma2 = iv2 / 100.0
-    event_variance = (sigma2 * sigma2 - sigma1 * sigma1) * t2
-    if event_variance <= 0.0:
-        return EarningsImplied(
-            event_variance=event_variance,
-            implied_event_move_pct=None,
-            implied_2s_move_pct=None,
-            **fields,
-            **{**skeleton, "flags": (EARNINGS_ESTIMATED, NO_EVENT_VARIANCE)},
-        )
-
-    two_sessions = event_variance + 2.0 * sigma1 * sigma1 / SESSIONS_PER_YEAR
+    usable = [row for row in term_rows if _as_float(_field(row, "iv_atm")) is not None]
+    block, excess = event_move_detail(
+        usable,
+        day,
+        "earnings",
+        effect if effect is not None else day + timedelta(days=1),
+        effects_all,
+        others,
+    )
+    flags: list[str] = [EARNINGS_ESTIMATED]
+    flags.extend(str(flag) for flag in block["flags"])  # type: ignore[union-attr]
+    move = _as_float(block["implied_move_pct"])
+    base_vol = _as_float(block["base_vol_pct"])
+    two_sessions = (
+        100.0 * math.sqrt(excess + 2.0 * (base_vol / 100.0) ** 2 / SESSIONS_PER_YEAR)
+        if move is not None and excess is not None and base_vol is not None
+        else None
+    )
     return EarningsImplied(
-        event_variance=event_variance,
-        implied_event_move_pct=100.0 * HALF_PI_FACTOR * math.sqrt(event_variance),
-        implied_2s_move_pct=100.0 * HALF_PI_FACTOR * math.sqrt(two_sessions),
-        **fields,
-        **skeleton,
+        date=day,
+        kind=ESTIMATED_KIND,
+        maturity1=_as_date(block["maturity_1"]),
+        maturity2=_as_date(block["maturity_2"]),
+        t1=_as_float(block["t1"]),
+        t2=_as_float(block["t2"]),
+        iv1_pct=_as_float(block["iv1_pct"]),
+        iv2_pct=_as_float(block["iv2_pct"]),
+        event_variance=excess,
+        implied_event_move_pct=move,
+        implied_2s_move_pct=two_sessions,
+        flags=tuple(dict.fromkeys(flags)),
     )
 
 

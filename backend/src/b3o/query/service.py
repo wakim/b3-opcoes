@@ -64,6 +64,7 @@ from b3o.derive.entry_sheet import (
     entry_price_brl as sheet_entry_price,
 )
 from b3o.derive.entry_sheet import entry_sheet_values, merge_flags, sheet_cost
+from b3o.derive.event_move import event_move_block
 from b3o.derive.filters import (
     FilterDefinitionError as _FilterDefinitionError,
 )
@@ -107,6 +108,7 @@ from b3o.derive.relative import iv_rel_bova
 from b3o.derive.sector import code_of_ticker, sector_block, sector_medians
 from b3o.derive.sensitivity import SENSITIVITY_THRESHOLD_PTS, iv_forward_sensitivity_pts
 from b3o.derive.structure import PayoffPoint, StructureLeg, StructureResult, evaluate
+from b3o.derive.term_atm import SmileSeries, atm_by_maturity
 from b3o.derive.vol_context import (
     earnings_implied,
     earnings_moves,
@@ -214,7 +216,7 @@ def _filter_echo(
 
     values: dict[str, object] = {}
     for condition in conditions:
-        field = str(getattr(condition, "field"))
+        field = str(condition.field)
         values[field] = jsonable(context.get(field))
     return values
 
@@ -1392,20 +1394,25 @@ class TickerSearch:
 class TermRow:
     """Um vencimento na estrutura a termo do papel (F3.2).
 
-    `iv_atm` é a IV da série com `|Δ|` mais próximo de 0,5 **já gravada** no lake
-    (seleção, não recálculo); `forward_brl`/`forward_method`/`exp_move_1s` vêm de
-    `metrics_term` — o forward que o pipeline aceitou e o `1,25 × straddle/spot`
-    (§6.10) do strike mais perto dele, em **fração** (ADR-055).
+    `iv_atm` é a IV ATM do vencimento por `derive/atm.py` (ADR-114): variância total
+    linear em `ln(K/F)` sobre o smile gravado em `metrics_series` e o forward de
+    `metrics_term` — a mesma regra que gera `iv_atm_30d`. `atm_ticker`/`atm_side`/
+    `atm_strike_brl` são a série de `|Δ|` mais próximo de 0,5 (identificação de
+    referência, não a origem do número). `forward_brl`/`forward_method`/`exp_move_1s`
+    vêm de `metrics_term` — o forward que o pipeline aceitou e o `1,25 × straddle/spot`
+    (§6.10) do strike mais perto dele, em **fração** (ADR-055): o `exp_move_1s` é do
+    strike do straddle, **não** do `iv_atm` (achado 6 da auditoria).
     """
 
     maturity: date
     t: float
     """`t` gravado do vencimento, em dias úteis / 252."""
     iv_atm: float | None
-    """% a.a.; `None` quando nenhuma série com IV/Δ existe no vencimento."""
+    """% a.a. (ATM de `derive/atm.py`); `None` + flag (`sparse_chain`, `no_forward`,
+    `smile_outside_range`, `invalid_tenor`, `invalid_variance`) quando a regra não dá valor."""
     atm_strike_brl: float | None
     atm_ticker: str | None
-    """Código da série selecionada para `iv_atm` (não é inferido pelo strike)."""
+    """Série de referência de `|Δ|` mais próximo de 0,5 (não é a origem de `iv_atm`)."""
     atm_side: str | None
     forward_brl: float | None
     forward_method: str
@@ -5214,7 +5221,17 @@ class QueryService:
         if any(name in wanted for name in ("vol", "dividends", "event_moves")):
             adj, scale_events, cash_events = self._context_adjusted(paper, session)
         if "vol" in wanted:
-            output["vol"] = self._context_vol(paper, session, row, adj, flags, notes)
+            output["vol"] = self._context_vol(
+                paper,
+                session,
+                row,
+                adj,
+                flags,
+                notes,
+                horizon_days=horizon_days,
+                scale=scale_events,
+                cash=cash_events,
+            )
         if "dividends" in wanted:
             output["dividends"] = self._context_dividends(
                 paper, session, row, adj, scale_events, cash_events, flags, notes
@@ -5464,6 +5481,10 @@ class QueryService:
         adj: object,
         flags: list[str],
         notes: list[str],
+        *,
+        horizon_days: int = 45,
+        scale: list[ScaleEvent] | None = None,
+        cash: list[CashEvent] | None = None,
     ) -> dict[str, object]:
         underlying_rows = [
             item for item in self.metrics_underlying_rows(end=session) if item.underlying == ticker
@@ -5495,8 +5516,35 @@ class QueryService:
                 # só o termo: o default de `underlying` inclui `summary`/`smile`/
                 # `history`/`stock`, e o `context` não usa nenhum deles aqui.
                 term = self.underlying(ticker, date=session, sections=("term",)).term
+                nearest = min(future, key=lambda item: item.date)
+                # ADR-113: o MESMO conjunto de eventos e as mesmas sessões de efeito do
+                # `event_moves` (o próximo resultado entra mesmo além do horizonte).
+                ahead = self._context_events_ahead(
+                    ticker, session, horizon_days, scale, cash, [], []
+                )
+                listed = [
+                    entry
+                    for entry in (ahead.get("events") or [])  # type: ignore[union-attr]
+                    if isinstance(entry, dict) and entry.get("kind") in EVENT_MOVE_KINDS
+                ]
+                nearest_iso = nearest.date.isoformat()
+                if not any(
+                    entry.get("kind") == "earnings" and entry.get("date") == nearest_iso
+                    for entry in listed
+                ):
+                    listed.append(
+                        {"date": nearest_iso, "kind": "earnings", "status": nearest.kind}
+                    )
+                lake = self.lake_calendar()
+                known = [day for day in lake if day > session]
+                effects_all, others = _event_effects(listed, lake, known)
                 implied = earnings_implied(
-                    term, min(future, key=lambda item: item.date), as_of=session
+                    term,
+                    nearest,
+                    as_of=session,
+                    effect=_effect_session(nearest.date, "earnings", lake, known),
+                    effects_all=effects_all,
+                    others=others,
                 )
                 flags.extend(implied.flags)
             except SourceFailure as exc:
@@ -5741,20 +5789,7 @@ class QueryService:
             values = list(adj.close)  # type: ignore[attr-defined]
             closes = {day: float(value) for day, value in zip(dates, values, strict=True)}
             previous_of = {dates[i]: dates[i - 1] for i in range(1, len(dates))}
-        effects_all = sorted(
-            _effect_session(date.fromisoformat(str(entry["date"])), str(entry["kind"]), lake, known)
-            for entry in wanted
-        )
-        others = [
-            (
-                date.fromisoformat(str(entry["date"])),
-                str(entry["kind"]),
-                _effect_session(
-                    date.fromisoformat(str(entry["date"])), str(entry["kind"]), lake, known
-                ),
-            )
-            for entry in wanted
-        ]
+        effects_all, others = _event_effects(wanted, lake, known)
         result: list[dict[str, object]] = []
         for item in wanted:
             day = date.fromisoformat(str(item["date"]))
@@ -6243,9 +6278,9 @@ class QueryService:
                 )
             forward_brl = term_row.forward_brl
             time_to_expiry = term_row.t
-            # F18.14: a IV ATM do vencimento é a **seleção** do `_atm_row` usada
-            # pelo `term` — não existe coluna `metrics_term.iv_atm` e não se
-            # recalcula ATM com outra regra aqui.
+            # F18.14 + ADR-114: a IV ATM do vencimento é a de `derive/atm.py` (o mesmo
+            # `TermRow.iv_atm` do `term`, calculado na leitura); não existe coluna
+            # `metrics_term.iv_atm` e não se usa a série de |Δ|≈0,5 como ATM.
             atm_iv_pct = term_row.iv_atm
             curve = self.rates_curve(session)
             curve_nodes = [(node.du, node.rate_annual) for node in curve]
@@ -8387,7 +8422,8 @@ class QueryService:
         """Termo (`TermRow`) e tipo de vencimento por papel, em lote: uma leitura de
         `metrics_series`/`metrics_term` da sessão.
 
-        Monta `ChainRow` enxutos (só o que `_term_rows` lê) e chama o **mesmo**
+        Monta `ChainRow` enxutos (só o que `_term_rows` lê, inclusive as flags da série,
+        que decidem o smile da ATM) e chama o **mesmo**
         `_term_rows` do `underlying.term`, então o número é o do `TermRow`.
         """
         session = bundle.session
@@ -8396,12 +8432,12 @@ class QueryService:
         by_paper: dict[str, list[ChainRow]] = defaultdict(list)
         if paths:
             fetched = self._fetch(
-                "SELECT ticker, maturity, side, strike, t, iv, delta, is_liquid"
+                "SELECT ticker, maturity, side, strike, t, iv, delta, is_liquid, flags"
                 " FROM read_parquet(?) WHERE refdate = ? ORDER BY maturity, strike, side",
                 paths,
                 session,
             )
-            for ticker, maturity, side, strike, t_value, iv, delta, liquid in fetched:
+            for ticker, maturity, side, strike, t_value, iv, delta, liquid, series_flags in fetched:
                 paper = bundle.option_map.get(str(ticker))
                 if paper not in wanted:
                     continue
@@ -8425,7 +8461,7 @@ class QueryService:
                         spread_brl=None,
                         spread_pct=None,
                         is_liquid=bool(liquid),
-                        flags=[],
+                        flags=[str(flag) for flag in (series_flags or ())],
                     )
                 )
         stored = self._stored_terms_all(session, by_paper)
@@ -10461,10 +10497,10 @@ def _nearest_expiry(rows: Sequence[ChainRow]) -> date | None:
 
 
 def _atm_row(rows: Sequence[ChainRow], reference: float | None) -> ChainRow | None:
-    """Linha com `|Δ|` mais próximo de 0,5 (desempate: strike perto do forward/spot).
+    """Série de referência: `|Δ|` mais próximo de 0,5 (desempate: strike perto do forward/spot).
 
-    É uma **seleção** sobre a IV/Δ gravados, não uma nova interpolação: o ATM
-    oficial do papel (30d, variância total) vive em `metrics_underlying`.
+    Só **identifica** uma série (`atm_ticker`/`atm_side`/`atm_strike_brl`); a IV ATM do
+    vencimento é a de `derive/atm.py` (ADR-114) e não sai desta linha.
     """
     candidates = [row for row in rows if row.iv_pct is not None and row.delta is not None]
     if not candidates:
@@ -10802,6 +10838,27 @@ def _effect_session(
     return after[0] if after else day
 
 
+def _event_effects(
+    events: Sequence[Mapping[str, object]], lake: Sequence[date], known: Sequence[date]
+) -> tuple[list[date], list[tuple[date, str, date]]]:
+    """`(effects_all, others)` do `event_moves`: sessões de efeito e `(data, tipo, efeito)`.
+
+    Única fonte para `event_moves` e `vol.earnings_implied` (ADR-113): as duas contas
+    recebem exatamente a mesma lista.
+    """
+    others = [
+        (
+            date.fromisoformat(str(entry["date"])),
+            str(entry["kind"]),
+            _effect_session(
+                date.fromisoformat(str(entry["date"])), str(entry["kind"]), lake, known
+            ),
+        )
+        for entry in events
+    ]
+    return sorted(effect for _day, _kind, effect in others), others
+
+
 def _event_move_block(
     term: Sequence[TermRow],
     session: date,
@@ -10811,86 +10868,14 @@ def _event_move_block(
     effects_all: Sequence[date] = (),
     others: Sequence[tuple[date, str, date]] = (),
 ) -> dict[str, object]:
-    """Par de vencimentos e variância a termo em volta da sessão de efeito (§6.2–6.4).
+    """Bloco do `event_moves` (F17.6): delega ao helper único `derive/event_move.py`.
 
-    Revisto em 03/12/2026 (ADR-095): o excesso é medido contra a vol a termo do intervalo
-    **seguinte** `(T2, T3]` (`σ_base`), não contra a vol do 1º vencimento — a fórmula antiga
-    reduzia a `(σ2²−σ1²)·t2` e zerava com o termo invertido. `T3` só vale se nenhuma
-    sessão de efeito da lista `effects_all` cair em `(T2, T3]`. `others` são os eventos
-    considerados `(data, tipo, sessão de efeito)`: os demais cuja sessão de efeito cai no mesmo
-    `(T1, T2]` dividem o mesmo excesso — o número é o do par inteiro, não é repartido (não há
-    base para repartir), e o evento ganha `shared_bracket` + `shared_with`.
+    O mesmo helper alimenta `vol.earnings_implied` (ADR-113); a IV de cada vencimento é
+    `TermRow.iv_atm`, a ATM de `derive/atm.py` (ADR-114). `session` fica na assinatura
+    por compatibilidade (a conta não usa).
     """
-    candidates = [row for row in term if row.iv_atm is not None and row.iv_atm > 0]
-    lower = [row for row in candidates if row.t > 0 and row.maturity < effect]
-    upper = [row for row in candidates if row.maturity >= effect]
-    block: dict[str, object] = {
-        "t1": None,
-        "t2": None,
-        "maturity_1": None,
-        "maturity_2": None,
-        "maturity_3": None,
-        "iv1_pct": None,
-        "iv2_pct": None,
-        "fwd_vol_pct": None,
-        "base_vol_pct": None,
-        "implied_move_pct": None,
-        "shared_with": [],
-        "flags": [],
-    }
-    flags: list[str] = block["flags"]  # type: ignore[assignment]
-    if not lower or not upper:
-        flags.append("no_event_bracket")
-        return block
-    first = lower[-1]
-    second = upper[0]
-    sigma1 = float(first.iv_atm) / 100.0  # type: ignore[arg-type]
-    sigma2 = float(second.iv_atm) / 100.0  # type: ignore[arg-type]
-    t1, t2 = float(first.t), float(second.t)
-    block.update(
-        t1=t1,
-        t2=t2,
-        maturity_1=first.maturity.isoformat(),
-        maturity_2=second.maturity.isoformat(),
-        iv1_pct=float(first.iv_atm),  # type: ignore[arg-type]
-        iv2_pct=float(second.iv_atm),  # type: ignore[arg-type]
-    )
-    if t2 <= t1:
-        flags.append("no_event_bracket")
-        return block
-    shared = [
-        {"date": other_day.isoformat(), "kind": other_kind}
-        for other_day, other_kind, other_effect in others
-        if (other_day, other_kind) != (event_day, kind)
-        and first.maturity < other_effect <= second.maturity
-    ]
-    if shared:
-        block["shared_with"] = shared
-        flags.append("shared_bracket")
-    total = sigma2 * sigma2 * t2 - sigma1 * sigma1 * t1
-    if total > 0:
-        block["fwd_vol_pct"] = 100.0 * math.sqrt(total / (t2 - t1))
-    third = next((row for row in candidates if row.t > 0 and row.maturity > second.maturity), None)
-    if third is None or float(third.t) <= t2:
-        flags.append("no_base_interval")
-        return block
-    block["maturity_3"] = third.maturity.isoformat()
-    if any(second.maturity < other <= third.maturity for other in effects_all):
-        flags.append("no_base_interval")
-        return block
-    sigma3 = float(third.iv_atm) / 100.0  # type: ignore[arg-type]
-    t3 = float(third.t)
-    base = (sigma3 * sigma3 * t3 - sigma2 * sigma2 * t2) / (t3 - t2)
-    if base <= 0:
-        flags.append("no_base_interval")
-        return block
-    block["base_vol_pct"] = 100.0 * math.sqrt(base)
-    excess = total - base * (t2 - t1)
-    if excess > 0:
-        block["implied_move_pct"] = 100.0 * math.sqrt(excess)
-    else:
-        flags.append("no_excess_variance")
-    return block
+    del session
+    return event_move_block(term, event_day, kind, effect, effects_all, others)
 
 
 def _skew_pct_block(
@@ -10938,8 +10923,11 @@ def _term_rows(
     `forward_brl`, `forward_method` e `exp_move_1s` vêm de `metrics_term` — o
     que o pipeline aceitou e usou (ADR-055); a leitura **não** reconstrói forward.
     Vencimento sem linha gravada sai com forward `None`, método `none` e sem
-    expected move. `iv_atm` continua sendo a seleção da série de `|Δ|` mais
-    próximo de 0,5 (desempate pelo strike mais perto do forward gravado).
+    expected move. `iv_atm` é a ATM de `derive/atm.py` por vencimento (ADR-114:
+    variância total linear em `ln(K/F)`, o mesmo smile e o forward gravado que geram
+    o `iv_atm_30d`); sem valor, `None` + a flag de `atm.py` em `flags`. `atm_ticker`/
+    `atm_side`/`atm_strike_brl` identificam a série de `|Δ|` mais próximo de 0,5
+    (referência; **não** é a origem do `iv_atm`).
     """
     by_maturity: dict[date, list[ChainRow]] = defaultdict(list)
     for row in rows:
@@ -10954,7 +10942,24 @@ def _term_rows(
             if saved is not None and saved.forward_cents is not None
             else None
         )
+        # `atm` = série de referência (|Δ| ≈ 0,5), só identificação; a IV ATM do
+        # vencimento é a de `derive/atm.py` (ADR-114), calculada sobre o mesmo smile
+        # que o pipeline usa para o `iv_atm_30d` e o forward gravado.
         atm = _atm_row(bucket, forward_brl)
+        expiry_atm = atm_by_maturity(
+            [
+                SmileSeries(
+                    ticker=row.ticker,
+                    maturity=maturity,
+                    strike_cents=_strike_cents(row),
+                    t=row.t,
+                    iv_pct=row.iv_pct,
+                    flags=tuple(row.flags),
+                )
+                for row in bucket
+            ],
+            {maturity: saved.forward_cents if saved is not None else None},
+        )[maturity]
         t_value = _maturity_t(bucket, maturity)
         exp_move = saved.exp_move_1s if saved is not None else None
         strikes = {cents for cents in by_strike if cents > 0}
@@ -10967,11 +10972,14 @@ def _term_rows(
         if with_implied_div:
             div_pv, div_yield, own_flags = _implied_div(t_value, forward_brl, spot_brl, curve)
             flags.extend(flag for flag in own_flags if flag not in flags)
+        if expiry_atm.atm_iv is None:
+            # ATM sem valor: a causa é a flag de `atm.py` — nunca cai na série de |Δ|≈0,5.
+            flags.extend(flag for flag in expiry_atm.flags if flag not in flags)
         result.append(
             TermRow(
                 maturity=maturity,
                 t=t_value,
-                iv_atm=None if atm is None else atm.iv_pct,
+                iv_atm=expiry_atm.atm_iv,
                 atm_strike_brl=None if atm is None else atm.strike_brl,
                 atm_ticker=None if atm is None else atm.ticker,
                 atm_side=None if atm is None else atm.side,

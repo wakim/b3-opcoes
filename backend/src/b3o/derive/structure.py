@@ -560,7 +560,8 @@ def _breakeven_rn(
 ) -> tuple[list[BreakevenRn] | None, list[str]]:
     """Uma linha por breakeven, com o **lado** vindo do payoff e `N(±d2)`.
 
-    AIV ATM do vencimento é a que o `term` já publica (seleção, não recálculo),
+    A IV ATM do vencimento é a que o `term` já publica: a ATM de `derive/atm.py`
+    (variância linear em ln(K/F), ADR-114), não a série de |Δ| ≈ 0,5,
     e o forward é o gravado em `metrics_term`. Falta de um deles derruba a lista
     inteira: `None` + flag nomeada, nunca zero. `breakeven_side_undefined` é a
     flag própria quando o payoff não tem uma inclinação única em torno da raiz

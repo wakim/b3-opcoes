@@ -122,6 +122,9 @@ services:
       - ./data/bench:/data/bench
       # ADR-075: CA local para smokes com verificação TLS ligada (SSL_CERT_FILE)
       - ./certs:/certs:ro
+      # F19.8: `b3o filter-history --prereg /docs/preregistro/...` lê o pré-registro
+      # commitado (o sha do arquivo é o do JSON do produto); docs não entra na imagem.
+      - ./docs:/docs:ro
       # código bind para iteração rápida; .venv vive na imagem, nunca no bind (ADR-003)
       - ./backend/src:/app/src
       - ./backend/scripts:/app/scripts

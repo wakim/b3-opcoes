@@ -1085,6 +1085,72 @@ class UnderlyingMetricRow:
     """`t` (du/252) do vencimento do skew; `None` nos modelos ≤ 9."""
 
 
+@dataclass(frozen=True, slots=True)
+class FilterHistoryOption:
+    """Uma série de opção de uma sessão, já mapeada ao papel (F19.8).
+
+    `mid_cents` é o fechamento por ação em centavos (`metrics_series.mid`), a
+    mesma marca do motor; `bid_brl`/`ask_brl`/`volume_brl` vêm do `raw` do dia
+    (`0` de oferta ausente já virou `None`) e `quote_factor` é o `FATCOT` da
+    linha (informativo: o preço já saiu por ação).
+    """
+
+    ticker: str
+    underlying: str
+    maturity: date
+    side: str
+    style: str | None
+    strike_cents: int
+    t: float | None
+    mid_cents: float | None
+    iv_pct: float | None
+    delta: float | None
+    is_liquid: bool
+    model_version: int
+    bid_brl: float | None
+    ask_brl: float | None
+    volume_brl: float | None
+    quote_factor: int
+
+
+@dataclass(frozen=True, slots=True)
+class FilterHistorySpot:
+    """Fechamento + book do papel à vista numa sessão (mercado `010` antes de `020`)."""
+
+    close_cents: float
+    bid_brl: float | None
+    ask_brl: float | None
+    volume_brl: float | None
+    quote_factor: int
+
+
+@dataclass(frozen=True, slots=True)
+class FilterHistorySession:
+    """Leitura de uma sessão do histórico condicional (opções, contagens e spots)."""
+
+    session: date
+    options: tuple[FilterHistoryOption, ...]
+    counts: dict[str, dict[str, int]]
+
+
+@dataclass(frozen=True, slots=True)
+class FilterHistoryReadings:
+    """Bloco de sessões para o histórico condicional (F19.8), uma leitura por tabela."""
+
+    underlying: dict[date, dict[str, dict[str, object]]]
+    stock: dict[date, dict[str, dict[str, object]]]
+    forwards: dict[date, dict[str, dict[date, float]]]
+    spots: dict[date, dict[str, FilterHistorySpot]]
+
+
+_FILTER_HISTORY_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+_FILTER_HISTORY_SHA = re.compile(r"[0-9a-f]{64}")
+_FILTER_HISTORY_FILE = re.compile(
+    r"filter-history-([A-Za-z0-9_-]{1,64})-([0-9a-f]{64})\.json"
+)
+"""Nome do JSON gravado: o id do filtro e o sha do pré-registro, nada mais."""
+
+
 SHOCK_WINDOW_BARS = 30
 """Janela do aviso de pregão dominante: a mesma da `rv30`, que entra no VRP."""
 
@@ -4605,6 +4671,341 @@ class QueryService:
             notes=[message],
             flags=[flag],
         )
+
+    # ------------- histórico condicional do filtro (F19.8) ------------- #
+
+    def filter_history_session(self, session: date) -> FilterHistorySession:
+        """Leitura de **uma** sessão para o histórico condicional (F19.8).
+
+        Uma consulta lê `raw_cotahist` (mapeamento opção→papel **por ISIN**,
+        fechamento do papel e book/volume da série) e `metrics_series` da sessão.
+        Nunca `screen`/`underlying`: a elegibilidade histórica é a da própria
+        sessão, não o universo do último `prepare` (armadilha F18.13).
+
+        `n_series`/`n_expiries`/`n_liquid_series` saem da **mesma** regra do
+        `screen` (contagem das linhas gravadas de `metrics_series`, `is_liquid`
+        incluso), só que por papel e na sessão pedida — sem `screen_bundle`.
+        """
+        raw_paths = self._partitions(session.year)
+        metric_paths = self._partitions_for("metrics_series", session.year)
+        if not raw_paths or not metric_paths:
+            raise _missing_lake_failure(self.data_dir)
+        rows = self._fetch_named(
+            "WITH spot_raw AS ("
+            "  SELECT ticker, isin_underlying, close, best_bid, best_ask, volume,"
+            "         quote_factor,"
+            "         row_number() OVER (PARTITION BY isin_underlying"
+            "           ORDER BY CASE WHEN tpmerc = '010' THEN 0 ELSE 1 END) AS rn"
+            "  FROM read_parquet($raw)"
+            "  WHERE refdate = $day AND tpmerc IN ('010', '020')"
+            "    AND isin_underlying <> ''"
+            "), spot AS (SELECT * FROM spot_raw WHERE rn = 1),"
+            " opt AS ("
+            "  SELECT DISTINCT ticker, isin_underlying FROM read_parquet($raw)"
+            "  WHERE refdate = $day AND tpmerc IN ('070', '080')"
+            "    AND isin_underlying <> ''"
+            "), mapped_raw AS ("
+            "  SELECT o.ticker AS option_ticker, s.ticker AS underlying,"
+            "         s.close AS spot_close,"
+            "         row_number() OVER (PARTITION BY o.ticker ORDER BY s.ticker) AS rn"
+            "  FROM opt o JOIN spot s ON s.isin_underlying = o.isin_underlying"
+            "), mapped AS (SELECT * FROM mapped_raw WHERE rn = 1),"
+            " bars_raw AS ("
+            "  SELECT ticker, best_bid, best_ask, volume, quote_factor,"
+            "         row_number() OVER (PARTITION BY ticker ORDER BY volume DESC) AS rn"
+            "  FROM read_parquet($raw)"
+            "  WHERE refdate = $day AND tpmerc IN ('070', '080')"
+            "), bars AS (SELECT * FROM bars_raw WHERE rn = 1)"
+            " SELECT m.ticker, p.underlying, m.maturity, m.side, m.style, m.strike,"
+            "        m.t, m.mid, m.iv, m.delta, m.is_liquid, m.model_version,"
+            "        b.best_bid, b.best_ask, b.volume, b.quote_factor"
+            " FROM read_parquet($metrics) m"
+            " JOIN mapped p ON p.option_ticker = m.ticker"
+            " LEFT JOIN bars b ON b.ticker = m.ticker"
+            " WHERE m.refdate = $day"
+            " ORDER BY p.underlying, m.maturity, m.side, m.ticker",
+            {
+                "raw": [str(path) for path in raw_paths],
+                "metrics": [str(path) for path in metric_paths],
+                "day": session,
+            },
+        )
+        options: list[FilterHistoryOption] = []
+        counts: dict[str, dict[str, int]] = {}
+        for row in rows:
+            factor = int(row[15]) if row[15] else 1
+            bid = None if row[12] is None or int(row[12]) <= 0 else float(row[12]) / factor / 100.0
+            ask = None if row[13] is None or int(row[13]) <= 0 else float(row[13]) / factor / 100.0
+            option = FilterHistoryOption(
+                ticker=str(row[0]),
+                underlying=str(row[1]),
+                maturity=row[2],
+                side=str(row[3]),
+                style=None if row[4] is None else str(row[4]),
+                strike_cents=int(row[5]),
+                t=None if row[6] is None else float(row[6]),
+                mid_cents=None if row[7] is None else float(row[7]),
+                iv_pct=None if row[8] is None else float(row[8]),
+                delta=None if row[9] is None else float(row[9]),
+                is_liquid=bool(row[10]),
+                model_version=int(row[11]),
+                bid_brl=bid,
+                ask_brl=ask,
+                volume_brl=None if row[14] is None else float(row[14]) / 100.0,
+                quote_factor=factor,
+            )
+            options.append(option)
+            bucket = counts.setdefault(
+                option.underlying, {"n_series": 0, "n_expiries": 0, "n_liquid_series": 0}
+            )
+            bucket["n_series"] += 1
+            if option.is_liquid:
+                bucket["n_liquid_series"] += 1
+        expiries: dict[str, set[date]] = {}
+        for option in options:
+            expiries.setdefault(option.underlying, set()).add(option.maturity)
+        for paper, maturities in expiries.items():
+            counts[paper]["n_expiries"] = len(maturities)
+        return FilterHistorySession(
+            session=session,
+            options=tuple(options),
+            counts=counts,
+        )
+
+    def _filter_history_spots(
+        self, start: date, end: date
+    ) -> dict[date, dict[str, FilterHistorySpot]]:
+        """Fechamento + book do papel à vista (`010` antes de `020`) por sessão."""
+        raw_paths = self._partitions(None)
+        if not raw_paths:
+            return {}
+        rows = self._fetch(
+            "SELECT ticker, refdate, close, best_bid, best_ask, volume, quote_factor"
+            " FROM ("
+            "  SELECT ticker, refdate, close, best_bid, best_ask, volume, quote_factor,"
+            "         row_number() OVER (PARTITION BY ticker, refdate"
+            "           ORDER BY CASE WHEN tpmerc = '010' THEN 0 ELSE 1 END) AS rn"
+            "  FROM read_parquet(?)"
+            "  WHERE tpmerc IN ('010', '020') AND refdate BETWEEN ? AND ?"
+            ") WHERE rn = 1 ORDER BY refdate, ticker",
+            raw_paths,
+            start,
+            end,
+        )
+        result: dict[date, dict[str, FilterHistorySpot]] = {}
+        for row in rows:
+            factor = int(row[6]) if row[6] else 1
+            result.setdefault(row[1], {})[str(row[0])] = FilterHistorySpot(
+                close_cents=float(row[2]),
+                bid_brl=(
+                    None
+                    if row[3] is None or int(row[3]) <= 0
+                    else float(row[3]) / factor / 100.0
+                ),
+                ask_brl=(
+                    None
+                    if row[4] is None or int(row[4]) <= 0
+                    else float(row[4]) / factor / 100.0
+                ),
+                volume_brl=None if row[5] is None else float(row[5]) / 100.0,
+                quote_factor=factor,
+            )
+        return result
+
+    def filter_history_month(self, start: date, end: date) -> FilterHistoryReadings:
+        """Leituras em bloco do bloco de sessões `[start, end]` (F19.8).
+
+        Uma consulta por tabela (nunca uma por trilha): `metrics_underlying`
+        (campos de papel do filtro + `spot`), `metrics_stock` (retornos, RSI e os
+        demais campos de papel), `metrics_term` (forward do vencimento, usado só
+        como desempate do ATM) e o fechamento/book do papel à vista. O comando
+        chama isto uma vez por mês, com o bloco estendido até a saída da última
+        sessão do mês.
+        """
+        underlying_paths = self._partitions_for("metrics_underlying", None)
+        stock_paths = self._partitions_for("metrics_stock", None)
+        term_paths = self._partitions_for("metrics_term", None)
+        underlying: dict[date, dict[str, dict[str, object]]] = {}
+        stock: dict[date, dict[str, dict[str, object]]] = {}
+        forwards: dict[date, dict[str, dict[date, float]]] = {}
+        if underlying_paths:
+            for row in self._fetch(
+                "SELECT refdate, underlying, spot, iv_atm_30d, iv_pct_252, iv_rank_252,"
+                "       rv20, rv30, vrp, days_to_liquidate, forward_30d,"
+                "       exp_move_1s_30d, model_version"
+                " FROM read_parquet(?) WHERE refdate BETWEEN ? AND ?",
+                underlying_paths,
+                start,
+                end,
+            ):
+                underlying.setdefault(row[0], {})[str(row[1])] = {
+                    "spot": row[2],
+                    "iv_atm_30d": row[3],
+                    "iv_pct_252": row[4],
+                    "iv_rank_252": row[5],
+                    "rv20": row[6],
+                    "rv30": row[7],
+                    "vrp": row[8],
+                    "days_to_liquidate": row[9],
+                    "forward_30d": row[10],
+                    "exp_move_1s_30d": row[11],
+                    "model_version": row[12],
+                }
+        if stock_paths:
+            for row in self._fetch(
+                "SELECT refdate, ticker, ret_5d_pct, ret_20d_pct, ret_60d_pct,"
+                "       ret_252d_pct, rsi14, atr14_pct, adx14, beta_252,"
+                "       dist_high_252_pct, dist_low_252_pct, vol_rel_20, rv_cc_30,"
+                "       div_yield_ttm_pct, max_drawdown_252_pct, stock_version"
+                " FROM read_parquet(?) WHERE refdate BETWEEN ? AND ?",
+                stock_paths,
+                start,
+                end,
+            ):
+                stock.setdefault(row[0], {})[str(row[1])] = {
+                    "ret_5d_pct": row[2],
+                    "ret_20d_pct": row[3],
+                    "ret_60d_pct": row[4],
+                    "ret_252d_pct": row[5],
+                    "rsi14": row[6],
+                    "atr14_pct": row[7],
+                    "adx14": row[8],
+                    "beta_252": row[9],
+                    "dist_high_252_pct": row[10],
+                    "dist_low_252_pct": row[11],
+                    "vol_rel_20": row[12],
+                    "rv_cc_30": row[13],
+                    "div_yield_ttm_pct": row[14],
+                    "max_drawdown_252_pct": row[15],
+                    "stock_version": row[16],
+                }
+        if term_paths:
+            for row in self._fetch(
+                "SELECT refdate, underlying, maturity, forward"
+                " FROM read_parquet(?)"
+                " WHERE refdate BETWEEN ? AND ? AND forward IS NOT NULL",
+                term_paths,
+                start,
+                end,
+            ):
+                forwards.setdefault(row[0], {}).setdefault(str(row[1]), {})[
+                    row[2]
+                ] = float(row[3])
+        return FilterHistoryReadings(
+            underlying=underlying,
+            stock=stock,
+            forwards=forwards,
+            spots=self._filter_history_spots(start, end),
+        )
+
+    def stored_filter_history(
+        self, filter_id: str, prereg_sha256: str | None = None
+    ) -> tuple[dict[str, object], Path, str]:
+        """Lê o JSON **já gravado** por `b3o filter-history` (F19.9).
+
+        Só leitura de arquivo: não roda o comando, não lê o lake e não aceita
+        caminho. O nome precisa casar `filter-history-<id>-<sha256>.json` com o
+        `id` pedido (regex; nada de `..` ou barra). Mais de um arquivo para o
+        mesmo filtro e sem `prereg_sha256` é `ambiguous_filter_history`.
+        """
+        if not isinstance(filter_id, str) or not filter_id.strip():
+            raise SourceFailure(
+                SourceError(
+                    code="bad_request",
+                    message="filter_id precisa de texto não vazio",
+                    hint="use o id do filtro salvo (GET /api/filters)",
+                )
+            )
+        wanted = filter_id.strip()
+        if not _FILTER_HISTORY_ID.fullmatch(wanted):
+            raise SourceFailure(
+                SourceError(
+                    code="bad_request",
+                    message=f"filter_id inválido ({filter_id!r})",
+                    hint="o id do filtro tem letras, dígitos, '-' e '_' (sem barra nem '..')",
+                )
+            )
+        wanted_sha = None
+        if prereg_sha256 is not None:
+            text = str(prereg_sha256).strip().lower()
+            if not _FILTER_HISTORY_SHA.fullmatch(text):
+                raise SourceFailure(
+                    SourceError(
+                        code="bad_request",
+                        message=f"prereg_sha256 inválido ({prereg_sha256!r})",
+                        hint="use o sha256 de 64 hex do arquivo de pré-registro",
+                    )
+                )
+            wanted_sha = text
+        root = self.data_dir / "out"
+        found: list[tuple[str, Path]] = []
+        if root.is_dir():
+            for path in sorted(root.glob(f"filter-history-{wanted}-*.json")):
+                match = _FILTER_HISTORY_FILE.fullmatch(path.name)
+                if match is None or match.group(1) != wanted:
+                    continue
+                if wanted_sha is not None and match.group(2) != wanted_sha:
+                    continue
+                found.append((match.group(2), path))
+        if not found:
+            hint = (
+                f"rode `b3o filter-history --filter {wanted} --prereg <arquivo>` "
+                "e confira data/out"
+            )
+            if wanted_sha is not None:
+                hint = f"nenhum arquivo para {wanted} com o pré-registro {wanted_sha}; " + hint
+            raise SourceFailure(
+                SourceError(
+                    code="filter_history_missing",
+                    message=f"não há histórico condicional gravado para o filtro {wanted}",
+                    hint=hint,
+                )
+            )
+        if len(found) > 1:
+            hashes = ", ".join(sha for sha, _path in found)
+            raise SourceFailure(
+                SourceError(
+                    code="ambiguous_filter_history",
+                    message=(
+                        f"há {len(found)} históricos gravados para o filtro {wanted}"
+                    ),
+                    hint=f"informe prereg_sha256 (um de: {hashes})",
+                )
+            )
+        sha, path = found[0]
+        try:
+            raw = path.read_bytes()
+        except OSError as exc:
+            raise SourceFailure(
+                SourceError(
+                    code="filter_history_corrupt",
+                    message=f"histórico ilegível em {path}: {exc}",
+                    hint="o arquivo não é recriado pela tool; rode `b3o filter-history` de novo",
+                )
+            ) from exc
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise SourceFailure(
+                SourceError(
+                    code="filter_history_corrupt",
+                    message=f"JSON inválido em {path}: {exc}",
+                    hint="o arquivo não é recortado nem consertado pela tool",
+                )
+            ) from exc
+        if (
+            not isinstance(data, dict)
+            or data.get("kind") != "filter_history"
+            or data.get("schema_version") != 1
+        ):
+            raise SourceFailure(
+                SourceError(
+                    code="filter_history_corrupt",
+                    message=f"histórico com schema desconhecido em {path}",
+                    hint="esperado kind=filter_history e schema_version=1",
+                )
+            )
+        return data, path, hashlib.sha256(raw).hexdigest()
 
     def series(
         self,
@@ -10956,6 +11357,10 @@ __all__ = [
     "EventRow",
     "EventsDetail",
     "Executability",
+    "FilterHistoryOption",
+    "FilterHistoryReadings",
+    "FilterHistorySession",
+    "FilterHistorySpot",
     "Health",
     "HistoryRow",
     "LegExecutability",

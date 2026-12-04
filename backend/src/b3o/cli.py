@@ -98,6 +98,7 @@ from b3o.ingest.validate import ValidationReport, validate_cotahist
 from b3o.journal import FilterHitRecord, SavedFilterRecord
 from b3o.journal_eval import evaluate_predictions
 from b3o.metrics.backtest import run_backtest
+from b3o.metrics.filter_history import run_filter_history
 from b3o.metrics.pipeline import run_metrics
 from b3o.metrics.stock import STOCK_VERSION, run_stock_metrics
 from b3o.query.service import (
@@ -2502,6 +2503,75 @@ def backtest(
     target = settings.data_dir / "out" / "backtest.md"
     _write_text_atomic(target, run.markdown)
     typer.echo(f"relatório  {target}")
+
+
+@app.command()
+def filter_history(
+    config: Annotated[
+        Path, typer.Option("--config", help="caminho do config.yaml (chaves planas, P-B)")
+    ] = DEFAULT_CONFIG_PATH,
+    filter_id: Annotated[
+        str, typer.Option("--filter", help="id do filtro salvo (GET /api/filters)")
+    ] = ...,
+    prereg: Annotated[
+        Path,
+        typer.Option("--prereg", help="arquivo de pré-registro commitado (bloco de máquina)"),
+    ] = ...,
+    prereg_commit: Annotated[
+        str | None,
+        typer.Option("--prereg-commit", help="sha do commit do pré-registro (prova no aceite)"),
+    ] = None,
+    prereg_committed_at: Annotated[
+        str | None,
+        typer.Option(
+            "--prereg-committed-at",
+            help="data ISO do commit do pré-registro (não pode ser futura)",
+        ),
+    ] = None,
+    trails_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--trails-dir",
+            help="diretório das trilhas (default: <data>/out/f19-c-<última sessão>)",
+        ),
+    ] = None,
+) -> None:
+    """Histórico condicional do filtro: distribuição passada, não previsão (F19.7–F19.9).
+
+    Lê o filtro do PostgreSQL por **id + versão do pré-registro**, confere a
+    definição canônica e mede as três estruturas fixas em 2024-2025 (desenvolvimento)
+    e 2026, com a base incondicional ao lado. Não conta acerto, não ordena filtros
+    nem estruturas e não grava no lake: o JSON agregado vai para `data/out/` e as
+    trilhas completas para o diretório de auditoria.
+    """
+    try:
+        settings = load_config(config)
+    except SourceFailure as exc:
+        typer.secho(f"config     {exc.code}: {exc.message}", fg=typer.colors.RED, err=True)
+        typer.secho(f"           dica: {exc.hint}", err=True)
+        raise typer.Exit(code=1) from exc
+    configure_logging(settings.log_level)
+
+    try:
+        service = QueryService(settings.data_dir)
+        result = run_filter_history(
+            settings,
+            service,
+            filter_id=filter_id,
+            prereg_path=prereg,
+            prereg_commit=prereg_commit,
+            prereg_committed_at=prereg_committed_at,
+            trails_dir=trails_dir,
+        )
+    except SourceFailure as exc:
+        typer.secho(
+            f"histórico  {exc.code}: {exc.message}", fg=typer.colors.RED, err=True
+        )
+        typer.secho(f"           dica: {exc.hint}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    for line in result.summary:
+        typer.echo(line)
 
 
 @app.command()

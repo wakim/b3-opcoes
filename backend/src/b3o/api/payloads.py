@@ -642,6 +642,38 @@ def filter_matches_payload(
     return payload
 
 
+def filter_history_payload(
+    service: QueryService,
+    filter_id: str,
+    prereg_sha256: str | None = None,
+) -> dict[str, Any]:
+    """`GET /api/filters/{id}/history` / tool `filter_history` (F19.9).
+
+    Lê o JSON **já gravado** por `b3o filter-history` e o serve no envelope
+    canônico; `as_of_session`/`model_version` vêm do arquivo, não do lake atual
+    (a resposta não muda quando o lake avança). Não roda o comando, não lê o
+    lake e não recalcula nada. `meta.path`/`meta.sha256` confirmam o arquivo e
+    `meta.prereg_sha256` repete o pré-registro que o produziu.
+    """
+    data, path, sha = service.stored_filter_history(filter_id, prereg_sha256)
+    payload = envelope(
+        data,
+        as_of_session=data.get("as_of_session"),  # type: ignore[arg-type]
+        model_version=data.get("model_version"),  # type: ignore[arg-type]
+    )
+    prereg = data.get("prereg")
+    payload["meta"] = {
+        "path": str(path),
+        "sha256": sha,
+        "prereg_sha256": (
+            None if not isinstance(prereg, Mapping) else prereg.get("sha256")
+        ),
+        "schema_version": data.get("schema_version"),
+        "kind": data.get("kind"),
+    }
+    return payload
+
+
 def positions_payload(
     service: QueryService,
     date: Any = None,

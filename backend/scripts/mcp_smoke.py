@@ -67,6 +67,7 @@ TOOLS = (
     "brief",
     "filters",
     "filter_save",
+    "filter_history",
 )
 STRUCTURE = {
     "underlying": TICKER,
@@ -503,6 +504,11 @@ def verify_limits_and_banned() -> None:
         "net_premium_with_cost_brl",
         "total_pct_of_premium",
         "no_premium",
+        # F19.8: código de void do pré-registro (`no_premium_pct`), não
+        # vocabulário preditivo — mesmo precedente dos nomes acima.
+        "no_premium_pct",
+        # F19.8: `basis` das estruturas no contrato f19 §5.2 (denominador do %).
+        "gross_premium",
         # F19.1: nome de campo do contrato f19 §3.1, não vocabulário preditivo.
         "theta_pct_premium",
     ):
@@ -597,7 +603,8 @@ async def main_async() -> int:
         check(
             names == list(TOOLS),
             f"tools/list = as {len(TOOLS)} tools "
-            "(F3/F4 + entry_sheet + positions + context + brief + filters + filter_save)",
+            "(F3/F4 + entry_sheet + positions + context + brief + filters + filter_save "
+            "+ filter_history)",
             json.dumps(names),
         )
         for tool in tools.tools:
@@ -715,6 +722,57 @@ async def main_async() -> int:
                 filter_match_body == http_filter_match,
                 "MCP = HTTP em filters(filter_id) (acertos)",
             )
+
+        # F19.9: a tool do histórico condicional só lê o JSON gravado. Sem o
+        # arquivo, o erro é explícito (não depende de o run ter acontecido).
+        missing_history = await call(client, "filter_history", {"filter_id": "999999"})
+        check(
+            (missing_history.get("error") or {}).get("code") == "filter_history_missing",
+            "filter_history sem arquivo -> filter_history_missing",
+            json.dumps(missing_history.get("error")),
+        )
+        # O histórico é de **uma versão** do filtro: a lista ativa
+        # (`filters` sem histórico) pode mostrar outra versão, então as versões
+        # vêm de `GET /api/filters?history=true`.
+        all_filters = (
+            (await http_get(http, "/api/filters?history=true&max_rows=60")).get("data")
+            or {}
+        ).get("filters") or []
+        history: dict[str, Any] | None = None
+        for item in all_filters:
+            body = await call(client, "filter_history", {"filter_id": str(item["id"])})
+            if isinstance(body.get("data"), dict) and body["data"].get("results"):
+                history = body
+                break
+        if history is not None:
+            data = history["data"]
+            check(
+                isinstance(history.get("meta"), dict)
+                and isinstance(data.get("prereg"), dict),
+                "filter_history do exemplo traz meta e prereg",
+                json.dumps(history.get("error")),
+            )
+            check(
+                str(history["meta"].get("prereg_sha256"))
+                == str(data["prereg"].get("sha256")),
+                "filter_history: sha do pré-registro no dado e no meta",
+            )
+            check(
+                data.get("results", {}).get("2024-2025") is not None
+                and data.get("results", {}).get("2026") is not None,
+                "filter_history traz as duas amostras",
+            )
+            check(
+                any("distribuição passada" in str(note) for note in data.get("notes", [])),
+                "filter_history com a nota 'distribuição passada'",
+            )
+            check(
+                data.get("filter", {}).get("versao") == int(data["filter"]["versao"]),
+                "filter_history publica `filter.versao` como inteiro",
+                repr(data.get("filter", {}).get("versao")),
+            )
+        else:
+            print("  · filter_history: nenhum histórico gravado (prova pulada)")
 
         # ADR-045: `writes_require_token` existe só no HTTP (não é dado do lake).
         http_health_data = dict(http_health.get("data") or {})

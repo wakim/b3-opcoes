@@ -195,6 +195,15 @@ TOOL_FILTER_SAVE = (
     "prever retorno: a tool só persiste a definição, não avalia nem sugere nada."
 )
 
+TOOL_FILTER_HISTORY = (
+    "Histórico condicional já gravado por `b3o filter-history`: distribuição do P&L líquido de "
+    "custo das estruturas pré-registradas, lado a lado com a base incondicional, por amostra "
+    "(2024-2025 e 2026), com o sha do pré-registro, o commit e a sessão do arquivo. Use quando "
+    "o dono quiser reler a medição já gravada de um filtro salvo. Não use para prever retorno, "
+    "para escolher filtro ou estrutura nem para comparar filtros por mérito: a tool só lê o "
+    "arquivo, não roda nada e não classifica nada. Distribuição passada, não previsão."
+)
+
 
 def _safe(builder: Callable[[], dict[str, Any]]) -> dict[str, Any]:
     """Executa o construtor de payload; falha de dado vira erro estruturado."""
@@ -468,12 +477,25 @@ def filter_save(name: str, definition: list[dict[str, Any]]) -> dict[str, Any]:
     )
 
 
+@mcp.tool(description=TOOL_FILTER_HISTORY)
+def filter_history(
+    filter_id: str, prereg_sha256: str | None = None
+) -> dict[str, Any]:
+    """Histórico condicional gravado do filtro (distribuição, base ao lado)."""
+    return _safe(
+        lambda: payloads.filter_history_payload(
+            get_service(), filter_id, prereg_sha256
+        )
+    )
+
+
 __all__ = [
     "TOOL_BRIEF",
     "TOOL_CHAIN",
     "TOOL_CONTEXT",
     "TOOL_ENTRY_SHEET",
     "TOOL_EVENTS",
+    "TOOL_FILTER_HISTORY",
     "TOOL_FILTER_SAVE",
     "TOOL_FILTERS",
     "TOOL_HEALTH",

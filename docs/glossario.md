@@ -212,7 +212,7 @@ O gráfico "Fechamento do papel" mostra esse número pregão a pregão. Desdobra
 
 ## Cenário (spot × IV × dias)
 
-**O que é** — o P&L da estrutura sob uma grade fixa: 5 preços do papel (`0,8–1,2 × S`), 3 choques de IV (`−5/0/+5` pontos) e 3 horizontes (`0/7/15` dias úteis) = **45 pontos**. As opções são reaprecificadas com Black-76, com o forward deslocado junto com o spot e o tempo reduzido; em `T' = 0` vale o intrínseco.
+**O que é** — o P&L da estrutura sob uma grade fixa: 5 preços do papel (`0,8–1,2 × S`), 3 choques de IV (`−5/0/+5` pontos) e 3 horizontes (`0/7/15` dias úteis) = **45 pontos**. As opções são reaprecificadas com Black-76 e o forward acompanha o spot **e o tempo** (ADR-115): `F' = s'·e^{c·T'}`, com `c = ln(F/S)/T` o carregamento do próprio vencimento e `T'` o prazo que resta. Com o spot parado, o tempo só tira o decaimento do prêmio; o forward do prazo inteiro não é aplicado a um prazo menor (até 04/12/2026 era, e a coberta PETR4 de 19/11 a 15 dias saía R$ 78,14 em vez de R$ 95,85). Em 0 dia o forward é `F·s'/S`, como sempre; em `T' = 0` vale o intrínseco.
 
 **Erro comum** — ler cenário como probabilidade. Não há peso, não há densidade neutra ao risco, não há "probabilidade de lucro" na v1 — a grade é **descritiva**. Outro erro é supor que o cenário de 0 dias com o spot de hoje tem P&L zero por construção: ele reproduz o preço da sessão (a IV gravada é a que inverteu aquele preço), então fica a centavos de zero — a diferença é o ruído de tick.
 
@@ -224,7 +224,7 @@ O gráfico "Fechamento do papel" mostra esse número pregão a pregão. Desdobra
 
 **Erro comum** — somar prêmios como se fossem gregas, ou esquecer o sinal da perna vendida. Numa coberta, o delta agregado é ~49 ações (100 da ação − 51 da call), não 100.
 
-**Na estrutura (F4)** — `delta`, `gamma`, `theta_brl` e `vega_brl` agregados. Perna sem grega gravada contribui 0 (o campo da perna mostra `null`); a soma não inventa número.
+**Na estrutura (F4)** — `delta`, `gamma`, `theta_brl` e `vega_brl` agregados. Perna de opção sem alguma grega gravada (por exemplo, série sem IV) contribui 0 naquela grega e a estrutura sai com a flag **`gregas_parciais`** — inclusive com `scenarios=false` —, a mesma convenção da posição da carteira: o total subestima a exposição e não deve ser lido como completo. Sem a flag, todas as pernas têm grega.
 
 **No MCP (F3)** — cada vencimento traz `iv_atm`, `atm_ticker`/`atm_side` (código e lado da série usada nessa IV), `forward_brl`/`forward_method`, `exp_move_1s` e as contagens `n_strikes` (strikes distintos com série no dia) e `n_liquid_strikes` (quantos têm ao menos uma série na regra §6.9). A contagem é do dia, não do histórico.
 

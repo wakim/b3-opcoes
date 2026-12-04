@@ -12,7 +12,8 @@ gregas gravadas) e devolve o que é matemática, sem I/O, sem DuckDB e sem numpy
   inclinação do último segmento aponta para lá — as magnitudes saem `None` + flag;
 - **capital comprometido**: o débito quando há débito, a perda máxima quando há
   crédito (nunca margem: ela não está no dado);
-- **gregas agregadas**: `Σ sign × quantity × grega` (ação: Δ = 1, Γ = Θ = ν = 0);
+- **gregas agregadas**: `Σ sign × quantity × grega` (ação: Δ = 1, Γ = Θ = ν = 0); perna
+  de opção sem grega → `greeks_complete=False` + flag `gregas_parciais`;
 - **cenários**: 5 spots × 3 choques de IV × 3 horizontes = 45 pontos, com a opção
   reaprecificada por Black-76 (`derive/iv.py`) e o DF restante da curva DI da
   sessão (`log_df_interp_or_none`, nunca extrapolado).
@@ -225,6 +226,9 @@ class StructureResult:
     p_breakeven_rn_flags: list[str] = field(default_factory=list)
     """`no_atm_iv`, `no_forward` e/ou `breakeven_side_undefined`, quando aplicável."""
 
+    greeks_complete: bool = True
+    """`False` quando alguma perna de opção não tem as quatro gregas (flag `gregas_parciais`)."""
+
 
 def evaluate(
     legs: Sequence[StructureLeg],
@@ -331,7 +335,9 @@ def evaluate(
         [*kinks, *breakevens],
         must_keep=breakevens,
     )
-    delta, gamma, theta, vega = _aggregate_greeks(resolved)
+    delta, gamma, theta, vega, greeks_complete = _aggregate_greeks(resolved)
+    if not greeks_complete:
+        flags.add("gregas_parciais")
 
     return StructureResult(
         structure_version=structure_version,
@@ -359,6 +365,7 @@ def evaluate(
         flags=sorted(flags),
         p_breakeven_rn=rn_rows,
         p_breakeven_rn_flags=rn_flags,
+        greeks_complete=greeks_complete,
     )
 
 
@@ -651,24 +658,36 @@ def _slope_at(
 # --------------------------------------------------------------------------- #
 
 
-def _aggregate_greeks(legs: Sequence[StructureLeg]) -> tuple[float, float, float, float]:
+def _aggregate_greeks(legs: Sequence[StructureLeg]) -> tuple[float, float, float, float, bool]:
     """`Σ sign × quantity × grega`; ação entra com Δ = 1 e Γ = Θ = ν = 0.
 
-    Perna sem grega gravada contribui `0` (o `None` continua visível no campo da
-    perna; a agregação é sobre o que existe — contrato §3.4, sem flag `no_greeks`).
+    Perna de opção sem alguma grega contribui `0` naquela grega **e** o terceiro
+    valor devolvido (`complete`) fica `False` — mesma convenção de
+    `position.aggregate_greeks` (`gregas_parciais`). Reimplementada aqui porque
+    `position` importa este módulo (importar de volta fecharia o ciclo).
     """
     delta = gamma = theta = vega = 0.0
+    complete = True
     for leg in legs:
         sign = _sign(leg.side)
         quantity = leg.quantity
         if leg.kind == "stock":
             delta += sign * quantity
             continue
-        delta += sign * quantity * (leg.delta or 0.0)
-        gamma += sign * quantity * (leg.gamma or 0.0)
-        theta += sign * quantity * (leg.theta_brl or 0.0)
-        vega += sign * quantity * (leg.vega_brl or 0.0)
-    return delta, gamma, theta, vega
+        if any(
+            value is None or not math.isfinite(value)
+            for value in (leg.delta, leg.gamma, leg.theta_brl, leg.vega_brl)
+        ):
+            complete = False
+        delta += sign * quantity * _finite_or_zero(leg.delta)
+        gamma += sign * quantity * _finite_or_zero(leg.gamma)
+        theta += sign * quantity * _finite_or_zero(leg.theta_brl)
+        vega += sign * quantity * _finite_or_zero(leg.vega_brl)
+    return delta, gamma, theta, vega, complete
+
+
+def _finite_or_zero(value: float | None) -> float:
+    return value if value is not None and math.isfinite(value) else 0.0
 
 
 # --------------------------------------------------------------------------- #
@@ -719,7 +738,9 @@ def _scenario_grid(
                         total += sign * leg.quantity * spot_scenario
                         continue
                     time_left = max(time_to_expiry - days / SESSIONS_PER_YEAR, 0.0)
-                    forward_scenario = forward_brl * spot_scenario / spot_brl
+                    forward_scenario = _rolled_forward(
+                        forward_brl, spot_brl, spot_scenario, time_to_expiry, time_left
+                    )
                     strike = leg.strike_brl or 0.0
                     if time_left == 0.0:
                         value = _intrinsic(leg, forward_scenario, strike)
@@ -741,6 +762,27 @@ def _scenario_grid(
                     )
                 )
     return rows, causes
+
+
+def _rolled_forward(
+    forward_brl: float,
+    spot_brl: float,
+    spot_scenario: float,
+    time_to_expiry: float,
+    time_left: float,
+) -> float:
+    """Forward do cenário com o carry rolado até o prazo restante (ADR-115).
+
+    `F' = s'·exp(c·T')`, `c = ln(F/S)/T` tirado do próprio vencimento (coerente
+    com F, S e T gravados). Com `T' = T` (horizonte 0) isto é `s'·F/S`, e esse
+    caso usa a forma direta para reproduzir o valor anterior bit a bit; sem prazo
+    (`T = 0`) também. Usar `F·s'/S` com prazo menor carregaria o carry do prazo
+    inteiro para um vencimento mais curto.
+    """
+    if time_to_expiry <= 0.0 or time_left >= time_to_expiry:
+        return forward_brl * spot_scenario / spot_brl
+    carry = math.log(forward_brl / spot_brl) / time_to_expiry
+    return spot_scenario * math.exp(carry * time_left)
 
 
 def _remaining_df(

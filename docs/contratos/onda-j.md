@@ -153,15 +153,19 @@ perda/ganho ilimitado. Devolver **ordenado, único** (tolerância `1e-9`), sem `
 
 `Σ sign × quantity × grega_da_perna`. Ação: `Δ = 1`, `Γ = Θ = ν = 0` (não se inventa decaimento).
 Valores como gravados: `Θ` em R$/ação/dia útil, `ν` em R$/ação/1 vol pt, `Γ` por ação na unidade
-de `F`. Perna sem grega gravada contribui `0` e a flag `no_greeks` **não** é criada nesta onda (o
-`delta` nulo aparece no campo da perna); a agregação é sobre o que existe — documentado.
+de `F`. Perna de opção sem alguma das quatro gregas contribui `0` naquela grega **e** a estrutura
+sai com a flag `gregas_parciais` (mesma convenção de
+`position.aggregate_greeks`; regra 5 do AGENTS: ausência não vira zero silencioso). A flag vale
+também com `scenarios=false`. Com todas as pernas com grega, o valor é o de sempre e a flag não aparece.
 
 ### 3.5 Cenários (`scenarios=True`, default)
 
 Grade fixa: spot `× {0,80; 0,90; 1,00; 1,10; 1,20}` (5) × choque de IV `{−5, 0, +5}` pontos (3) ×
 dias à frente `{0, 7, 15}` (3) = **45 pontos** (≤ 60). Cada ponto:
 
-- opção: `F' = F × s'/S`, `σ' = (iv_pct + choque)/100` (IV gravada em % a.a., choque em pontos),
+- opção: `F' = s'·exp(c·T')` com carry `c = ln(F/S)/t` do próprio vencimento (ADR-115: o forward
+  rola com o prazo; `F × s'/S` carregaria o carry do prazo inteiro para um prazo menor). Com
+  `dias = 0` (`T' = t`) é exatamente `F × s'/S`, igual ao valor anterior; `t = 0` também. `σ' = (iv_pct + choque)/100` (IV gravada em % a.a., choque em pontos),
   `T' = max(t − dias/252, 0)`; `T' = 0` → intrínseco (`max(F'−K,0)`/`max(K−F',0)`, `DF = 1`);
   senão `black76_*` de `derive/iv.py` com `DF' = exp(log_df_interp_or_none(du − dias, curva))`,
   `du = round(t × 252)`;
@@ -176,6 +180,9 @@ Sanidade interna: em `(s' = S, choque = 0, dias = 0)` o P&L é `≈ 0` (o valor 
 gravada reproduz o `mid`, que é o preço usado na inversão; ADR-017).
 
 ### 3.6 Curva de payoff (gráfico)
+
+*(Sem mudança nesta revisão: payoff, breakeven e extremos continuam no vencimento, sem forward,
+DF ou IV.)*
 
 Grade base de **41 pontos** entre `0,6·S` e `1,4·S`, acrescida de todo strike e todo breakeven
 dentro do intervalo; ordenada e única, **capada em 60** (se passar, preserva strikes e breakevens e
@@ -206,7 +213,7 @@ scenarios: list[ScenarioRow(spot_brl, iv_shift_pts, days_forward, pnl_brl)] | No
 flags: list[str]
 ```
 
-Flags (nomes estáveis, ordem alfabética): `capital_over`, `forward_unavailable`, `illiquid_leg`,
+Flags (nomes estáveis, ordem alfabética): `capital_over`, `forward_unavailable`, `gregas_parciais`, `illiquid_leg`,
 `no_iv`, `no_rates`, `scenarios_unavailable`, `unbounded_gain`, `unbounded_loss`.
 
 ## 4. `QueryService.structure_eval` (F4.2)

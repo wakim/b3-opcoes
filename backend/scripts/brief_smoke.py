@@ -28,7 +28,7 @@ BANNED = re.compile(
     r"signal_class|premium_rich|premium_cheap|acerto|ranking|caro|barato|recomend",
     re.IGNORECASE,
 )
-SECTIONS = ["health", "positions", "liquid", "agenda", "notes"]
+SECTIONS = ["health", "positions", "filters", "liquid", "agenda", "notes"]
 INCLUDE = "fronts,vol_clean,skew_pct,changes"
 # O brief resume os eventos: estes campos do `event_moves` do `context` ficam de fora.
 EVENT_DROP = {"past", "t1", "t2", "status", "maturity_1", "maturity_2", "maturity_3", "iv1_pct", "iv2_pct"}
@@ -144,6 +144,50 @@ def main() -> int:
             "positions.open = lista de /api/positions",
             f"{len(listed)} posição(ões)",
         )
+
+        # ----- filtros salvos (F19.6)
+        brief_filters = data["filters"]
+        check(
+            isinstance(brief_filters.get("rows"), list)
+            and isinstance(brief_filters.get("flags"), list),
+            "filters.rows e filters.flags são listas",
+            f"{len(brief_filters.get('rows') or [])} filtro(s)",
+        )
+        saved = http.get("/api/filters").json()["data"]["filters"]
+        evaluated = brief_filters.get("evaluated_session")
+        check(
+            evaluated is None or evaluated == session,
+            "filters.evaluated_session é a sessão ou null",
+            str(evaluated),
+        )
+        if saved and evaluated == session:
+            filter_id = saved[0]["id"]
+            matches = http.get(
+                f"/api/filters/{filter_id}/matches",
+                params={"date": session, "max_rows": 60},
+            ).json()
+            row = next(
+                (
+                    item
+                    for item in brief_filters["rows"]
+                    if item["filter_id"] == filter_id
+                ),
+                None,
+            )
+            check(
+                row is not None
+                and row["matched"] == matches["meta"]["total"]
+                and row["matched"] == len(row["subjects"]),
+                "filters: matched = total de /api/filters/{id}/matches da sessão",
+                f"{None if row is None else row['matched']} × {matches['meta']['total']}",
+            )
+        else:
+            check(
+                brief_filters["rows"] == []
+                or saved,
+                "filters: sem avaliação da sessão, rows vem da tabela (nunca inventado)",
+                "sem filtro salvo" if not saved else f"avaliada em {evaluated}",
+            )
 
         # ----- liquid contra o screen (todas as páginas)
         screen = screen_all(http, session)

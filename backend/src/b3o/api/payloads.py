@@ -518,6 +518,130 @@ def entry_sheet_payload(
     return payload
 
 
+def _filter_view_payload(view: Any) -> dict[str, Any]:
+    """`FilterView` → dict JSON (a definição volta como foi gravada)."""
+    return {
+        "id": view.id,
+        "name": view.name,
+        "version": view.version,
+        "definition": jsonable(view.definition),
+        "level": view.level,
+        "created_at": view.created_at.isoformat(),
+        "archived_at": None if view.archived_at is None else view.archived_at.isoformat(),
+        "active": view.active,
+    }
+
+
+def filters_payload(
+    service: QueryService,
+    name: Any = None,
+    history: bool = False,
+    max_rows: int | None = DEFAULT_MAX_ROWS,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """`GET /api/filters` / tool `filters`: versões salvas, ativas por padrão.
+
+    `history=true` devolve todas as versões; `history=false` só a última de cada
+    nome (`active=true`) — `archived_at` fica sempre `null` (ADR-107).
+    """
+    limit = clamp_page_size(max_rows)
+    start = parse_offset(offset)
+    views, total = service.saved_filters(
+        name=None if name is None or not str(name).strip() else str(name),
+        history=bool(history),
+        max_rows=limit,
+        offset=start,
+    )
+    payload = envelope(
+        {"filters": [_filter_view_payload(view) for view in views]},
+        as_of_session=service._session(None),
+        model_version=service._model_version_for(),
+        list_key="filters",
+        total=total,
+    )
+    meta = payload["meta"]
+    next_offset = start + int(meta["returned"])
+    meta["offset"] = start
+    meta["next_offset"] = next_offset if next_offset < total else None
+    return payload
+
+
+def filter_save_payload(
+    service: QueryService,
+    body: Any,
+    *,
+    via_mcp: bool = False,
+) -> dict[str, Any]:
+    """`POST /api/filters` / tool `filter_save`: grava versão nova (append-only).
+
+    As duas bordas chamam o **mesmo** `QueryService.save_filter`; a validação da
+    definição mora só em `derive.filters.parse_definition`. Pelo MCP não há
+    `X-App-Token`: com `APP_TOKEN` configurado a tool recusa com `unauthorized`
+    e manda usar o POST (ADR-045: token vazio mantém a escrita aberta).
+    """
+    if via_mcp:
+        from b3o.api.auth import write_token_required
+
+        if write_token_required():
+            raise SourceFailure(
+                SourceError(
+                    code="unauthorized",
+                    message="filter_save pelo MCP exige o token de escrita do servidor",
+                    hint="com APP_TOKEN configurado, use POST /api/filters com X-App-Token",
+                )
+            )
+    view = service.save_filter(body)
+    return envelope(
+        {"filter": _filter_view_payload(view)},
+        as_of_session=service._session(None),
+        model_version=service._model_version_for(),
+    )
+
+
+def filter_matches_payload(
+    service: QueryService,
+    filter_id: str,
+    date: Any = None,
+    direction: str = "bought",
+    max_rows: int | None = DEFAULT_MAX_ROWS,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """`GET /api/filters/{id}/matches` / tool `filters(filter_id=...)`.
+
+    Ordem neutra (`underlying`, `ticker`, `maturity`), `meta.total` antes da
+    página e `next_offset` honesto; nenhum número é calculado aqui.
+    """
+    limit = clamp_page_size(max_rows)
+    start = parse_offset(offset)
+    detail = service.filter_matches(
+        filter_id,
+        _as_date(date),
+        direction=direction,
+        max_rows=limit,
+        offset=start,
+    )
+    data = {
+        "filter": _filter_view_payload(detail.filter),
+        "level": detail.level,
+        "rows": detail.rows,
+        "counts": dict(detail.counts),
+        "notes": list(detail.notes),
+        "flags": list(detail.flags),
+    }
+    payload = envelope(
+        data,
+        as_of_session=detail.as_of_session,
+        model_version=detail.model_version,
+        list_key="rows",
+        total=detail.total,
+    )
+    meta = payload["meta"]
+    next_offset = start + int(meta["returned"])
+    meta["offset"] = start
+    meta["next_offset"] = next_offset if next_offset < detail.total else None
+    return payload
+
+
 def positions_payload(
     service: QueryService,
     date: Any = None,

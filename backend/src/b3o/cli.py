@@ -42,6 +42,7 @@ Regras que este arquivo respeita:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import resource
@@ -63,6 +64,11 @@ import pyarrow.parquet as pq
 import typer
 
 from b3o.config import Config, load_config
+from b3o.derive.filters import (
+    FilterDefinitionError,
+    needed_groups,
+    parse_definition,
+)
 from b3o.derive.legs import build_legs
 from b3o.derive.liquidity import (
     DAYS_WINDOW,
@@ -89,11 +95,19 @@ from b3o.ingest.rates import fetch_rates_di
 from b3o.ingest.selic import backfill_selic_flat
 from b3o.ingest.trades_bdi import fetch_trades_bdi
 from b3o.ingest.validate import ValidationReport, validate_cotahist
+from b3o.journal import FilterHitRecord, SavedFilterRecord
 from b3o.journal_eval import evaluate_predictions
 from b3o.metrics.backtest import run_backtest
 from b3o.metrics.pipeline import run_metrics
 from b3o.metrics.stock import STOCK_VERSION, run_stock_metrics
-from b3o.query.service import PrepareState, QueryService, load_prepare_state, save_prepare_state
+from b3o.query.service import (
+    PrepareState,
+    QueryService,
+    filter_state_path,
+    load_filter_state,
+    load_prepare_state,
+    save_prepare_state,
+)
 from b3o.store.lake import read_cotahist_years, write_cotahist_year
 from b3o.store.state import load_ingest_state, skipped_lines_from_report, update_ingest_state
 from b3o.store.stock import metrics_stock_state, read_lending
@@ -342,6 +356,17 @@ def run_prepare(
                     config, check_service.lake_calendar(), client, stamp, quiet=True
                 )
                 lines.extend(macro_lines)
+                # F19.6: o atalho "nada novo" também avalia os filtros — sem este
+                # gancho um watch que responde 304 o dia inteiro nunca gravaria
+                # `filter_hit` (é o caminho normal, como no OI/negócios/agenda).
+                filters_summary, filters_error = _stage(
+                    "filters",
+                    lambda: _evaluate_filters(config, check_service, current),
+                )
+                if filters_error is not None:
+                    lines.append(f"filtros    FALHOU: {filters_error.error.message}")
+                else:
+                    lines.extend(_filters_line(filters_summary or {}))
                 if oi_late_summary is not None:
                     _save_oi_late_state(data_dir, oi_late_summary)
                 _record_aux_failure(data_dir, "trades_bdi", trades_error)
@@ -620,6 +645,18 @@ def run_prepare(
                 lines.append(f"stock      FALHOU: {stock_error.error.message}")
             else:
                 lines.extend(_stock_metrics_lines(stock_summary or {}))
+
+            # 9e. Filtros salvos (F19.6): avalia e grava `filter_hit`. Só roda com
+            #     métricas verdes; falha global do PostgreSQL vira StageFailure e
+            #     filtro individual inválido é isolado no sidecar (não derruba).
+            filters_summary, filters_error = _stage(
+                "filters", lambda: _evaluate_filters(config, service, lake_last)
+            )
+            if filters_error is not None:
+                failures.append(filters_error)
+                lines.append(f"filtros    FALHOU: {filters_error.error.message}")
+            else:
+                lines.extend(_filters_line(filters_summary or {}))
 
         # 9c. Diário (F7): avalia no primeiro pregão posterior a `evaluate_on`.
         #     Só roda com métricas verdes; falha global do lago não vira `void`.
@@ -1451,6 +1488,196 @@ def _refresh_macro(
         f"valid_until {valid}"
     )
     return summary, None, [line]
+
+
+def _filters_fingerprint(records: Iterable[SavedFilterRecord]) -> str:
+    """Impressão digital dos filtros ativos: id, versão e carimbo de criação."""
+    parts = sorted(
+        f"{record.id}|{record.version}|{record.created_at.isoformat()}"
+        for record in records
+    )
+    return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()
+
+
+def _save_filter_state(data_dir: Path, state: Mapping[str, object]) -> Path:
+    """Grava o sidecar da avaliação de filtros (`filter_eval_state.json`)."""
+    target = filter_state_path(data_dir)
+    _write_text_atomic(
+        target,
+        json.dumps(state, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+    )
+    return target
+
+
+def _filters_line(summary: Mapping[str, object]) -> list[str]:
+    """Linha do resumo do estágio `filtros` (formato fixo do contrato §7.1)."""
+    session = summary.get("session") or "—"
+    saved = int(summary.get("filters") or 0)
+    if not saved:
+        return [f"filtros    nenhum filtro salvo · sessão {session}"]
+    if summary.get("cached"):
+        return [
+            f"filtros    {saved} filtro(s) · já avaliados nesta sessão · sessão {session}"
+        ]
+    inserted = int(summary.get("inserted") or 0)
+    line = (
+        f"filtros    {saved} filtro(s) · {inserted} linha(s) em filter_hit · "
+        f"sessão {session}"
+    )
+    skipped = summary.get("skipped") or []
+    if isinstance(skipped, list) and skipped:
+        line += f" · {len(skipped)} pulado(s)"
+    return [line]
+
+
+def _evaluate_filters(
+    config: Config, service: QueryService, session: date
+) -> dict[str, object]:
+    """Avalia os filtros salvos na sessão e grava `filter_hit` (F19.6, ADR-107).
+
+    Idempotente por dois caminhos: o sidecar (sessão + `saved_fingerprint` + sem
+    falhas) evita repagar `screen_bundle` no ciclo de hora em hora, e o índice
+    único + `ON CONFLICT DO NOTHING` do `filter_hit` evita linha repetida quando
+    o filtro muda (a versão nova entra, a antiga não é apagada).
+
+    Filtro que não parseia ou que depende de `metrics_stock` ausente é **pulado
+    e registrado** no sidecar — nunca vira "zero acertos", e não derruba o
+    prepare (só falha global do PostgreSQL vira `StageFailure`).
+    """
+    records = service.journal.list_filters()
+    data_dir = config.data_dir
+    summary: dict[str, object] = {
+        "session": session.isoformat(),
+        "filters": len(records),
+        "hits": 0,
+        "inserted": 0,
+        "skipped": [],
+        "cached": False,
+    }
+    if not records:
+        _save_filter_state(
+            data_dir,
+            {
+                "session": session.isoformat(),
+                "evaluated_at": _now().isoformat(),
+                "filters": [],
+                "hits": 0,
+                "inserted": 0,
+                "skipped": [],
+                "flags": [],
+                "failures": [],
+                "saved_fingerprint": _filters_fingerprint([]),
+            },
+        )
+        return summary
+    fingerprint = _filters_fingerprint(records)
+    state = load_filter_state(data_dir)
+    if (
+        state is not None
+        and state.get("session") == session.isoformat()
+        and state.get("saved_fingerprint") == fingerprint
+        and not state.get("failures")
+    ):
+        summary["cached"] = True
+        summary["hits"] = state.get("hits") or 0
+        summary["skipped"] = list(state.get("skipped") or [])
+        return summary
+
+    last_stock, _versions = metrics_stock_state(data_dir)
+    stock_missing = last_stock is None or last_stock < session
+    skipped: list[dict[str, object]] = []
+    usable = []
+    for record in records:
+        try:
+            conditions = parse_definition(record.definition)
+        except FilterDefinitionError as exc:
+            skipped.append(
+                {
+                    "id": record.id,
+                    "name": record.name,
+                    "version": record.version,
+                    "reason": "bad_definition",
+                    "message": exc.message,
+                }
+            )
+            continue
+        if stock_missing and "stock" in needed_groups(conditions):
+            skipped.append(
+                {
+                    "id": record.id,
+                    "name": record.name,
+                    "version": record.version,
+                    "reason": "stock_metrics_missing",
+                }
+            )
+            continue
+        usable.append(record)
+
+    results = service.filter_matches_many(usable, session, direction="bought")
+    matched_by_filter: list[dict[str, object]] = []
+    hits: list[FilterHitRecord] = []
+    flags: set[str] = set()
+    for result in results:
+        matched_by_filter.append(
+            {
+                "id": result.filter.id,
+                "name": result.filter.name,
+                "version": result.filter.version,
+                "level": result.level,
+                "matched": result.total,
+            }
+        )
+        # `no_match` é resposta do `matches`, não disponibilidade: no sidecar ele
+        # viraria ruído no `health` (todo filtro sem acerto no dia o acenderia).
+        flags.update(flag for flag in result.flags if flag != "no_match")
+        for row in result.rows:
+            underlying = str(row["underlying"])
+            if result.level == "underlying":
+                hits.append(
+                    FilterHitRecord(
+                        filter_id=result.filter.id,
+                        filter_version=result.filter.version,
+                        session=session,
+                        level="underlying",
+                        underlying=underlying,
+                        subject=underlying,
+                    )
+                )
+                continue
+            ticker = str(row["ticker"])
+            maturity = date.fromisoformat(str(row["maturity"]))
+            hits.append(
+                FilterHitRecord(
+                    filter_id=result.filter.id,
+                    filter_version=result.filter.version,
+                    session=session,
+                    level="series",
+                    underlying=underlying,
+                    series_ticker=ticker,
+                    maturity=maturity,
+                    subject=f"{ticker}|{maturity.isoformat()}",
+                )
+            )
+    inserted = service.journal.record_filter_hits(hits)[1]
+    _save_filter_state(
+        data_dir,
+        {
+            "session": session.isoformat(),
+            "evaluated_at": _now().isoformat(),
+            "filters": matched_by_filter,
+            "hits": len(hits),
+            "inserted": inserted,
+            "skipped": skipped,
+            "flags": sorted(flags),
+            "failures": [],
+            "saved_fingerprint": fingerprint,
+        },
+    )
+    summary["hits"] = len(hits)
+    summary["inserted"] = inserted
+    summary["skipped"] = skipped
+    summary["flags"] = sorted(flags)
+    return summary
 
 
 def _record_aux_failure(data_dir: Path, stage: str, failure: StageFailure | None) -> None:

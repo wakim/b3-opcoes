@@ -64,6 +64,27 @@ from b3o.derive.entry_sheet import (
     entry_price_brl as sheet_entry_price,
 )
 from b3o.derive.entry_sheet import entry_sheet_values, merge_flags, sheet_cost
+from b3o.derive.filters import (
+    FilterDefinitionError as _FilterDefinitionError,
+)
+from b3o.derive.filters import (
+    definition_level as _filter_definition_level,
+)
+from b3o.derive.filters import (
+    evaluate as _filter_evaluate,
+)
+from b3o.derive.filters import (
+    needed_groups as _filter_needed_groups,
+)
+from b3o.derive.filters import (
+    paper_context as _filter_paper_context,
+)
+from b3o.derive.filters import (
+    parse_definition as _filter_parse_definition,
+)
+from b3o.derive.filters import (
+    series_context as _filter_series_context,
+)
 from b3o.derive.iv_site import iv_site
 from b3o.derive.liquidity import DAYS_WINDOW, VOLUME_MIN_CENTS, liquidity_tier
 from b3o.derive.position import (
@@ -112,6 +133,7 @@ from b3o.journal import (
     PositionOpen,
     PositionRecord,
     PredictionRecord,
+    SavedFilterRecord,
 )
 from b3o.prediction import METRIC_SPECS
 from b3o.store.lake import cotahist_partition_path
@@ -170,6 +192,27 @@ _JOURNAL_KEYS = frozenset(
     {"client_decision_id", "underlying", "date", "decision_type", "context", "notes", "prediction"}
 )
 _DECISION_TYPES = frozenset({"no_entry", "entry", "exit", "hold", "watch", "other"})
+
+_FILTER_SAVE_KEYS = frozenset({"name", "definition"})
+"""Campos aceitos no corpo de `POST /api/filters` e da tool `filter_save`."""
+
+
+def _filter_echo(
+    context: Mapping[str, object], conditions: Sequence[object]
+) -> dict[str, object]:
+    """`filter_values`: eco dos campos da definição com o valor **publicado**.
+
+    Data vira ISO e o float já está arredondado (o contexto é construído com
+    `rounded_public`); nenhum número é recalculado aqui.
+    """
+    from b3o.api.serialize import jsonable
+
+    values: dict[str, object] = {}
+    for condition in conditions:
+        field = str(getattr(condition, "field"))
+        values[field] = jsonable(context.get(field))
+    return values
+
 
 
 def _bad_request(message: str) -> SourceFailure:
@@ -651,6 +694,35 @@ def save_prepare_state(data_dir: Path, state: PrepareState) -> Path:
     return path
 
 
+FILTER_STATE_FILE = "filter_eval_state.json"
+"""Sidecar da avaliação de filtros (F19.6), escrito pelo `prepare-watch`.
+
+O `health` lê **daqui**, sem tocar no PostgreSQL (o health não faz rede/DB), e o
+`stat` do arquivo entra na chave do cache. O conteúdo é o retrato do último
+ciclo: `session`, `evaluated_at` (parede, só diagnóstico), `filters`, `hits`,
+`skipped`, `flags` e `saved_fingerprint` (idempotência do ciclo).
+"""
+
+
+def filter_state_path(data_dir: Path) -> Path:
+    """Caminho do sidecar: `data_dir/filter_eval_state.json`."""
+    return Path(data_dir) / FILTER_STATE_FILE
+
+
+def load_filter_state(data_dir: Path) -> dict[str, object] | None:
+    """Sidecar de filtros; ausente/ilegível devolve `None` (nunca um retrato vazio)."""
+    path = filter_state_path(data_dir)
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        log.warning("filter_eval_state ilegível em %s: %s", path, exc)
+        return None
+    return raw if isinstance(raw, dict) else None
+
+
+
 # --------------------------------------------------------------------------- #
 # Health
 # --------------------------------------------------------------------------- #
@@ -789,6 +861,17 @@ class Health:
     e agenda macro (contrato §7). `macro_calendar.stale` é recalculado fora do
     cache porque depende do relógio."""
 
+    filters_evaluated_session: str | None = None
+    """Sessão da última avaliação de filtros salvos (F19.6), do sidecar.
+
+    `null` + `filters_not_evaluated` quando o sidecar não existe, é ilegível ou é
+    de outra sessão que não a última do lake — o `health` nunca deduz avaliação.
+    """
+
+    filters: object = None
+    """Bloco `{evaluated_session, evaluated_at, saved, hits_last_session, skipped, flags}`
+    lido do sidecar `filter_eval_state.json` (sem PostgreSQL)."""
+
     def to_dict(self) -> dict[str, object]:
         """Serialização JSON (ordem estável, nada de `date` solto)."""
         return {
@@ -820,6 +903,8 @@ class Health:
             "model_version_note": self.model_version_note,
             "as_of": self.as_of,
             "f15": self.f15,
+            "filters_evaluated_session": self.filters_evaluated_session,
+            "filters": self.filters,
         }
 
 
@@ -1516,6 +1601,46 @@ class EntrySheetResult:
     total: int
     notes: list[str]
     sort_requested: bool
+
+
+@dataclass(frozen=True, slots=True)
+class FilterView:
+    """Uma versão de filtro salvo, pronta para a borda (F19.4, contrato §3.2).
+
+    `active` é **derivado** (é a última versão do nome); `archived_at` existe no
+    contrato e fica sempre `None` neste pacote — "arquivar" exigiria `UPDATE`,
+    proibido pela ADR-107.
+    """
+
+    id: str
+    name: str
+    version: int
+    definition: list[dict[str, object]]
+    level: str | None
+    created_at: dt.datetime
+    archived_at: dt.datetime | None
+    active: bool
+
+
+@dataclass(frozen=True, slots=True)
+class FilterMatchResult:
+    """Acertos de um filtro numa sessão (F19.5): linhas do `screen` ou da ficha.
+
+    `rows` já sai JSON-ready (`jsonable` + `filter_values`); `total` é o número
+    **antes** da página. `counts` publica o denominador honesto (`papers_evaluated`
+    /`papers_matched`; `series_evaluated`/`series_matched` no nível série).
+    """
+
+    as_of_session: date
+    model_version: int
+    filter: FilterView
+    level: str
+    rows: list[dict[str, object]]
+    total: int
+    counts: dict[str, int]
+    notes: list[str]
+    flags: list[str]
+
 
 
 @dataclass(frozen=True, slots=True)
@@ -3758,7 +3883,51 @@ class QueryService:
         )
         limit = min(60, int(limit))
         start = self._entry_int(offset, "offset") or 0
+        return self._entry_sheet_result(
+            session,
+            wanted=wanted,
+            side=side,
+            direction=direction,
+            low_du=low_du,
+            high_du=high_du,
+            low_delta=low_delta,
+            high_delta=high_delta,
+            max_sigma=max_sigma,
+            max_theta=max_theta,
+            allowed_tiers=allowed_tiers,
+            sort=sort,
+            effective_order=effective_order,
+            sort_requested=sort_requested,
+            start=start,
+            limit=limit,
+        )
 
+    def _entry_sheet_result(
+        self,
+        session: date,
+        *,
+        wanted: tuple[str, ...],
+        side: str | None,
+        direction: str,
+        low_du: int | None,
+        high_du: int | None,
+        low_delta: float | None,
+        high_delta: float | None,
+        max_sigma: float | None,
+        max_theta: float | None,
+        allowed_tiers: set[str],
+        sort: str,
+        effective_order: str | None,
+        sort_requested: bool,
+        start: int,
+        limit: int | None,
+    ) -> EntrySheetResult:
+        """Núcleo da ficha: filtros e ordem **antes** da paginação (F19.1).
+
+        Extraído de `entry_sheets` sem mudar comportamento; `limit=None` devolve
+        todas as linhas — os filtros salvos avaliam a grade inteira numa chamada,
+        em vez de paginar 60 em 60. A validação de parâmetro continua no chamador.
+        """
         raw_paths = self._partitions(session.year)
         if not raw_paths:
             raise _missing_lake_failure(self.data_dir)
@@ -4045,10 +4214,396 @@ class QueryService:
         return EntrySheetResult(
             as_of_session=session,
             model_version=model_version,
-            rows=rows[start : start + limit],
+            rows=rows[start:] if limit is None else rows[start : start + limit],
             total=total,
             notes=[],
             sort_requested=sort_requested,
+        )
+
+    # -------------------- filtros salvos (F19.4-F19.6, ADR-107) --------------- #
+
+    def saved_filters(
+        self,
+        *,
+        name: str | None = None,
+        history: bool = False,
+        max_rows: int = 20,
+        offset: int = 0,
+    ) -> tuple[list[FilterView], int]:
+        """Filtros salvos: a versão ativa de cada nome (`history` traz todas).
+
+        `active` é derivado da ordem (`name ASC, version DESC`: a primeira do
+        nome é a última versão), nunca de `archived_at` — o trigger proíbe
+        `UPDATE` e a ADR-107 proíbe arquivar.
+        """
+        records = self.journal.list_filters(name=name, history=history)
+        views: list[FilterView] = []
+        seen: set[str] = set()
+        for record in records:
+            active = record.name not in seen
+            seen.add(record.name)
+            views.append(self._filter_view(record, active=active))
+        total = len(views)
+        start = max(0, int(offset))
+        limit = max(1, int(max_rows))
+        return views[start : start + limit], total
+
+    def save_filter(self, body: Mapping[str, object]) -> FilterView:
+        """Grava uma versão nova do filtro (append-only); a mesma função do MCP.
+
+        Toda a validação da definição mora em `derive.filters.parse_definition`;
+        a rota e a tool **não** duplicam nada. O `POST` só chega aqui depois do
+        `require_write_token`.
+        """
+        if not isinstance(body, Mapping):
+            raise _bad_request("corpo do filtro precisa ser um objeto JSON")
+        unknown = sorted(str(key) for key in body if str(key) not in _FILTER_SAVE_KEYS)
+        if unknown:
+            raise SourceFailure(
+                SourceError(
+                    code="bad_request",
+                    message=f"campos desconhecidos no filtro: {unknown}",
+                    hint=f"os campos aceitos são {sorted(_FILTER_SAVE_KEYS)}",
+                )
+            )
+        raw_name = body.get("name")
+        if not isinstance(raw_name, str):
+            raise _bad_request("name precisa ser texto de 1 a 64 caracteres")
+        name = raw_name.strip()
+        if not name or len(name) > 64 or "\x00" in name:
+            raise _bad_request("name precisa ser texto de 1 a 64 caracteres")
+        definition = body.get("definition")
+        try:
+            conditions = _filter_parse_definition(definition)
+        except _FilterDefinitionError as exc:
+            raise SourceFailure(
+                SourceError(code="bad_request", message=exc.message, hint=exc.hint)
+            ) from exc
+        _filter_definition_level(conditions)  # nível é função do parse (contrato §4)
+        record = self.journal.save_filter(name, definition)
+        return self._filter_view(record, active=True)
+
+    def filter_matches(
+        self,
+        filter_id: str,
+        date: date | None = None,
+        *,
+        direction: str = "bought",
+        max_rows: int = 20,
+        offset: int = 0,
+    ) -> FilterMatchResult:
+        """Acertos de um filtro na sessão, paginados (§3.2, nível `underlying`/`series`).
+
+        A sessão vem do lake (`_session`), nunca do relógio; o universo é o do
+        `screen_bundle(session)` (o mesmo de `/api/screen?date=`), **nunca**
+        `load_prepare_state().universe` (retrato do último prepare — armadilha
+        F18.13). Só linhas `status == "ok"` participam.
+        """
+        session = self._session(date)
+        wanted_direction = self._filter_direction(direction)
+        record = self.journal.get_filter(filter_id)
+        if record is None:
+            raise SourceFailure(
+                SourceError(
+                    code="filter_not_found",
+                    message=f"filtro {filter_id!r} não existe",
+                    hint="veja os filtros salvos em GET /api/filters",
+                )
+            )
+        result = self.filter_matches_many(
+            [record], session, direction=wanted_direction
+        )[0]
+        start = max(0, int(offset))
+        limit = max(1, int(max_rows))
+        return replace(result, rows=result.rows[start : start + limit])
+
+    def filter_matches_many(
+        self,
+        records: Sequence[SavedFilterRecord],
+        date: date | None = None,
+        *,
+        direction: str = "bought",
+    ) -> list[FilterMatchResult]:
+        """Avalia vários filtros com **uma** leitura de `screen`/`stock`/`skew` (watch).
+
+        Definição gravada que não parseia é isolada (`bad_definition` naquela
+        linha); falha de leitura do lake sobe — é global, não de um filtro.
+        """
+        session = self._session(date)
+        wanted_direction = self._filter_direction(direction)
+        bad: dict[int, FilterMatchResult] = {}
+        parsed: list[tuple[int, SavedFilterRecord, tuple[object, ...]]] = []
+        groups: set[str] = set()
+        for index, record in enumerate(records):
+            try:
+                conditions = _filter_parse_definition(record.definition)
+            except _FilterDefinitionError as exc:
+                bad[index] = self._filter_failure_result(
+                    record, session, "bad_definition", exc.message
+                )
+                continue
+            parsed.append((index, record, conditions))
+            groups.update(_filter_needed_groups(conditions))  # type: ignore[arg-type]
+        if not parsed:
+            return [bad[index] for index in range(len(records))]
+
+        bundle, rows, contexts, stock_by, vol_by, skew_by = self._filter_reads(
+            session, groups
+        )
+        papers = [row.underlying for row in rows]
+        rows_by_paper = {row.underlying: row for row in rows}
+        stock_missing = "stock" in groups and not stock_by
+        read_flags: list[str] = []
+        if stock_missing:
+            read_flags.append("stock_metrics_missing")
+        if "vol_clean" in groups:
+            blocks = [(vol_by.get(paper) or {}).get("vol_clean") or {} for paper in papers]
+            if blocks and all(
+                "shock_unavailable" in (block.get("flags") or ()) for block in blocks
+            ):
+                read_flags.append("shock_unavailable")
+        if "skew_pct" in groups and papers and all(
+            not (skew_by.get(paper) or {}) for paper in papers
+        ):
+            read_flags.append("skew_unavailable")
+
+        paper_conditions: dict[int, tuple[object, ...]] = {}
+        series_conditions: dict[int, tuple[object, ...]] = {}
+        series_papers: set[str] = set()
+        for index, _record, conditions in parsed:
+            paper_conditions[index] = tuple(
+                item for item in conditions if item.group != "entry_sheet"  # type: ignore[attr-defined]
+            )
+            series_conditions[index] = tuple(
+                item for item in conditions if item.group == "entry_sheet"  # type: ignore[attr-defined]
+            )
+            if series_conditions[index]:
+                for paper in papers:
+                    context = contexts[paper]
+                    if all(
+                        _filter_evaluate(item, context)  # type: ignore[arg-type]
+                        for item in paper_conditions[index]
+                    ):
+                        series_papers.add(paper)
+        sheet_rows: list[EntrySheetRow] = []
+        if series_papers:
+            sheet_rows = self._entry_sheet_result(
+                session,
+                wanted=tuple(sorted(series_papers)),
+                side=None,
+                direction=wanted_direction,
+                low_du=None,
+                high_du=None,
+                low_delta=None,
+                high_delta=None,
+                max_sigma=None,
+                max_theta=None,
+                allowed_tiers=set(ENTRY_SHEET_TIERS),
+                sort="ticker",
+                effective_order=None,
+                sort_requested=False,
+                start=0,
+                limit=None,
+            ).rows
+
+        from b3o.api.serialize import jsonable
+
+        results: dict[int, FilterMatchResult] = dict(bad)
+        for index, record, conditions in parsed:
+            view = self._filter_view(record, active=True)
+            level = _filter_definition_level(conditions)  # type: ignore[arg-type]
+            needs_stock = "stock" in _filter_needed_groups(conditions)  # type: ignore[arg-type]
+            if needs_stock and stock_missing:
+                results[index] = FilterMatchResult(
+                    as_of_session=session,
+                    model_version=bundle.model_version,
+                    filter=view,
+                    level=level,
+                    rows=[],
+                    total=0,
+                    counts=(
+                        {"papers_evaluated": 0, "papers_matched": 0}
+                        if level == "underlying"
+                        else {
+                            "papers_evaluated": 0,
+                            "papers_matched": 0,
+                            "series_evaluated": 0,
+                            "series_matched": 0,
+                        }
+                    ),
+                    notes=[
+                        "metrics_stock ausente na sessão: filtro com campo de papel "
+                        "não foi avaliado (ausência não é zero acerto)"
+                    ],
+                    flags=sorted(set(read_flags)),
+                )
+                continue
+            if level == "underlying":
+                matched: list[dict[str, object]] = []
+                for paper in papers:
+                    context = contexts[paper]
+                    if all(
+                        _filter_evaluate(item, context)  # type: ignore[arg-type]
+                        for item in conditions  # type: ignore[union-attr]
+                    ):
+                        matched.append(
+                            {
+                                **jsonable(rows_by_paper[paper]),
+                                "filter_values": _filter_echo(context, conditions),  # type: ignore[arg-type]
+                            }
+                        )
+                flags = list(read_flags)
+                if not matched:
+                    flags.append("no_match")
+                results[index] = FilterMatchResult(
+                    as_of_session=session,
+                    model_version=bundle.model_version,
+                    filter=view,
+                    level=level,
+                    rows=matched,
+                    total=len(matched),
+                    counts={
+                        "papers_evaluated": len(papers),
+                        "papers_matched": len(matched),
+                    },
+                    notes=[],
+                    flags=sorted(set(flags)),
+                )
+                continue
+
+            allowed_papers = {
+                paper
+                for paper in series_papers
+                if all(
+                    _filter_evaluate(item, contexts[paper])  # type: ignore[arg-type]
+                    for item in paper_conditions[index]
+                )
+            }
+            evaluated_rows = [
+                row for row in sheet_rows if row.underlying in allowed_papers
+            ]
+            matched_rows: list[dict[str, object]] = []
+            papers_matched: set[str] = set()
+            for row in evaluated_rows:
+                context = _filter_series_context(contexts[row.underlying], row)
+                if all(
+                    _filter_evaluate(item, context)  # type: ignore[arg-type]
+                    for item in series_conditions[index]
+                ):
+                    papers_matched.add(row.underlying)
+                    matched_rows.append(
+                        {
+                            **jsonable(row),
+                            "filter_values": _filter_echo(context, conditions),  # type: ignore[arg-type]
+                        }
+                    )
+            matched_rows.sort(
+                key=lambda item: (
+                    str(item.get("underlying")),
+                    str(item.get("ticker")),
+                    str(item.get("maturity")),
+                )
+            )
+            flags = list(read_flags)
+            if not matched_rows:
+                flags.append("no_match")
+            results[index] = FilterMatchResult(
+                as_of_session=session,
+                model_version=bundle.model_version,
+                filter=view,
+                level=level,
+                rows=matched_rows,
+                total=len(matched_rows),
+                counts={
+                    "papers_evaluated": len(papers),
+                    "papers_matched": len(papers_matched),
+                    "series_evaluated": len(evaluated_rows),
+                    "series_matched": len(matched_rows),
+                },
+                notes=[],
+                flags=sorted(set(flags)),
+            )
+        return [results[index] for index in range(len(records))]
+
+    def _filter_reads(
+        self, session: date, groups: Collection[str]
+    ) -> tuple[
+        ScreenBundle,
+        list[ScreenRow],
+        dict[str, dict[str, object]],
+        dict[str, Mapping[str, object]],
+        dict[str, Mapping[str, object]],
+        dict[str, dict[str, object]],
+    ]:
+        """Leituras em lote dos grupos usados (uma de cada, nunca N+1)."""
+        bundle = self.screen_bundle(session)
+        rows = [row for row in bundle.rows if row.status == "ok"]
+        stock_by: dict[str, Mapping[str, object]] = {}
+        if "stock" in groups:
+            stock_by = {
+                str(item["ticker"]): item
+                for item in read_metrics_stock(self.data_dir, session=session)
+            }
+        vol_by: dict[str, Mapping[str, object]] = {}
+        if "vol_clean" in groups:
+            vol_by = self.screen_readings(bundle, rows, ("vol_clean",))
+        skew_by: dict[str, dict[str, object]] = {}
+        if "skew_pct" in groups:
+            skew_by = self._skew_pct_by_paper(session, bundle.model_version)
+        contexts = {
+            row.underlying: _filter_paper_context(
+                row,
+                stock_by.get(row.underlying),
+                (vol_by.get(row.underlying) or {}).get("vol_clean"),
+                skew_by.get(row.underlying),
+            )
+            for row in rows
+        }
+        return bundle, rows, contexts, stock_by, vol_by, skew_by
+
+    @staticmethod
+    def _filter_direction(direction: object) -> str:
+        value = str(direction).strip().lower()
+        if value not in ENTRY_SHEET_DIRECTIONS:
+            raise SourceFailure(
+                SourceError(
+                    code="bad_request",
+                    message=f"direction inválido ({direction!r})",
+                    hint="use direction=bought (ask) ou direction=sold (bid)",
+                )
+            )
+        return value
+
+    @staticmethod
+    def _filter_view(record: SavedFilterRecord, *, active: bool) -> FilterView:
+        return FilterView(
+            id=record.id,
+            name=record.name,
+            version=record.version,
+            definition=[dict(item) for item in record.definition],
+            level=record.level,
+            created_at=record.created_at,
+            archived_at=record.archived_at,
+            active=active,
+        )
+
+    def _filter_failure_result(
+        self,
+        record: SavedFilterRecord,
+        session: date,
+        flag: str,
+        message: str,
+    ) -> FilterMatchResult:
+        return FilterMatchResult(
+            as_of_session=session,
+            model_version=self._model_version_for(),
+            filter=self._filter_view(record, active=True),
+            level=record.level or "underlying",
+            rows=[],
+            total=0,
+            counts={"papers_evaluated": 0, "papers_matched": 0},
+            notes=[message],
+            flags=[flag],
         )
 
     def series(
@@ -5823,6 +6378,8 @@ class QueryService:
         }
         sections["positions"] = self._brief_positions(session)
 
+        sections["filters"] = self._brief_filters(session, lake)
+
         liquid_rows = self.screen_select(
             bundle.rows, has_options=None, min_liquid_series=1, sort="n_liquid_series"
         )
@@ -5944,6 +6501,128 @@ class QueryService:
             ],
             "total": portfolio.total,
             "flags": [],
+        }
+
+    def _brief_filters(
+        self, session: date, lake: Sequence[date]
+    ) -> dict[str, object]:
+        """Acertos de filtro da sessão e quantos são novos contra a anterior (F19.6).
+
+        Uma consulta para as duas sessões (não uma por filtro); o nome é
+        `matched` — o produto não tem taxa de acerto nem classe (ADR-023/024).
+        PostgreSQL fora → `rows: []` + `filters_unavailable` e o brief segue.
+        """
+        previous = max((day for day in lake if day < session), default=None)
+        state = load_filter_state(self.data_dir)
+        state_session = None if state is None else state.get("session")
+        evaluated = (
+            str(state_session)
+            if isinstance(state_session, str) and state_session == session.isoformat()
+            else None
+        )
+        try:
+            hits = self.journal.filter_hits_in_sessions(
+                [session, previous] if previous is not None else [session]
+            )
+            history = self.journal.list_filters(history=True)
+        except Exception as exc:  # noqa: BLE001 — PostgreSQL é externo ao brief
+            log.warning("brief: filtros indisponíveis (%s)", type(exc).__name__)
+            return {
+                "session": session.isoformat(),
+                "evaluated_session": evaluated,
+                "rows": [],
+                "flags": ["filters_unavailable"],
+            }
+        # Nome/nível de **toda** versão com acerto na sessão: o `filter_hit` é
+        # append-only, então a versão antiga pode ter acerto e não estar no
+        # sidecar (que só lista as ativas). `active` diz qual é a corrente.
+        known: dict[tuple[str, int], dict[str, object]] = {}
+        seen_names: set[str] = set()
+        for record in history:
+            active = record.name not in seen_names
+            seen_names.add(record.name)
+            known[(record.id, record.version)] = {
+                "name": record.name,
+                "level": record.level,
+                "active": active,
+            }
+        current = hits.get(session, [])
+        before = hits.get(previous, []) if previous is not None else []
+        before_subjects: dict[tuple[str, int], set[str]] = defaultdict(set)
+        for hit in before:
+            before_subjects[(hit.filter_id, hit.filter_version)].add(hit.subject)
+        grouped: dict[tuple[str, int], dict[str, object]] = {}
+        for hit in current:
+            key = (hit.filter_id, hit.filter_version)
+            info = known.get(key, {})
+            row = grouped.setdefault(
+                key,
+                {
+                    "filter_id": hit.filter_id,
+                    "name": info.get("name"),
+                    "version": hit.filter_version,
+                    "level": info.get("level") or hit.level,
+                    "active": bool(info.get("active", False)),
+                    "subjects": [],
+                    "new_subjects": [],
+                },
+            )
+            if hit.subject not in row["subjects"]:  # type: ignore[operator]
+                row["subjects"].append(hit.subject)  # type: ignore[union-attr]
+        if state is not None and evaluated is not None:
+            stored = state.get("filters")
+            for item in stored if isinstance(stored, list) else []:
+                if not isinstance(item, Mapping):
+                    continue
+                key = (str(item.get("id")), int(item.get("version") or 0))
+                info = known.get(key, {})
+                entry = grouped.setdefault(
+                    key,
+                    {
+                        "filter_id": key[0],
+                        "name": item.get("name") or info.get("name"),
+                        "version": key[1],
+                        "level": item.get("level") or info.get("level"),
+                        "active": bool(info.get("active", False)),
+                        "subjects": [],
+                        "new_subjects": [],
+                    },
+                )
+                if entry.get("name") is None:
+                    entry["name"] = item.get("name")
+                if entry.get("level") is None:
+                    entry["level"] = item.get("level")
+        rows: list[dict[str, object]] = []
+        for key in sorted(grouped, key=lambda pair: (str(grouped[pair]["name"] or ""), pair[1])):
+            item = grouped[key]
+            subjects = sorted(str(subject) for subject in item["subjects"])  # type: ignore[union-attr]
+            new_subjects = sorted(
+                set(subjects) - before_subjects.get(key, set())
+            )
+            truncated = len(subjects) > 20 or len(new_subjects) > 20
+            rows.append(
+                {
+                    "filter_id": item["filter_id"],
+                    "name": item["name"],
+                    "version": item["version"],
+                    "level": item["level"],
+                    "active": item["active"],
+                    "matched": len(subjects),
+                    "subjects": subjects[:20],
+                    "new_since_previous": len(new_subjects),
+                    "new_subjects": new_subjects[:20],
+                    "truncated": truncated,
+                }
+            )
+        flags: list[str] = []
+        if evaluated is None:
+            flags.append("filters_not_evaluated")
+        return {
+            "session": session.isoformat(),
+            "previous_session": None if previous is None else previous.isoformat(),
+            "evaluated_session": evaluated,
+            "rows": rows[:20],
+            "flags": flags,
         }
 
     def _brief_agenda(
@@ -8087,6 +8766,9 @@ class QueryService:
         paths.append(self.data_dir / "macro_calendar.yaml")
         paths.append(self.data_dir / "macro_refresh_state.json")
         paths.append(Path(__file__).resolve().parent.parent / "data" / "macro_calendar.yaml")
+        # F19.6: o sidecar da avaliação de filtros entra na chave; sem ele o bloco
+        # `filters`/`filters_evaluated_session` ficaria velho depois do watch.
+        paths.append(filter_state_path(self.data_dir))
         key: list[object] = [tuple(years) if isinstance(years, list) else None]
         for path in paths:
             try:
@@ -8152,6 +8834,8 @@ class QueryService:
         else:
             coverage = self.coverage(last_session)
 
+        filters_evaluated, filters_block = self._filter_health(last_session)
+
         return Health(
             last_session=last_session_value,
             age_sessions=age_sessions,
@@ -8185,7 +8869,50 @@ class QueryService:
                 else None
             ),
             f15=self._f15_health(prepare, last_session, sessions),
+            filters_evaluated_session=filters_evaluated,
+            filters=filters_block,
         )
+
+    def _filter_health(
+        self, last_session: date | None
+    ) -> tuple[str | None, dict[str, object] | None]:
+        """Bloco `filters` do health, **do sidecar** (sem PostgreSQL, F19.6).
+
+        `null`/`filters_not_evaluated` quando o sidecar não existe, é ilegível ou
+        é de outra sessão que não a última do lake. O `health` não faz rede/DB.
+        """
+        state = load_filter_state(self.data_dir)
+        if state is None:
+            return None, {
+                "evaluated_session": None,
+                "evaluated_at": None,
+                "saved": 0,
+                "hits_last_session": 0,
+                "skipped": [],
+                "flags": ["filters_not_evaluated"],
+            }
+        session = state.get("session")
+        session_text = str(session) if isinstance(session, str) else None
+        evaluated = (
+            session_text
+            if session_text is not None
+            and last_session is not None
+            and session_text == last_session.isoformat()
+            else None
+        )
+        flags = sorted({str(flag) for flag in (state.get("flags") or ())})
+        if evaluated is None:
+            flags = sorted({*flags, "filters_not_evaluated"})
+        stored = state.get("filters")
+        block: dict[str, object] = {
+            "evaluated_session": evaluated,
+            "evaluated_at": state.get("evaluated_at"),
+            "saved": len(stored) if isinstance(stored, list) else 0,
+            "hits_last_session": state.get("hits"),
+            "skipped": list(state.get("skipped") or ()),
+            "flags": flags,
+        }
+        return evaluated, block
 
     def _f15_health(
         self, prepare: PrepareState, last_session: date | None, sessions: Sequence[date]

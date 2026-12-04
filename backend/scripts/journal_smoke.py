@@ -47,6 +47,9 @@ TABLES = (
     "prediction",
     "decision",
     "prediction_evaluation",
+    # F19.4–F19.6 (0004): filtros salvos e acertos, mesmo mecanismo append-only.
+    "saved_filter",
+    "filter_hit",
 )
 BANNED = re.compile(
     r"signal_class|premium_rich|premium_cheap|acerto|ranking|caro|barato|recomend",
@@ -183,7 +186,7 @@ def schema_assertions(engine: Engine) -> None:
                 {"schema": SCHEMA},
             )
         }
-        check(tables == set(TABLES), "schema temporário tem as seis tabelas do journal")
+        check(tables == set(TABLES), "schema temporário tem as oito tabelas do journal")
         triggers = {
             str(row[0])
             for row in connection.execute(
@@ -201,7 +204,10 @@ def schema_assertions(engine: Engine) -> None:
             for table in TABLES
             for mutation in ("update_delete", "truncate")
         }
-        check(triggers == expected_triggers, "12 triggers append-only estão instalados")
+        check(
+            triggers == expected_triggers,
+            f"{len(expected_triggers)} triggers append-only estão instalados",
+        )
         indexes = {
             str(row[0])
             for row in connection.execute(
@@ -242,7 +248,7 @@ def append_only_assertions(engine: Engine) -> None:
                     transaction.rollback()
                 else:
                     transaction.rollback()
-    check(blocked == len(TABLES) * 3, "UPDATE/DELETE/TRUNCATE bloqueados nas seis tabelas")
+    check(blocked == len(TABLES) * 3, "UPDATE/DELETE/TRUNCATE bloqueados nas oito tabelas")
 
 
 def decision_body(
@@ -343,7 +349,7 @@ def main() -> int:
                 timeout=120,
                 check=False,
             )
-            check(migration.returncode == 0, "Alembic aplica 0001…0003 no schema temporário")
+            check(migration.returncode == 0, "Alembic aplica 0001…0004 no schema temporário")
             if migration.returncode != 0:
                 print(migration.stdout[-2000:])
                 print(migration.stderr[-2000:])
@@ -726,6 +732,43 @@ def main() -> int:
                         "relatório de calibração pagina sem cursor parado",
                     )
 
+                    # F19.4–6: uma linha em cada tabela nova. O trigger é FOR EACH
+                    # ROW — em tabela vazia ele não dispara e o teste de append-only
+                    # contaria menos bloqueios do que deveria.
+                    filter_response = client.post(
+                        "/api/filters",
+                        headers=headers(),
+                        json={
+                            "name": "smoke",
+                            "definition": [
+                                {"field": "n_liquid_series", "op": ">=", "value": 0}
+                            ],
+                        },
+                    )
+                    filter_body = filter_response.json()
+                    PAYLOADS.append(filter_body)
+                    check(
+                        filter_response.status_code == 200
+                        and filter_body["data"]["filter"]["version"] == 1
+                        and filter_body["data"]["filter"]["active"] is True,
+                        "POST /api/filters grava a versão 1 do filtro",
+                        json.dumps(filter_body.get("data", {}).get("filter", {}))[:160],
+                    )
+                    filter_id = filter_body["data"]["filter"]["id"]
+                    with isolated_engine.begin() as connection:
+                        connection.execute(
+                            text(
+                                "INSERT INTO filter_hit (id, filter_id, filter_version,"
+                                " session, level, underlying, series_ticker, maturity,"
+                                " subject, created_at) VALUES (:id, :filter_id, 1,"
+                                " :session, 'underlying', 'PETR4', NULL, NULL, 'PETR4', now())"
+                            ),
+                            {
+                                "id": str(uuid.uuid4()),
+                                "filter_id": filter_id,
+                                "session": OPEN_SESSION,
+                            },
+                        )
                     append_only_assertions(isolated_engine)
                     serialized = json.dumps(without_notes(PAYLOADS), ensure_ascii=False)
                     check(not BANNED.findall(serialized), "grep preditivo = 0 fora de notes")

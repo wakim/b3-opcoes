@@ -160,7 +160,8 @@ TOOL_POSITIONS = (
 
 TOOL_BRIEF = (
     "Resumo descritivo do dia numa chamada só, em ordem fixa: saúde dos dados da sessão, "
-    "posições abertas, os papéis com série líquida (IV ATM, vol realizada, risk reversal, "
+    "posições abertas, o que os filtros salvos selecionaram, os papéis com série líquida (IV "
+    "ATM, vol realizada, risk reversal, "
     "vencimentos mais próximos, o que mudou desde a sessão anterior, movimento que a estrutura "
     "a termo atribui aos eventos próximos), agenda do universo nos próximos pregões "
     "(vencimentos, Copom/Fomc/IPCA, resultados, datas ex declaradas) e avisos de texto fixo. "
@@ -168,6 +169,30 @@ TOOL_BRIEF = (
     "`underlying` ou `context`. Não use para escolher papel ou operação: a ordem dos papéis é "
     "fixa (número de séries líquidas) e não classifica papéis por mérito, e nenhum campo é alvo, probabilidade ou "
     "previsão. `horizon_sessions` (1 a 30, padrão 10) delimita a agenda e os eventos dos papéis."
+)
+
+TOOL_FILTERS = (
+    "Filtros salvos do dono e o que cada um seleciona na sessão EOD. Sem `filter_id`, lista "
+    "as versões gravadas (por padrão só a última de cada nome, `active=true`; `history=true` "
+    "traz todas). Com `filter_id`, avalia a definição contra a sessão: nível `underlying` "
+    "devolve linhas do `screen`, nível `series` devolve linhas da ficha de entrada, sempre "
+    "com `filter_values` (o valor de cada campo da definição) e `counts` com o denominador "
+    "(`papers_evaluated`, `papers_matched` e, no nível série, "
+    "`series_evaluated`/`series_matched`). "
+    "`direction=bought` usa o ask e `direction=sold` o bid no preço de entrada (ADR-106). "
+    "Só linhas com métrica na sessão participam; valor nulo nunca casa. "
+    "Use quando o dono quiser ver o que a regra dele seleciona no dia. Não use para escolher "
+    "operação nem prever retorno: o b3o só aplica a regra do dono, sem nota, classe ou alvo."
+)
+
+TOOL_FILTER_SAVE = (
+    "Guarda uma regra do dono como filtro salvo, pela mesma camada de consulta do "
+    "POST /api/filters. A definição é uma lista de condições {field, op, value} ligadas por E, "
+    "com `op` em <, <=, >, >=, =, between, in e `field` só da lista branca do contrato "
+    "(screen, stock, vol_clean, skew_pct e entry_sheet). Editar um filtro grava uma versão "
+    "nova; nenhuma versão anterior é apagada. "
+    "Use quando o dono pedir para guardar uma regra dele. Não use para escolher série nem para "
+    "prever retorno: a tool só persiste a definição, não avalia nem sugere nada."
 )
 
 
@@ -402,10 +427,43 @@ def context(
 
 @mcp.tool(description=TOOL_BRIEF)
 def brief(date: str | None = None, horizon_sessions: int = 10) -> dict[str, Any]:
-    """Resumo do dia: saúde, carteira, papéis líquidos, agenda e avisos."""
+    """Resumo do dia: saúde, carteira, filtros, papéis líquidos, agenda e avisos."""
     return _safe(
         lambda: payloads.brief_payload(
             get_service(), date=date, horizon_sessions=horizon_sessions
+        )
+    )
+
+
+@mcp.tool(description=TOOL_FILTERS)
+def filters(
+    filter_id: str | None = None,
+    date: str | None = None,
+    direction: str = "bought",
+    max_rows: int = DEFAULT_MAX_ROWS,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """Filtros salvos (sem `filter_id`) ou os acertos de um filtro (com `filter_id`)."""
+    if filter_id is None:
+        return _safe(lambda: payloads.filters_payload(get_service()))
+    return _safe(
+        lambda: payloads.filter_matches_payload(
+            get_service(),
+            filter_id,
+            date=date,
+            direction=direction,
+            max_rows=max_rows,
+            offset=offset,
+        )
+    )
+
+
+@mcp.tool(description=TOOL_FILTER_SAVE)
+def filter_save(name: str, definition: list[dict[str, Any]]) -> dict[str, Any]:
+    """Guarda uma regra do dono como filtro salvo (append-only, sem avaliar)."""
+    return _safe(
+        lambda: payloads.filter_save_payload(
+            get_service(), {"name": name, "definition": definition}, via_mcp=True
         )
     )
 
@@ -416,6 +474,8 @@ __all__ = [
     "TOOL_CONTEXT",
     "TOOL_ENTRY_SHEET",
     "TOOL_EVENTS",
+    "TOOL_FILTER_SAVE",
+    "TOOL_FILTERS",
     "TOOL_HEALTH",
     "TOOL_POSITIONS",
     "TOOL_SCREEN",

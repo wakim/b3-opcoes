@@ -65,6 +65,8 @@ TOOLS = (
     "structure_eval",
     "context",
     "brief",
+    "filters",
+    "filter_save",
 )
 STRUCTURE = {
     "underlying": TICKER,
@@ -548,14 +550,18 @@ def verify_errors(bodies: Iterable[dict[str, Any]]) -> None:
     check("Traceback" not in text and "File \"" not in text, "nenhum traceback na resposta")
 
 
-BRIEF_SECTIONS = ["health", "positions", "liquid", "agenda", "notes"]
+BRIEF_SECTIONS = ["health", "positions", "filters", "liquid", "agenda", "notes"]
 
 
 def verify_brief(body: dict[str, Any], health: dict[str, Any]) -> None:
-    """F17.9: seções na ordem fixa, sessão do health, < 60 KB e sem vocabulário proibido."""
+    """F17.9/F19.6: seções na ordem fixa, sessão do health, < 60 KB e sem vocabulário proibido."""
     data = body.get("data") or {}
     order = [key for key in data if key in BRIEF_SECTIONS]
-    check(order == BRIEF_SECTIONS, "brief traz as 5 seções na ordem fixa", json.dumps(order))
+    check(
+        order == BRIEF_SECTIONS,
+        f"brief traz as {len(BRIEF_SECTIONS)} seções na ordem fixa",
+        json.dumps(order),
+    )
     check(
         body.get("as_of_session") == (health.get("data") or {}).get("last_session"),
         "brief as_of_session = health.last_session",
@@ -591,7 +597,7 @@ async def main_async() -> int:
         check(
             names == list(TOOLS),
             f"tools/list = as {len(TOOLS)} tools "
-            "(F3/F4 + entry_sheet + positions + context + brief)",
+            "(F3/F4 + entry_sheet + positions + context + brief + filters + filter_save)",
             json.dumps(names),
         )
         for tool in tools.tools:
@@ -638,6 +644,10 @@ async def main_async() -> int:
         # F19.1–3: mesma ferramenta da ficha entra no grep de vocabulário e na
         # medição de tamanho; a prova funcional está em entry_sheet_smoke.py.
         await call(client, "entry_sheet", {"date": SESSION, "max_rows": 2})
+        # F19.4–6: lista de filtros salvos. A **escrita** (`filter_save`) é
+        # provada no filter_smoke, em schema descartável — rodar aqui gravaria
+        # versão nova no schema oficial a cada fumaça (append-only, não apaga).
+        filters_body = await call(client, "filters", {})
         position_pages: list[dict[str, Any]] = []
         position_offset = 0
         for _ in range(1000):
@@ -687,11 +697,50 @@ async def main_async() -> int:
                 break
             position_offset = next_offset
         http_structure = (await http.post("/api/structure", json=STRUCTURE)).json()
+        http_filters = await http_get(http, "/api/filters")
+        saved_filters = (filters_body.get("data") or {}).get("filters") or []
+        http_saved = (http_filters.get("data") or {}).get("filters") or []
+        check(filters_body == http_filters, "MCP = HTTP em filters (lista)")
+        filter_match_body: dict[str, Any] | None = None
+        http_filter_match: dict[str, Any] | None = None
+        if saved_filters:
+            filter_id = str(saved_filters[0]["id"])
+            filter_match_body = await call(
+                client, "filters", {"filter_id": filter_id, "max_rows": 5}
+            )
+            http_filter_match = await http_get(
+                http, f"/api/filters/{filter_id}/matches?max_rows=5"
+            )
+            check(
+                filter_match_body == http_filter_match,
+                "MCP = HTTP em filters(filter_id) (acertos)",
+            )
 
         # ADR-045: `writes_require_token` existe só no HTTP (não é dado do lake).
         http_health_data = dict(http_health.get("data") or {})
         writes_flag = http_health_data.pop("writes_require_token", None)
         check(isinstance(writes_flag, bool), "HTTP health traz writes_require_token booleano")
+        if writes_flag:
+            refused = await call(
+                client,
+                "filter_save",
+                {
+                    "name": "mcp-smoke",
+                    "definition": [
+                        {"field": "n_liquid_series", "op": ">=", "value": 0}
+                    ],
+                },
+            )
+            check(
+                (refused.get("error") or {}).get("code") == "unauthorized",
+                "filter_save recusa pelo MCP quando APP_TOKEN está configurado",
+                json.dumps(refused.get("error")),
+            )
+        else:
+            print(
+                "  · filter_save: escrita não exercitada no schema oficial "
+                "(APP_TOKEN vazio; a prova está no filter_smoke, schema descartável)"
+            )
         check(
             "writes_require_token" not in (health.get("data") or {}),
             "MCP health sem writes_require_token",

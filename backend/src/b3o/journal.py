@@ -27,6 +27,7 @@ from sqlalchemy import (
     Float,
     ForeignKey,
     Index,
+    Integer,
     MetaData,
     String,
     Table,
@@ -36,6 +37,7 @@ from sqlalchemy import (
     or_,
     select,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import SQLAlchemyError
@@ -136,6 +138,32 @@ prediction_evaluation_table = Table(
     Column("model_version", String(16), nullable=False),
     Column("created_at", DateTime(timezone=True), nullable=False),
 )
+saved_filter_table = Table(
+    "saved_filter",
+    metadata,
+    Column("id", String(36), primary_key=True),
+    Column("name", String(64), nullable=False),
+    Column("version", Integer, nullable=False),
+    Column("definition", JSONB, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    # Nomeado pelo contrato f19 §3.2 e SEMPRE `NULL` neste pacote (ADR-107 proíbe
+    # UPDATE): "ativo" = última versão do nome, derivado na leitura.
+    Column("archived_at", DateTime(timezone=True), nullable=True),
+)
+filter_hit_table = Table(
+    "filter_hit",
+    metadata,
+    Column("id", String(36), primary_key=True),
+    Column("filter_id", String(36), ForeignKey("saved_filter.id"), nullable=False),
+    Column("filter_version", Integer, nullable=False),
+    Column("session", Date, nullable=False),
+    Column("level", String(16), nullable=False),
+    Column("underlying", String(32), nullable=False),
+    Column("series_ticker", String(32), nullable=True),
+    Column("maturity", Date, nullable=True),
+    Column("subject", String(80), nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+)
 Index("position_opened_idx", position_table.c.opened_session, position_table.c.id)
 Index("position_leg_parent_idx", position_leg_table.c.position_id, position_leg_table.c.id)
 Index(
@@ -156,6 +184,22 @@ Index(
     prediction_evaluation_table.c.prediction_id,
     prediction_evaluation_table.c.session,
     prediction_evaluation_table.c.id,
+)
+Index(
+    "saved_filter_name_version_idx",
+    saved_filter_table.c.name,
+    saved_filter_table.c.version.desc(),
+)
+Index(
+    "filter_hit_session_idx",
+    filter_hit_table.c.session,
+    filter_hit_table.c.filter_id,
+)
+Index(
+    "filter_hit_filter_idx",
+    filter_hit_table.c.filter_id,
+    filter_hit_table.c.session,
+    filter_hit_table.c.subject,
 )
 
 
@@ -274,6 +318,54 @@ class DecisionOpen(DecisionRecord):
     """Decisão com previsão opcional e desfecho derivado."""
 
     prediction: PredictionRecord | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SavedFilterRecord:
+    """Uma versão de filtro salvo (append-only): editar = gravar versão nova.
+
+    `definition` é a lista `{field, op, value}` já validada pelo
+    `derive.filters.parse_definition`; o banco guarda o JSON original em `jsonb`.
+    `archived_at` fica sempre `NULL` (sem `UPDATE`; "ativo" é a última versão).
+    """
+
+    name: str
+    version: int
+    definition: list[dict[str, object]]
+    created_at: datetime = field(default_factory=_utc_now)
+    archived_at: datetime | None = None
+    id: str = field(default_factory=_new_id)
+
+    @property
+    def level(self) -> str | None:
+        """Nível derivado da definição; `None` se ela não parseia (contrato novo)."""
+        from b3o.derive.filters import FilterDefinitionError, definition_level, parse_definition
+
+        try:
+            return definition_level(parse_definition(self.definition))
+        except FilterDefinitionError:
+            return None
+
+
+@dataclass(frozen=True, slots=True)
+class FilterHitRecord:
+    """Um acerto gravado pelo `prepare-watch` (§3.2): `(filtro, versão, sessão, sujeito)`.
+
+    `subject` é o papel no nível `underlying` e `TICKER|AAAA-MM-DD` no nível
+    `series` — a chave do índice único (nulo não colide em índice único).
+    """
+
+    filter_id: str
+    filter_version: int
+    session: date
+    level: str
+    underlying: str
+    subject: str
+    series_ticker: str | None = None
+    maturity: date | None = None
+    id: str = field(default_factory=_new_id)
+    created_at: datetime = field(default_factory=_utc_now)
+
 
 
 @dataclass(frozen=True, slots=True)
@@ -621,6 +713,171 @@ class JournalStore:
                     raise _storage_error("ler avaliação idempotente", RuntimeError("linha ausente"))
                 return _evaluation_from_row(existing), False
         return event, True
+
+    # ------------------------- filtros salvos (F19.4) ------------------------- #
+
+    def save_filter(
+        self,
+        name: str,
+        definition: Sequence[Mapping[str, object]],
+    ) -> SavedFilterRecord:
+        """Grava uma versão nova do filtro; editar = nova linha (append-only).
+
+        A definição chega **já validada** (`QueryService.save_filter` chama
+        `derive.filters.parse_definition` antes): aqui só se garante que é uma
+        lista JSON serializável. A versão é `max(version) + 1` dentro da mesma
+        transação, com lock nas linhas do nome (versão monotônica).
+        """
+        filter_name = _required_text(name, "name", max_length=64)
+        payload = _filter_definition_values(definition)
+        with self._write_connection() as connection:
+            versions = [
+                int(row[0])
+                for row in connection.execute(
+                    select(saved_filter_table.c.version)
+                    .where(saved_filter_table.c.name == filter_name)
+                    .with_for_update()
+                )
+            ]
+            record = SavedFilterRecord(
+                name=filter_name,
+                version=max(versions, default=0) + 1,
+                definition=payload,
+            )
+            connection.execute(saved_filter_table.insert(), _saved_filter_values(record))
+            return record
+
+    def list_filters(
+        self,
+        *,
+        name: str | None = None,
+        history: bool = False,
+    ) -> list[SavedFilterRecord]:
+        """Versões gravadas, `name ASC, version DESC`; sem `history`, só a ativa."""
+        with self._read_connection() as connection:
+            try:
+                query = select(saved_filter_table)
+                if name is not None:
+                    query = query.where(
+                        saved_filter_table.c.name == _required_text(name, "name", max_length=64)
+                    )
+                records = [
+                    _saved_filter_from_row(row)
+                    for row in connection.execute(
+                        query.order_by(
+                            saved_filter_table.c.name,
+                            saved_filter_table.c.version.desc(),
+                        )
+                    )
+                ]
+            except (TypeError, ValueError) as exc:
+                raise _bad_journal(exc) from exc
+        if history:
+            return records
+        seen: set[str] = set()
+        active: list[SavedFilterRecord] = []
+        for record in records:
+            if record.name in seen:
+                continue
+            seen.add(record.name)
+            active.append(record)
+        return active
+
+    def get_filter(self, filter_id: str) -> SavedFilterRecord | None:
+        """Lê uma versão pelo id; id desconhecido (ou malformado) devolve `None`."""
+        if not isinstance(filter_id, str) or not filter_id.strip() or "\x00" in filter_id:
+            return None
+        with self._read_connection() as connection:
+            try:
+                row = connection.execute(
+                    select(saved_filter_table).where(
+                        saved_filter_table.c.id == filter_id.strip()[:36]
+                    )
+                ).first()
+                return None if row is None else _saved_filter_from_row(row)
+            except (TypeError, ValueError) as exc:
+                raise _bad_journal(exc) from exc
+
+    def record_filter_hits(
+        self, records: Sequence[FilterHitRecord]
+    ) -> tuple[list[FilterHitRecord], int]:
+        """Insere acertos em lote; repetir `(filtro, versão, sessão, sujeito)` é inócuo.
+
+        Devolve `(gravados, inseridos)` — a chamada repetida devolve
+        `inseridos = 0` (o índice único + `ON CONFLICT DO NOTHING` fazem a
+        idempotência). Valida `filter_version` contra a versão **da linha** do
+        filtro, porque o banco não tem FK composta para isso.
+        """
+        prepared = [_prepare_filter_hit(record) for record in records]
+        if not prepared:
+            return [], 0
+        identifiers = tuple(sorted({record.filter_id for record in prepared}))
+        with self._write_connection() as connection:
+            versions = {
+                str(row[0]): int(row[1])
+                for row in connection.execute(
+                    select(saved_filter_table.c.id, saved_filter_table.c.version).where(
+                        saved_filter_table.c.id.in_(identifiers)
+                    )
+                )
+            }
+            for record in prepared:
+                current = versions.get(record.filter_id)
+                if current is None:
+                    raise _bad_request(f"filtro {record.filter_id} não existe")
+                if current != record.filter_version:
+                    raise _bad_request(
+                        f"filter_version {record.filter_version} diverge da versão "
+                        f"{current} do filtro {record.filter_id}"
+                    )
+            inserted = [
+                str(row[0])
+                for row in connection.execute(
+                    pg_insert(filter_hit_table)
+                    .values([_filter_hit_values(record) for record in prepared])
+                    .on_conflict_do_nothing(
+                        index_elements=[
+                            filter_hit_table.c.filter_id,
+                            filter_hit_table.c.filter_version,
+                            filter_hit_table.c.session,
+                            filter_hit_table.c.subject,
+                        ]
+                    )
+                    .returning(filter_hit_table.c.id)
+                )
+            ]
+        inserted_ids = set(inserted)
+        return [record for record in prepared if record.id in inserted_ids], len(inserted)
+
+    def filter_hits_in_session(self, session: date) -> list[FilterHitRecord]:
+        """Acertos de uma sessão, ordenados por filtro e sujeito."""
+        return self.filter_hits_in_sessions([session]).get(session, [])
+
+    def filter_hits_in_sessions(
+        self, sessions: Sequence[date]
+    ) -> dict[date, list[FilterHitRecord]]:
+        """Acertos de várias sessões numa consulta (o `brief` lê duas)."""
+        wanted = [_date_value(session, "session") for session in sessions]
+        if not wanted:
+            return {}
+        result: dict[date, list[FilterHitRecord]] = {session: [] for session in wanted}
+        with self._read_connection() as connection:
+            try:
+                for row in connection.execute(
+                    select(filter_hit_table)
+                    .where(filter_hit_table.c.session.in_(wanted))
+                    .order_by(
+                        filter_hit_table.c.session,
+                        filter_hit_table.c.filter_id,
+                        filter_hit_table.c.subject,
+                    )
+                ):
+                    record = _filter_hit_from_row(row)
+                    result.setdefault(record.session, []).append(record)
+            except (TypeError, ValueError) as exc:
+                raise _bad_journal(exc) from exc
+        return result
+
 
     def list_positions(self) -> list[PositionOpen]:
         """Lista posições com pernas/previsão; banco vazio devolve lista vazia."""
@@ -1057,6 +1314,123 @@ def _event_values(record: PositionEventRecord) -> dict[str, object]:
         "payload_json": record.payload_json,
         "created_at": record.created_at,
     }
+
+
+def _saved_filter_values(record: SavedFilterRecord) -> dict[str, object]:
+    return {
+        "id": record.id,
+        "name": record.name,
+        "version": record.version,
+        "definition": record.definition,
+        "created_at": record.created_at,
+        "archived_at": record.archived_at,
+    }
+
+
+def _filter_hit_values(record: FilterHitRecord) -> dict[str, object]:
+    return {
+        "id": record.id,
+        "filter_id": record.filter_id,
+        "filter_version": record.filter_version,
+        "session": record.session,
+        "level": record.level,
+        "underlying": record.underlying,
+        "series_ticker": record.series_ticker,
+        "maturity": record.maturity,
+        "subject": record.subject,
+        "created_at": record.created_at,
+    }
+
+
+def _filter_definition_values(value: object) -> list[dict[str, object]]:
+    """Lista JSON de condições; nada além de JSON simples entra no `jsonb`."""
+    if isinstance(value, str | bytes) or not isinstance(value, Sequence) or not value:
+        raise _bad_request("definition precisa ser uma lista de condições")
+    items: list[dict[str, object]] = []
+    for item in value:
+        if not isinstance(item, Mapping):
+            raise _bad_request("cada condição precisa ser um objeto {field, op, value}")
+        items.append(dict(item))
+    try:
+        encoded = json.dumps(items, ensure_ascii=False, allow_nan=False)
+        decoded = json.loads(encoded)
+    except (TypeError, ValueError) as exc:
+        raise _bad_request(f"definition não é JSON válido: {exc}") from exc
+    return decoded
+
+
+def _prepare_filter_hit(record: FilterHitRecord) -> FilterHitRecord:
+    if not isinstance(record, FilterHitRecord):
+        raise _bad_request("cada acerto precisa ser FilterHitRecord")
+    _timestamp(record.created_at, "created_at")
+    level = _required_text(record.level, "level", max_length=16).lower()
+    if level not in {"underlying", "series"}:
+        raise _bad_request(f"level inválido no acerto: {record.level!r}")
+    version = _positive_int(record.filter_version, "filter_version", maximum=2**31 - 1)
+    subject = _required_text(record.subject, "subject", max_length=80)
+    underlying = _required_text(record.underlying, "underlying", max_length=32).upper()
+    maturity = _date_or_none(record.maturity, "maturity")
+    series_ticker = (
+        None
+        if record.series_ticker is None
+        else _required_text(record.series_ticker, "series_ticker", max_length=32).upper()
+    )
+    if level == "underlying":
+        if series_ticker is not None or maturity is not None or subject != underlying:
+            raise _bad_request("acerto de papel exige subject = underlying e sem série")
+    else:
+        if series_ticker is None or maturity is None:
+            raise _bad_request("acerto de série exige series_ticker e maturity")
+        if subject != f"{series_ticker}|{maturity.isoformat()}":
+            raise _bad_request("subject de série precisa ser TICKER|AAAA-MM-DD")
+    return replace(
+        record,
+        filter_id=_required_text(record.filter_id, "filter_id", max_length=36),
+        filter_version=version,
+        session=_date_value(record.session, "session"),
+        level=level,
+        underlying=underlying,
+        series_ticker=series_ticker,
+        maturity=maturity,
+        subject=subject,
+    )
+
+
+def _saved_filter_from_row(row: Any) -> SavedFilterRecord:
+    definition = _value(row, "definition")
+    archived = _value(row, "archived_at")
+    if isinstance(definition, str):
+        try:
+            definition = json.loads(definition)
+        except (TypeError, ValueError):
+            definition = []
+    return SavedFilterRecord(
+        id=str(_value(row, "id")),
+        name=str(_value(row, "name")),
+        version=int(_value(row, "version")),
+        definition=[dict(item) for item in definition] if isinstance(definition, list) else [],
+        created_at=_parse_timestamp(_value(row, "created_at"), "created_at"),
+        archived_at=(
+            None if archived is None else _parse_timestamp(archived, "archived_at")
+        ),
+    )
+
+
+def _filter_hit_from_row(row: Any) -> FilterHitRecord:
+    ticker = _value(row, "series_ticker")
+    maturity = _value(row, "maturity")
+    return FilterHitRecord(
+        id=str(_value(row, "id")),
+        filter_id=str(_value(row, "filter_id")),
+        filter_version=int(_value(row, "filter_version")),
+        session=_parse_date(_value(row, "session"), "session"),
+        level=str(_value(row, "level")),
+        underlying=str(_value(row, "underlying")),
+        subject=str(_value(row, "subject")),
+        series_ticker=None if ticker is None else str(ticker),
+        maturity=_parse_date(maturity, "maturity") if maturity is not None else None,
+        created_at=_parse_timestamp(_value(row, "created_at"), "created_at"),
+    )
 
 
 def _value(row: Any, name: str) -> object:

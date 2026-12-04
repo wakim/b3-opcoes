@@ -95,7 +95,8 @@ _API_HINT = (
     "rotas: /api/health, /api/screen, /api/tickers, /api/glossary, "
     "/api/t/{ticker}, /api/t/{ticker}/chain, /api/t/{ticker}/events, /api/liquid, "
     "/api/positions, /api/positions/{id}, /api/journal, /api/journal/calibration, "
-    "/api/journal/{id}, /api/s/{ticker}/{maturity} e POST /api/structure"
+    "/api/journal/{id}, /api/filters, /api/filters/{id}/matches, "
+    "/api/s/{ticker}/{maturity} e POST /api/structure"
 )
 
 
@@ -479,6 +480,54 @@ def create_app() -> FastAPI:
             tier=tier,
             sort=sort,
             order=order,
+            max_rows=max_rows,
+            offset=offset,
+        )
+
+    @app.get("/api/filters")
+    def api_filters(
+        name: str | None = None,
+        history: bool = False,
+        max_rows: int = DEFAULT_MAX_ROWS,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Filtros salvos (F19.4): por padrão só a versão ativa de cada nome.
+
+        `history=true` devolve todas as versões (`active` marca a última); nunca
+        apaga nem edita — editar um filtro é gravar uma versão nova (ADR-107).
+        """
+        return payloads.filters_payload(
+            _service(),
+            name=name,
+            history=history,
+            max_rows=max_rows,
+            offset=offset,
+        )
+
+    @app.post("/api/filters", dependencies=[Depends(require_write_token)])
+    async def api_filter_save(request: Request) -> dict[str, Any]:
+        """Grava um filtro salvo; o token é validado antes do corpo JSON."""
+        body = await _json_object_body(request)
+        return payloads.filter_save_payload(_service(), body)
+
+    @app.get("/api/filters/{filter_id}/matches")
+    def api_filter_matches(
+        filter_id: str,
+        date: str | None = None,
+        direction: str = "bought",
+        max_rows: int = DEFAULT_MAX_ROWS,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Acertos do filtro na sessão: linhas do `screen` ou da ficha, paginadas.
+
+        Só linhas `status="ok"` participam; `counts` publica o denominador. A
+        ordem é neutra (papel, série, vencimento), sem nota de apresentação.
+        """
+        return payloads.filter_matches_payload(
+            _service(),
+            filter_id,
+            date=_date(date),
+            direction=direction,
             max_rows=max_rows,
             offset=offset,
         )

@@ -593,6 +593,55 @@ Resultado em `data/out/f18-fontes-2026-12-03.json`, script `backend/scripts/f18_
 - `trades_5d` é a soma de `trades` do COTAHIST, que trunca por **módulo 100.000**; `trades_full` do BDI (F18.3) é a fonte sem truncamento. O tier usa `trades_5d` porque o contrato §3.1 o define assim.
 - Refatorar `derive/vrp.py` para extrair `percentile_inclusive` não mexeu número: prova independente com a fórmula antiga inline, 3 papéis × 2 sessões, **84/84** comparações com `|Δ| = 0` na precisão publicada (6 casas). As respostas de `screen`/`health`/`context` sem parâmetro novo seguem idênticas; `chain`/`series`/`liquid` ganham só `liquidity_tier`+`liquidity_tier_flags`.
 
+## Armadilhas do F19.13 (mapa papel→setor, medidas em 04/12/2026)
+
+- **A banda de cabeçalho repetida do XLSX da B3 diz `SETOR ECONÔMICO` em B, não `SETOR`**, e o
+  cabeçalho tem de ser achado pela **coluna F = `CÓDIGO`**. A linha 2 da planilha (o cabeçalho da
+  tabela) tem **F vazio** e `E = EMISSOR`: tratar essa linha como dado cria um **bloco fantasma**
+  (o parser dá `blocks 12`, `header_rows 11`, `unnamed_rows 1` e `valid=False`). Antes do primeiro
+  cabeçalho é **preâmbulo**, não dado. Números corretos do arquivo: **353 códigos, 11 setores, 11
+  blocos, 10 cabeçalhos repetidos, 0 inválido/duplicado/incompleto/vazio**.
+- **Subsetor e segmento são hierárquicos**: contar nomes distintos dá **43/82**, mas o número
+  ratificado na sondagem é **45/86** — distintos por `(setor, subsetor)` e
+  `(setor, subsetor, segmento)`. O mesmo nome aparece em setores diferentes; contar só o nome
+  subconta.
+- **`sharedStrings` é obrigatório**: a coluna `F` vem como `<c t="s"><v>4</v></c>`. Um parser que
+  só lê `<v>` (e não troca o índice pela string) devolve "4", "6", "11"… e os 353 códigos viram
+  **códigos inválidos** — o sintoma é `bad_codes` com números de linha, não um erro de parse.
+- **`ET.fromstring` recebe BYTES**: o `sheet1.xml` começa com **BOM UTF-8**; decodificar antes deixa
+  `\ufeff` como texto e o parser reclama de "declaration not at start". `utf-8-sig` só no parser de
+  prova que lê o XML como texto.
+- **`ticker[:4]` + sufixo `^\d{1,2}$`, nunca `ticker[:-1]`**: em 02/12/2026, dos **166** papéis de
+  `metrics_underlying`, **151** casam com o mapa e **15** ficam `sector_unmapped` (BDRs `ANTH34`/
+  `GOGL34`/`NVDC34`…, ETFs `BOVA11`/`BOVV11`/`GOLD11`/`HASH11`/`IBOV11`/`IVVB11`/`SMAL11`, `XPBR31`).
+  `ticker[:-1]` perde 11 units e quebra a cobertura autorizada (**163/269** no universo).
+- **O XLSX da classificação não tem data** (sem `docProps/`) e o proxy responde `Last-Modified:
+  null`; a `Last-Modified` da **página** (14/09/2026) é template da SPA, não do arquivo.
+  `snapshot_on` = data do download quando existir, senão a **data do fetch**
+  (`snapshot_source = "fetch_date"`, medido 2026-12-04). O arquivo de 03/12 e o de 04/12 são
+  **byte a byte o mesmo** (SHA-256 `603CE83A…`, 16.114 B).
+- **A mediana do setor inclui o próprio papel** e é da **sessão**: `metrics_underlying` da data, com
+  `model_version` da sessão, sobre **todos** os papéis (nunca a página do `screen` nem o universo do
+  `prepare`). Em 02/12: 166 papéis, 48 com IV, **6 setores com n ≥ 3** (Financeiro 12, Consumo
+  Cíclico 7, Materiais Básicos 7, Utilidade Pública 7, Petróleo 5, Bens Industriais 3); `n = 3`
+  publica e pode dar **0,0 exato** (EMBJ3).
+- **`sector_snapshot_on` vai em TODA linha do bloco, mesmo com valor `null`** (o contrato §3.5 pede
+  a data ao lado da IV relativa); ausência da chave é bug, não "sem setor".
+- **O pulo do refresh é semanal e vive no caminho que grava** (`apply=True`). `apply=False` — o
+  script manual — **sempre sonda**; por isso a prova da decisão (attempt do dia, 3 dias, 8 dias,
+  mapa ausente) tem de rodar com `apply=True` num diretório descartável, nunca só lendo o estado.
+- **No atalho 304 do watch a linha `setor ...` tem de sair também no pulo** (`setor mapa já
+  atualizado (snapshot …)`). Se o gancho herdar o `quiet=True` do macro, o ciclo normal do watch
+  fica sem nenhuma prova de que a checagem rodou — foi medido e corrigido.
+- **`health.f15.sector_map` cresce o `/api/health` em +204 B** (4.108 → 4.312 B) e é a **única**
+  resposta que muda; `screen`/`context`/`chain`/`series`/`liquid`/`entry_sheet` ficam **byte a byte**
+  iguais (sha256 idêntico antes/depois) e `model_version` continua **10**. O `stat` do
+  `sector_map/part-0.parquet` e do `sector_refresh_state.json` entra na chave do cache do health,
+  senão o bloco fica velho quando o watch grava o mapa sem o `prepare_state` mudar.
+- **Custo**: o parser leva **4,6–5,3 ms** para as 353 linhas; `screen?include=relative` (página 0)
+  sai **0,49 s / 53.055 B** contra **0,32 s / 42.518 B** sem o bloco, e `context?sections=relative`
+  **0,29 s / 463 B**. O mapa no lake é um Parquet de **10.744 B**.
+
 ## Armazenamento
 
 - Parquet + DuckDB, particionado por `year`, escrita atômica (`tmp/` → `os.replace`).

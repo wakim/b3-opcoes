@@ -92,6 +92,7 @@ from b3o.ingest.macro import refresh_macro_calendar
 from b3o.ingest.open_interest import fetch_open_interest, fetch_open_interest_window
 from b3o.ingest.parse import KEPT_MARKETS, CotahistRow, iter_cotahist
 from b3o.ingest.rates import fetch_rates_di
+from b3o.ingest.sector import refresh_sector_map
 from b3o.ingest.selic import backfill_selic_flat
 from b3o.ingest.trades_bdi import fetch_trades_bdi
 from b3o.ingest.validate import ValidationReport, validate_cotahist
@@ -357,6 +358,13 @@ def run_prepare(
                     config, check_service.lake_calendar(), client, stamp, quiet=True
                 )
                 lines.extend(macro_lines)
+                # F19.13: o mapa setorial também é atualizado no atalho "nada novo"
+                # (é o caminho normal do watch; como no OI/negócios/agenda). O pulo
+                # semanal é local — só lê `sector_refresh_state.json`.
+                _sector_summary, sector_error, sector_lines = _refresh_sector(
+                    config, client, stamp
+                )
+                lines.extend(sector_lines)
                 # F19.6: o atalho "nada novo" também avalia os filtros — sem este
                 # gancho um watch que responde 304 o dia inteiro nunca gravaria
                 # `filter_hit` (é o caminho normal, como no OI/negócios/agenda).
@@ -372,6 +380,7 @@ def run_prepare(
                     _save_oi_late_state(data_dir, oi_late_summary)
                 _record_aux_failure(data_dir, "trades_bdi", trades_error)
                 _record_aux_failure(data_dir, "macro_refresh", macro_error)
+                _record_aux_failure(data_dir, "sector_map", sector_error)
                 return PrepareResult(
                     exit_code=0,
                     lines=lines,
@@ -551,6 +560,16 @@ def run_prepare(
         if macro_error is not None:
             f15_failures.append(macro_error)
         lines.extend(macro_lines)
+
+        # 8a3. Mapa papel→setor da B3 (F19.13): retrato semanal, 1 tentativa por dia
+        #      de parede em falha. Fonte auxiliar: falha vai para `f15_failures` e o
+        #      mapa anterior continua valendo (nunca derruba o prepare).
+        _sector_summary, sector_error, sector_lines = _refresh_sector(
+            config, client, stamp
+        )
+        if sector_error is not None:
+            f15_failures.append(sector_error)
+        lines.extend(sector_lines)
 
         # 8b. PTAX (F15.12): uma chamada ao SGS para o intervalo do lake; falha
         #     vai para `f15_failures`, não derruba o prepare nem força o rebuild.
@@ -1488,6 +1507,67 @@ def _refresh_macro(
         f"agenda     {len(result.added)} data(s) nova(s) · IPCA {ipca} · FOMC {fomc} · "
         f"valid_until {valid}"
     )
+    return summary, None, [line]
+
+
+def _refresh_sector(
+    config: Config,
+    client: httpx.Client,
+    stamp: datetime,
+) -> tuple[dict[str, object] | None, StageFailure | None, list[str]]:
+    """Mapa papel→setor da B3: retrato semanal, no máximo 1 tentativa/dia (F19.13).
+
+    Roda nos **dois** caminhos do watch (atalho "nada novo" e prepare normal): o
+    atalho é o caminho comum de um lake que responde 304 por dias, e sem o gancho
+    ali a classificação nunca seria buscada (lição da F18.4). O pulo é local
+    (`sector_refresh_state.json`, ~1 KB) — semanal por `fetched_on`, com no
+    máximo uma tentativa por dia de parede. Falha é auxiliar (`f15_failures`),
+    nunca derruba o prepare nem apaga o mapa anterior; a fonte é oficial e a
+    coleta foi autorizada pelo dono em 03/12/2026 (ADR-111).
+
+    A linha `setor ...` sai **também** no pulo: é a prova de que o gancho rodou
+    no ciclo que responde 304 (o caminho normal do watch).
+    """
+    try:
+        result = refresh_sector_map(
+            config.data_dir, today=stamp.date(), client=client
+        )
+    except (OSError, ValueError) as exc:
+        failure = StageFailure(
+            "sector_map",
+            SourceError(
+                code="storage_error",
+                message=f"mapa setorial não atualizado: {exc}",
+                hint="confira o volume do lake (B3_DATA_DIR) e rode scripts/sector_refresh.py",
+            ),
+        )
+        return None, failure, [f"setor      FALHOU: {exc}"]
+
+    report = result.report
+    summary: dict[str, object] = {
+        "skipped": result.skipped,
+        "applied": result.applied,
+        "snapshot_on": result.snapshot_on.isoformat() if result.snapshot_on else None,
+        "snapshot_source": result.snapshot_source,
+        "codes": report.codes if report else 0,
+        "sectors": report.sectors if report else 0,
+        "source": result.source,
+    }
+    if result.skipped:
+        snapshot = summary["snapshot_on"] or "—"
+        return summary, None, [f"setor      mapa já atualizado (snapshot {snapshot})"]
+    if result.error is not None:
+        return summary, StageFailure("sector_map", result.error), [
+            f"setor      FALHOU: {result.error.message}"
+        ]
+    sha = str(result.source.get("sha256") or "")[:8]
+    snapshot = summary["snapshot_on"] or "—"
+    line = (
+        f"setor      {summary['codes']} códigos · {summary['sectors']} setores · "
+        f"snapshot {snapshot} · sha {sha}"
+    )
+    if report is not None and (report.header_rows or report.blocks):
+        line += f" · {report.blocks} bloco(s) · {report.header_rows} cabeçalho(s)"
     return summary, None, [line]
 
 

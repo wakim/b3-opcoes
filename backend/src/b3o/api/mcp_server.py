@@ -56,11 +56,14 @@ TOOL_SCREEN = (
     "`min_liquid_series=N` só papéis com ao menos N séries líquidas, `sort=ticker` (padrão), "
     "`sort=n_liquid_series` ou uma métrica (`iv_atm_30d`, `iv_pct_252`, `vrp_rv20_pts`, "
     "`rr25_pct_252`, `days_to_liquidate`) com `order=asc|desc`: `null` no fim e empate por "
-    "papel; `fields=a,b` só essas colunas e `include=fronts,vol_clean,skew_pct,changes`: IV "
+    "papel; `fields=a,b` só essas colunas e "
+    "`include=fronts,vol_clean,skew_pct,changes,relative`: IV "
     "do vencimento semanal e do mensal mais próximos com os pulados, vol realizada contra "
     "rv20 com a sessão em que o dia de choque sai de cada janela, percentis de risk "
-    "reversal, borboleta e inclinação do termo, e a diferença desde a sessão anterior (IV "
-    "ATM, risk reversal, séries líquidas, posição em aberto). Filtros e ordem valem antes da "
+    "reversal, borboleta e inclinação do termo, a diferença desde a sessão anterior (IV "
+    "ATM, risk reversal, séries líquidas, posição em aberto) e a IV relativa — ao BOVA11 e "
+    "à mediana do setor classificado pela B3, com a data do snapshot da classificação. "
+    "Filtros e ordem valem antes da "
     "paginação (`meta.total` é o total filtrado). Com ordem pedida, `meta.sort_note` diz que "
     "a ordem é de apresentação, sem classe de sinal e sem nota de mérito. Não use para prever "
     "retorno: não há classe de sinal nem nota; a ordem e o recorte de linhas não indicam "
@@ -131,7 +134,11 @@ TOOL_CONTEXT = (
     "com `no_excess_variance`, `no_base_interval` ou `no_event_bracket` quando a estrutura "
     "não separa o evento) e os movimentos realizados nas ocorrências anteriores. "
     "`sections=changes` traz a diferença desde a sessão anterior (fechamento, IV ATM, "
-    "risk reversal, rv20, volume relativo, novos proventos e ajustes de strike). Para a cadeia use `chain`; para IV, skew e termo use "
+    "risk reversal, rv20, volume relativo, novos proventos e ajustes de strike). "
+    "`sections=relative` traz a IV do papel contra a do BOVA11 e contra a mediana do setor "
+    "classificado pela B3 (`iv_rel_bova_pts`, `iv_rel_sector_pts`, `sector_snapshot_on`); "
+    "papel sem setor na fonte publica `null` com o motivo. Para a cadeia use `chain`; para "
+    "IV, skew e termo use "
     "`underlying`."
 )
 TOOL_ENTRY_SHEET = (
@@ -245,7 +252,7 @@ def screen(
     `days_to_liquidate`, com `order=asc|desc`: `null` no fim, empate por
     `underlying`; a ordem é de apresentação (`meta.sort_note`), sem nota.
     `fields` recorta colunas; `include` aceita `fronts`, `vol_clean`,
-    `skew_pct` e `changes`.
+    `skew_pct`, `changes` e `relative`.
     """
     return _safe(
         lambda: payloads.screen_payload(

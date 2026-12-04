@@ -102,7 +102,9 @@ from b3o.derive.realized import (
     dominant_day,
     flag_unexplained,
 )
+from b3o.derive.relative import combine as combine_relative
 from b3o.derive.relative import iv_rel_bova
+from b3o.derive.sector import code_of_ticker, sector_block, sector_medians
 from b3o.derive.sensitivity import SENSITIVITY_THRESHOLD_PTS, iv_forward_sensitivity_pts
 from b3o.derive.structure import PayoffPoint, StructureLeg, StructureResult, evaluate
 from b3o.derive.vol_context import (
@@ -126,6 +128,9 @@ from b3o.ingest.corporate_actions import (
 from b3o.ingest.earnings import estimated_date as estimated_earnings_date
 from b3o.ingest.errors import SourceError, SourceFailure
 from b3o.ingest.parse import KEPT_MARKETS
+from b3o.ingest.sector import STALE_DAYS as SECTOR_STALE_DAYS
+from b3o.ingest.sector import read_sector_map
+from b3o.ingest.sector import read_state as read_sector_state
 from b3o.journal import (
     DecisionOpen,
     JournalStore,
@@ -5223,8 +5228,9 @@ class QueryService:
         if "changes" in wanted:
             output["changes"] = self._context_changes(paper, session, by_date, flags)
         if "relative" in wanted:
-            # Seção opt-in (F19.12): IV do papel menos a do BOVA11 na mesma sessão.
-            output["relative"] = self._relative_bova_by_paper(
+            # Seção opt-in (F19.12/F19.13): IV do papel menos a do BOVA11 e menos
+            # a mediana do setor na mesma sessão (mapa oficial da B3).
+            output["relative"] = self._relative_by_paper(
                 session, [paper], model_version
             )[paper]
         if "events_ahead" in wanted:
@@ -8481,16 +8487,23 @@ class QueryService:
             for name, series in history.items()
         }
 
-    def _relative_bova_by_paper(
+    def _relative_by_paper(
         self, session: date, papers: Sequence[str], model_version: int
     ) -> dict[str, dict[str, object]]:
-        """Bloco de IV relativa ao BOVA11 (F19.12) em lote, por papel da página.
+        """Bloco `relative` (F19.12/F19.13) em lote, por papel da página.
 
-        Uma leitura de `metrics_underlying` nas 252 sessões do lake que terminam
-        em `session`, filtrada pelo `model_version` da sessão. Pares `(IV papel,
-        IV BOVA11)` por sessão, do mais antigo ao mais recente, entram em
-        `derive/relative.iv_rel_bova`; BOVA11 é o benchmark (IBOV11 está em
-        pontos e não serve). Nada é recalculado na borda.
+        **Uma** leitura de `metrics_underlying` nas 252 sessões do lake que
+        terminam em `session`, filtrada pelo `model_version` da sessão, serve ao
+        BOVA11 (pares `(IV papel, IV BOVA11)` por sessão) e ao setor (mediana da
+        **sessão**, com todos os papéis de `metrics_underlying` — nunca a página
+        do `screen`). BOVA11 é o único benchmark de índice (IBOV11 está em
+        pontos). O setor vem do mapa oficial (`sector_map/part-0.parquet`, uma
+        leitura de ~40 KB) e só do mapa: papel sem código é `sector_unmapped`,
+        nunca setor derivado de nome/ticker (ADR-111). A mediana inclui o
+        próprio papel; `n >= 3` publica.
+
+        Mapa ausente/ilegível não derruba a resposta: `iv_rel_sector_pts` sai
+        `null` + `sector_snapshot_unavailable` (o BOVA continua calculado).
         """
         window = [day for day in self.lake_calendar() if day <= session][-252:]
         start = window[0] if window else session
@@ -8502,11 +8515,38 @@ class QueryService:
                 item.iv_atm_30d
             )
         bova = by_paper.get("BOVA11", {})
+        today = {paper: series.get(session) for paper, series in by_paper.items()}
+        try:
+            map_rows = read_sector_map(self.data_dir)
+        except SourceFailure as exc:
+            log.warning("relative: mapa setorial ilegível (%s)", exc.code)
+            map_rows = []
+        sector_by_code = {row.code: row.setor for row in map_rows}
+        snapshots = {row.snapshot_on for row in map_rows if row.snapshot_on is not None}
+        snapshot_on = next(iter(snapshots)) if len(snapshots) == 1 else None
+        if len(snapshots) > 1:
+            log.warning(
+                "relative: mapa setorial com %d datas de snapshot distintas; "
+                "sector_snapshot_on fica nulo",
+                len(snapshots),
+            )
+        medians = sector_medians(sector_by_code, today)
+        codes = sector_by_code.keys()
         result: dict[str, dict[str, object]] = {}
         for paper in papers:
             series = by_paper.get(paper, {})
             pairs = [(series.get(day), bova.get(day)) for day in window]
-            result[paper] = iv_rel_bova(pairs).as_dict()
+            result[paper] = combine_relative(
+                iv_rel_bova(pairs),
+                sector_block(
+                    today.get(paper),
+                    code_of_ticker(paper, codes),
+                    sector_by_code,
+                    medians,
+                    snapshot_on,
+                    map_present=bool(map_rows),
+                ),
+            )
         return result
 
     def _summary_reading(
@@ -8587,7 +8627,7 @@ class QueryService:
             for paper in papers:
                 out[paper]["skew_pct"] = skew.get(paper) or _skew_pct_block({}, {})
         if "relative" in include:
-            relative = self._relative_bova_by_paper(
+            relative = self._relative_by_paper(
                 bundle.session, papers, bundle.model_version
             )
             for paper in papers:
@@ -9167,6 +9207,11 @@ class QueryService:
         paths.append(self.data_dir / "macro_calendar.yaml")
         paths.append(self.data_dir / "macro_refresh_state.json")
         paths.append(Path(__file__).resolve().parent.parent / "data" / "macro_calendar.yaml")
+        # F19.13: o mapa setorial e o estado do refresh entram na chave; sem eles o
+        # bloco `f15.sector_map` ficaria velho quando o watch gravasse o mapa sem
+        # o `prepare_state` mudar (a mesma armadilha do OI tardio/F18.2).
+        paths.append(self.data_dir / "sector_map" / "part-0.parquet")
+        paths.append(self.data_dir / "sector_refresh_state.json")
         # F19.6: o sidecar da avaliação de filtros entra na chave; sem ele o bloco
         # `filters`/`filters_evaluated_session` ficaria velho depois do watch.
         paths.append(filter_state_path(self.data_dir))
@@ -9408,8 +9453,75 @@ class QueryService:
                     ),
                 }
             result["macro_calendar"] = block
+        result["sector_map"] = self._sector_map_health()
         result["f15_failures"] = list(prepare.f15_failures)
         return result
+
+    def _sector_map_health(self) -> dict[str, object]:
+        """Bloco `f15.sector_map` (F19.13, ADR-111): retrato, idade e falha do refresh.
+
+        Lê **só** o lake (`sector_map/part-0.parquet` + `sector_refresh_state.json`)
+        — o `health` não faz rede. Mapa ausente é `sector_map_missing` (não erro
+        de leitura); `stale` é a idade acima de `STALE_DAYS` (periodicidade
+        semanal + folga), aviso e não falha. `snapshot_on` é a data do snapshot da
+        classificação (a do download quando existe, senão a da coleta) e
+        `snapshot_source` diz qual das duas foi usada.
+        """
+        state = read_sector_state(self.data_dir)
+        attempt_on = state.get("attempt_on")
+        snapshot_source = state.get("snapshot_source")
+        stored_error = state.get("error")
+        try:
+            rows = read_sector_map(self.data_dir)
+        except SourceFailure as exc:
+            return {
+                "snapshot_on": None,
+                "snapshot_source": _str_or_none(snapshot_source),
+                "codes": 0,
+                "sectors": 0,
+                "fetched_on": None,
+                "age_days": None,
+                "stale": None,
+                "attempt_on": _str_or_none(attempt_on),
+                "status": "error",
+                "error": exc.to_dict(),
+            }
+        if not rows:
+            return {
+                "snapshot_on": None,
+                "snapshot_source": _str_or_none(snapshot_source),
+                "codes": 0,
+                "sectors": 0,
+                "fetched_on": None,
+                "age_days": None,
+                "stale": None,
+                "attempt_on": _str_or_none(attempt_on),
+                "status": "missing",
+                "error": {
+                    "code": "sector_map_missing",
+                    "message": "nenhum mapa papel→setor no lake (sector_map/part-0.parquet)",
+                    "hint": (
+                        "o prepare-watch baixa a classificação 1×/semana; para agora: "
+                        "`python scripts/sector_refresh.py --apply`"
+                    ),
+                },
+            }
+        snapshots = {row.snapshot_on for row in rows if row.snapshot_on is not None}
+        snapshot_on = next(iter(snapshots)) if len(snapshots) == 1 else None
+        fetched = max(row.fetched_on for row in rows)
+        age_days = (date.today() - fetched).days
+        return {
+            "snapshot_on": snapshot_on.isoformat() if snapshot_on else None,
+            "snapshot_source": _str_or_none(snapshot_source),
+            "codes": len(rows),
+            "sectors": len({row.setor for row in rows}),
+            "fetched_on": fetched.isoformat(),
+            "age_days": age_days,
+            "stale": age_days > SECTOR_STALE_DAYS,
+            "attempt_on": _str_or_none(attempt_on),
+            "status": _str_or_none(state.get("status")) or "ok",
+            "error": stored_error if isinstance(stored_error, dict) else None,
+        }
 
     def _macro_valid_until(self) -> date | None:
         path = self._macro_path()
@@ -10239,6 +10351,13 @@ def _float_or_none(value: object) -> float | None:
     if isinstance(value, bool) or not isinstance(value, int | float):
         return None
     return float(value)
+
+
+def _str_or_none(value: object) -> str | None:
+    """String não vazia ou `None` (estado JSON pode trazer `null`/número)."""
+    if isinstance(value, str) and value:
+        return value
+    return None
 
 
 def _spread_pct_from_raw(bid_raw: object, ask_raw: object) -> float | None:

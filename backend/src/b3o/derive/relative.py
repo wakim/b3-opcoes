@@ -1,10 +1,14 @@
-"""IV relativa ao BOVA11 (F19.12, ADR-111) — PURO: número entra, número sai.
+"""IV relativa ao BOVA11 (F19.12) e ao setor (F19.13) — PURO: número entra, número sai.
 
 Entradas: `metrics_underlying.iv_atm_30d` do papel e de BOVA11 na **mesma
 sessão**, já em % a.a. (30,17 = 30,17% a.a. — não converter). A leitura do lake,
 o filtro por `model_version` e o alinhamento por sessão ficam para a integração
 em `query/service.py`; esta camada recebe apenas os pares já alinhados, do mais
 antigo para a sessão corrente (o último par é o de hoje).
+
+A parte do **setor** (F19.13, ADR-111) mora em `b3o.derive.sector`
+(`code_of_ticker`, `sector_medians`, `SectorBlock`) e entra aqui só pela
+composição `combine`, para o `service` continuar importando um caminho só.
 
 O percentil reusado é `b3o.derive.vrp.percentile_inclusive`
 (`backend/src/b3o/derive/vrp.py:94`, extraída de `iv_percentile_252` na linha 119
@@ -31,6 +35,7 @@ import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+from b3o.derive.sector import SectorBlock
 from b3o.derive.vrp import percentile_inclusive
 
 WINDOW = 252
@@ -133,3 +138,30 @@ def iv_rel_bova(
         n_obs_iv_rel_bova=len(diffs),
         flags=tuple(flags),
     )
+
+
+def combine(bova: RelativeBlock, sector: SectorBlock) -> dict[str, object]:
+    """Bloco `relative` publicado: 4 chaves do BOVA + 2 do setor + `flags` única.
+
+    F19.13 (contrato f19 §3.5): `iv_rel_sector_pts` e `sector_snapshot_on` entram
+    ao lado das chaves do BOVA11. As flags saem **dentro** do bloco, BOVA
+    primeiro e setor depois, deduplicadas por `dict.fromkeys` (a ordem é a da
+    leitura e não muda o número). O `flags` do setor nunca vai para o `flags` de
+    topo do `context` — a resposta padrão não pode mudar.
+    """
+    out = bova.as_dict()
+    payload = sector.as_dict()
+    out.update({key: value for key, value in payload.items() if key != "flags"})
+    out["flags"] = list(dict.fromkeys([*bova.flags, *sector.flags]))
+    return out
+
+
+__all__ = [
+    "MIN_OBS",
+    "WINDOW",
+    "RelativeBlock",
+    "SectorBlock",
+    "combine",
+    "iv_rel_bova",
+    "iv_rel_pts",
+]

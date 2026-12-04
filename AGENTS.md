@@ -644,9 +644,8 @@ Resultado em `data/out/f18-fontes-2026-12-03.json`, script `backend/scripts/f18_
 
 ## Armazenamento
 
-- Parquet + DuckDB, particionado por `year`, escrita atômica (`tmp/` → `os.replace`).
-- O journal PostgreSQL é append-only e a **única** escrita de negócio do sistema, e só via HTTP. O schema é criado/evoluído exclusivamente por Alembic; GET nunca cria tabela ou posição.
-- O lake é imutável: o MCP abre `read_only=True`.
+- Parquet + DuckDB, particionado por `year`, escrita atômica (`tmp/` → `os.replace`). O lake é escrito **só** pelo `prepare`/`prepare-watch` (reconstrução de partição) — desde a F19 isso inclui `sector_map` (mapa papel→setor, refresh semanal do watch, F19.13). A camada de consulta (`QueryService`, HTTP e MCP) só executa `SELECT` sobre os Parquets: não existe caminho de escrita nela.
+- O journal PostgreSQL é append-only e guarda **as escritas de negócio do sistema**: `position`, `prediction`, `prediction_evaluation` e `journal_entry` só via HTTP; desde a F19 também `saved_filter` (`POST /api/filters` e a tool `filter_save`) e `filter_hit` (gravado pelo `prepare-watch` ao avaliar os filtros, sem HTTP). O schema é criado/evoluído exclusivamente por Alembic; GET nunca cria tabela, posição ou filtro. Editar filtro = nova versão; `archived_at` fica **sempre `null`** (a versão "ativa" é a última do nome, derivada na leitura — ADR-107).
 
 ## Ao terminar uma tarefa
 

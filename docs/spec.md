@@ -1042,7 +1042,7 @@ versões, criação append-only, acertos da sessão e histórico gravado) e o bl
 no HTTP desde a F19.14 (mesma função da tool) e `/api/filters*` é `NetworkOnly` no service
 worker, para um GET cacheado não esconder um filtro recém-gravado.
 
-`mcp_smoke.py` cobre as 13 tools (incluindo `entry_sheet`, `filters`, `filter_save` e
+`mcp_smoke.py` cobre as 14 tools (incluindo `entry_sheet`, `filters`, `filter_save` e
 `filter_history`) e o `brief` segue < 60 KB; `npm run coverage` confere os campos tocáveis
 contra o detalhe de cada verbete (`/api/glossary/{slug}`), não contra as 60 primeiras entradas
 do índice.

@@ -227,6 +227,7 @@ function Funil() {
   const [draft, setDraft] = useState<EntrySheetParams>(EMPTY)
   const [applied, setApplied] = useState<EntrySheetParams>(EMPTY)
   const [offset, setOffset] = useState(0)
+  const [offsetStack, setOffsetStack] = useState<number[]>([])
   const [selected, setSelected] = useState<EntrySheetRow | null>(null)
   const [formError, setFormError] = useState<string | null>(null)
   const [modal, setModal] = useState<ModalTarget | null>(null)
@@ -254,6 +255,7 @@ function Funil() {
     }
     setFormError(null)
     setOffset(0)
+    setOffsetStack([])
     setSelected(null)
     setApplied({ ...draft })
   }
@@ -263,6 +265,7 @@ function Funil() {
     setDraft(EMPTY)
     setApplied(EMPTY)
     setOffset(0)
+    setOffsetStack([])
     setSelected(null)
   }
 
@@ -466,9 +469,12 @@ function Funil() {
               variant="ghost"
               size="sm"
               className="h-[44px] min-w-[44px] rounded-[4px] border border-input px-[12px] font-normal text-[color:var(--text-2)]"
-              disabled={offset === 0}
+              disabled={offsetStack.length === 0}
               onClick={() => {
-                setOffset(Math.max(0, offset - 60))
+                // A página física é 45–59 linhas: voltar não é `offset - 60`.
+                const previous = offsetStack[offsetStack.length - 1] ?? 0
+                setOffsetStack((stack) => stack.slice(0, -1))
+                setOffset(previous)
                 setSelected(null)
               }}
             >
@@ -482,6 +488,7 @@ function Funil() {
               disabled={next == null}
               onClick={() => {
                 if (next != null) {
+                  setOffsetStack((stack) => [...stack, offset])
                   setOffset(next)
                   setSelected(null)
                 }

@@ -8,7 +8,9 @@ import {
 } from '../lib/api'
 import { brl, dateBr, fmt } from '../lib/format'
 import { ErrorState, Loading } from '../components/State'
-import { Metric, MetricGrid } from '../components/Metric'
+import { GlossaryMetric, Metric, MetricGrid } from '../components/Metric'
+import { MetricModal } from '../components/MetricModal'
+import type { ModalTarget, OpenMetric } from '../components/metricKeys'
 import { ScreenTable } from '../components/ScreenTable'
 import { Button } from '../components/ui/button'
 import { Input } from '../components/ui/input'
@@ -88,7 +90,15 @@ function flagsText(flags: string[] | null | undefined): string {
   return flags && flags.length > 0 ? flags.join(', ') : '—'
 }
 
-function Ficha({ row, onClose }: { row: EntrySheetRow; onClose: () => void }) {
+function Ficha({
+  row,
+  onClose,
+  openMetric,
+}: {
+  row: EntrySheetRow
+  onClose: () => void
+  openMetric: OpenMetric
+}) {
   return (
     <section className="mt-[24px] min-w-0 max-w-full" aria-label={`Ficha da série ${row.ticker}`}>
       <div className="mb-[8px] flex flex-wrap items-center justify-between gap-[8px]">
@@ -110,37 +120,64 @@ function Ficha({ row, onClose }: { row: EntrySheetRow; onClose: () => void }) {
       </div>
 
       <MetricGrid columns={3}>
-        <Metric label="Preço de entrada" value={brl(row.entry_price_brl)} />
-        <Metric label="Breakeven" value={brl(row.breakeven_brl)} />
-        <Metric
+        <GlossaryMetric field="entry_price_brl" label="Preço de entrada" value={brl(row.entry_price_brl)} onOpen={openMetric} />
+        <GlossaryMetric field="entry_sheet_breakeven_brl" label="Breakeven" value={brl(row.breakeven_brl)} onOpen={openMetric} />
+        <GlossaryMetric
+          field="breakeven_move_pct"
           label="Movimento até o breakeven"
           value={row.breakeven_move_pct == null ? '—' : `${fmt(row.breakeven_move_pct)}%`}
+          onOpen={openMetric}
         />
-        <Metric label="Breakeven em sigmas" value={fmt(row.breakeven_move_sigma, 3)} />
-        <Metric
+        <GlossaryMetric field="breakeven_move_sigma" label="Breakeven em sigmas" value={fmt(row.breakeven_move_sigma, 3)} onOpen={openMetric} />
+        <GlossaryMetric
+          field="theta_pct_premium"
           label="Theta sobre o prêmio"
           value={row.theta_pct_premium == null ? '—' : `${fmt(row.theta_pct_premium)}% / dia útil`}
+          onOpen={openMetric}
         />
-        <Metric label="Elasticidade" value={fmt(row.elasticity, 3)} />
-        <Metric
+        <GlossaryMetric field="elasticity" label="Elasticidade" value={fmt(row.elasticity, 3)} onOpen={openMetric} />
+        <GlossaryMetric
+          field="roundtrip_cost_pct"
           label="Custo de ida e volta"
           value={row.roundtrip_cost_pct == null ? '—' : `${fmt(row.roundtrip_cost_pct)}% do prêmio`}
+          onOpen={openMetric}
         />
-        <Metric
+        <GlossaryMetric
+          field="p_itm_rn"
           label="Probabilidade neutra ao risco"
           value={row.p_itm_rn == null ? '—' : `${fmt(row.p_itm_rn, 4)} (fração 0–1)`}
+          onOpen={openMetric}
         />
-        <Metric label="Dias úteis até o vencimento" value={row.du == null ? '—' : String(row.du)} />
-        <Metric label="Posição em aberto (ações)" value={fmt(row.oi_qty, 0)} />
-        <Metric label="Variação da posição em 5 sessões" value={fmt(row.oi_change_5d_qty, 0)} />
-        <Metric label="Negócios em 5 sessões" value={fmt(row.trades_5d, 0)} />
-        <Metric label="Negócios sem truncamento (BDI)" value={fmt(row.trades_full, 0)} />
-        <Metric label="Volatilidade implícita" value={row.iv_pct == null ? '—' : `${fmt(row.iv_pct)}%`} />
-        <Metric label="Delta" value={fmt(row.delta, 4)} />
-        <Metric label="Faixa de liquidez" value={row.liquidity_tier ?? '—'} />
-        <Metric label="Spot do papel" value={brl(row.spot_brl)} />
-        <Metric label="Strike" value={brl(row.strike_brl)} />
-        <Metric label="Preço veio do fechamento?" value={row.entry_from_close ? 'sim' : 'não'} />
+        <GlossaryMetric
+          field="du"
+          label="Dias úteis até o vencimento"
+          value={row.du == null ? '—' : String(row.du)}
+          onOpen={openMetric}
+        />
+        <GlossaryMetric field="oi_qty" label="Posição em aberto (ações)" value={fmt(row.oi_qty, 0)} onOpen={openMetric} />
+        <GlossaryMetric
+          field="oi_qty"
+          label="Variação da posição em 5 sessões"
+          value={fmt(row.oi_change_5d_qty, 0)}
+          onOpen={openMetric}
+        />
+        <GlossaryMetric field="trades_5d" label="Negócios em 5 sessões" value={fmt(row.trades_5d, 0)} onOpen={openMetric} />
+        <GlossaryMetric field="trades_5d" label="Negócios sem truncamento (BDI)" value={fmt(row.trades_full, 0)} onOpen={openMetric} />
+        <GlossaryMetric
+          field="iv_pct"
+          label="Volatilidade implícita"
+          value={row.iv_pct == null ? '—' : `${fmt(row.iv_pct)}%`}
+          onOpen={openMetric}
+        />
+        <GlossaryMetric field="delta" label="Delta" value={fmt(row.delta, 4)} onOpen={openMetric} />
+        <GlossaryMetric field="liquidity_tier" label="Faixa de liquidez" value={row.liquidity_tier ?? '—'} onOpen={openMetric} />
+        <GlossaryMetric field="spot_brl" label="Spot do papel" value={brl(row.spot_brl)} onOpen={openMetric} />
+        <GlossaryMetric field="strike_brl" label="Strike" value={brl(row.strike_brl)} onOpen={openMetric} />
+        <Metric
+          label="Preço veio do fechamento?"
+          value={row.entry_from_close ? 'sim' : 'não'}
+          hint="Sem book dos dois lados, o preço de entrada cai para o fechamento da sessão (flag entry_from_close)."
+        />
       </MetricGrid>
 
       <h3 className="mb-[4px] mt-[16px] text-[calc(12px*var(--font-scale))] font-medium lg:text-block-title">
@@ -192,6 +229,9 @@ function Funil() {
   const [offset, setOffset] = useState(0)
   const [selected, setSelected] = useState<EntrySheetRow | null>(null)
   const [formError, setFormError] = useState<string | null>(null)
+  const [modal, setModal] = useState<ModalTarget | null>(null)
+  const openMetric: OpenMetric = (field, label, value, term, variant, params) =>
+    setModal({ field, label, value, term, variant, params })
 
   const sheet = useQuery({
     queryKey: ['entry-sheets', applied, offset],
@@ -239,7 +279,7 @@ function Funil() {
       </h1>
       <p className="mb-[16px] text-[calc(12.5px*var(--font-scale))] text-[color:var(--text-2)] lg:text-lede lg:leading-body">
         Ficha de entrada de cada série da sessão: preço, breakeven, custo, fluxo e eventos. Os
-        filtros e a ordem são seus; a tela não classifica, não pontua e não recomenda.
+        filtros e a ordem são seus; a tela não classifica, não pontua e não sugere operação.
       </p>
 
       <form onSubmit={apply} className="mb-[16px]">
@@ -453,7 +493,11 @@ function Funil() {
         </section>
       )}
 
-      {selected && <Ficha row={selected} onClose={() => setSelected(null)} />}
+      {selected && (
+        <Ficha row={selected} onClose={() => setSelected(null)} openMetric={openMetric} />
+      )}
+
+      <MetricModal target={modal} onClose={() => setModal(null)} />
     </>
   )
 }

@@ -10,7 +10,7 @@ Cada entrada tem três partes:
 
 ## Como usar
 
-As métricas estão em **cinco níveis**. Não tente aprender os cinco de uma vez: no nível 1 você já consegue ler a tela inteira e decidir se vale olhar. O nível 2 é o que transforma número em contexto. O nível 3 é para quando você já estiver operando e quiser entender por que a estrutura se move. Os níveis 4 e 5 são as fichas técnicas do contexto do papel (F15) e da cobertura, custo, executabilidade e motor (F16).
+As métricas estão em **oito níveis**. Não tente aprender os oito de uma vez: no nível 1 você já consegue ler a tela inteira e decidir se vale olhar. O nível 2 é o que transforma número em contexto. O nível 3 é para quando você já estiver operando e quiser entender por que a estrutura se move. Os níveis 4 e 5 são as fichas técnicas do contexto do papel (F15) e da cobertura, custo, executabilidade e motor (F16); o 6 é a leitura da decisão (F17), o 7 é a probabilidade neutra ao risco (F18.14) e o 8 é o funil, os filtros e o histórico (F19).
 
 No primeiro acesso, o site mostra só o nível 1. Os demais aparecem quando você pedir.
 
@@ -1489,3 +1489,391 @@ Esta parte descreve os dois números de modelo novos da F18.14 (ADR-099). **Medi
 **Erro comum** — procurar essas flags em `flags` ou `flow_flags`, ou tratar `null` como zero. `p_itm_rn` e `p_breakeven_rn` não entram na lista de `sort` do `screen` (contrato F18 §6.1).
 
 **No painel** — na sessão 2026-12-02, PETRX444W1 sai `null` com `no_iv`; ITUBX384W1 (04/12) sai `null` com `no_forward`+`no_iv` na `chain` e `no_atm_iv`+`no_forward` na estrutura. Não existe série **com IV** em vencimento sem forward nessa sessão (0 no lake), então o caso `no_forward` não aparece isolado.
+
+# Nível 8 — funil, filtros e histórico (F19)
+
+Esta parte descreve a ficha de entrada (F19.1–F19.3), os filtros salvos (F19.4–F19.6), o
+histórico condicional (F19.7–F19.9) e as faixas/IV relativa (F19.11–F19.13). Nenhum campo
+escolhe série, dá nota ou prevê: a ficha mostra o que o preço e o modelo dizem de **cada**
+série da sessão, e quem filtra e ordena é o dono. Toda ausência é `null` com flag — nunca zero.
+
+## Preço de entrada da ficha
+
+**O que é** — o preço da perna na ponta em que você entraria: `ask` quando a ficha é pedida
+como comprada (`direction=bought`, o padrão) e `bid` quando é vendida (`direction=sold`). É
+**R$ por ação**. Não existe book dos dois lados em quase toda a grade de fechamento da B3;
+quando falta o lado, o preço cai para o `close` da sessão e a linha leva `entry_from_close`
+(booleano) e a flag `entry_from_close`.
+
+**Erro comum** — usar o `close` como se fosse preço executável: o fechamento não é oferta, e
+`ask` de série ilíquida pode estar muito acima dele. Também erra quem soma o custo ao preço
+"para ver o total": o custo tem campo próprio (`roundtrip_cost_pct`) e o preço é só a perna.
+
+**No painel** — sessão 2026-12-03, `ABEVB159` (call, 19/02/2027): `ask` R$ 0,90, com book dos
+dois lados (`entry_from_close = false`). A mesma ficha pedida como vendida usa o `bid` da
+mesma série. `AZZAA140` (15/01/2027) não tem `ask` e sai com R$ 1,29 + `entry_from_close =
+true`.
+
+## Breakeven da série
+
+**O que é** — o preço do papel no vencimento em que o P&L da perna isolada zera, com o preço
+de entrada já pago. Depende do **lado da opção**, não da direção da operação: **call → `K +
+preço de entrada`**; **put → `K − preço de entrada`**. Comprado e vendido no mesmo strike dão o
+mesmo breakeven; o que muda é o sinal do P&L em torno dele.
+
+**Erro comum** — trocar a fórmula do put (`K + P`) ou achar que "vendido" inverte o breakeven.
+Não inverte: vender uma call de strike 15,92 por 0,90 também empata em 16,82. Outro erro é
+comparar o breakeven com o **forward** em vez do spot — o número é preço de papel no
+vencimento.
+
+**No painel** — `ABEVB159`: `K = 15,92`, entrada 0,90 → **16,82**. `AZZAM142` (put,
+`K = 14,28`, entrada 1,37) → **12,91** (`K − P`). Bate com o verbete "Breakeven" das
+estruturas: PETR4 19/11, `K = 43,16` e prêmio 3,15 → raízes 40,01 e 46,31.
+
+## Movimento até o breakeven
+
+**O que é** — a distância entre o **spot** da sessão e o breakeven da série, em % do spot:
+`100 × (breakeven / spot − 1)`. Positivo quando o breakeven está acima do preço atual (caso
+típico de call), negativo quando está abaixo (caso típico de put).
+
+**Erro comum** — ler o sinal como "vai subir/cair tanto": é distância, não previsão. E usar o
+forward no denominador: o número é contra o preço do papel que a tela mostra.
+
+**No painel** — `ABEVB159`: spot R$ 15,97 e breakeven R$ 16,82 → **+5,32%**. `AZZAM142` (put,
+breakeven 12,91 contra spot 13,87) → **−6,92%**.
+
+## Breakeven em sigmas
+
+**O que é** — o movimento até o breakeven medido no **movimento esperado a 1σ do mesmo
+vencimento** (`exp_move_1s` de `metrics_term`): `|movimento %| / 100 / exp_move_1s`. Diz
+quantos desvios-padrão implícitos o preço precisa andar até o breakeven.
+
+**Erro comum** — usar o 1σ de 30 dias ou de outro vencimento no lugar do 1σ **daquele**
+vencimento; ou tratar σ como garantia (1σ é ~68% da lognormal, não um limite).
+
+**No painel** — `ABEVB159`: 5,32248% ÷ 0,103319 = **0,515**. `PETRL414` (18/12): 1,618748% ÷
+0,068253 = **0,237**. Sem `exp_move_1s` no vencimento o campo é `null` com `no_expected_move`.
+
+## Theta sobre o prêmio
+
+**O que é** — o theta da série (por **dia útil**) como % do preço de entrada:
+`100 × theta_brl / preço de entrada`. Quanto do prêmio o tempo consome por dia útil, no ritmo
+de hoje.
+
+**Erro comum** — comparar com theta "por dia corrido" (o número aqui é por dia útil, 252/ano) e
+usar o theta de outra série: ele muda com strike, vencimento e IV. Também erra quem acha que
+um theta "grande" é bom ou ruim por si — é custo de carregar a posição.
+
+**No painel** — `ABEVB159`: theta R$ −0,01027 e entrada R$ 0,90 → **−1,14% do prêmio por dia
+útil**. `PETRL414`: −0,053997 / 2,90 → **−1,86%**.
+
+## Elasticidade da entrada
+
+**O que é** — quantas vezes o prêmio se move em relação ao papel, na aproximação de primeira
+ordem: `delta × spot / preço de entrada`. Adimensional. Uma elasticidade de 11 significa que
+1% de movimento do papel tende a mover o prêmio ~11% (para o delta de hoje).
+
+**Erro comum** — ler como alavancagem garantida: é derivada local, muda quando o papel anda
+(o delta muda) e ignora gamma/theta. E confundir com "delta em reais": delta em reais é
+`delta × spot × quantidade`, outro campo.
+
+**No painel** — `ABEVB159`: delta 0,639352 × 15,97 / 0,90 = **11,345**. `AZZAM142`: delta
+−0,476? não — put ITM tem delta negativo e a elasticidade sai **−4,81** (`−0,476 × 13,87 /
+1,37`), sinal que só diz o lado da perna.
+
+## Custo de ida e volta da ficha
+
+**O que é** — o custo de **abrir e fechar** a perna, em % do prêmio: `2 × travessia única /
+(preço de entrada × 100) × 100`, com a travessia de `derive/cost.py` (spread metade, emolumentos de
+negociação e liquidação, registro, corretagem declarada e slippage proxy). Sem `config.yaml` de
+custos o campo é `null` com `cost_not_configured` — nunca zero.
+
+**Erro comum** — cobrar o custo duas vezes (o campo já é **ida e volta**: `total_brl = 2 ×
+one_way_total_brl`) e somar spread cheio (a travessia usa **metade** do spread de cada ponta).
+Outro erro é achar que custo é taxa da B3: a corretagem e o slippage são premissas declaradas
+no config, com `source` e `as_of`.
+
+**No painel** — `ABEVB159` (entrada R$ 0,90): **12,59% do prêmio** — percentual alto porque o
+prêmio é pequeno; `PETRL414` (R$ 2,90): **10,71%**. Não é juízo sobre a série: é quanto do prêmio
+vai para a travessia.
+
+## Probabilidade neutra ao risco
+
+**O que é** — a probabilidade de a opção terminar dentro do dinheiro **sob a medida neutra ao
+risco**, na mesma lognormal do Black-76 usada em preço e gregas: `N(d2)` para call, `N(−d2)`
+para put, com o forward, a IV e o prazo **gravados**. Na ficha o número é `p_itm_rn` da série
+(a IV da própria série); a estrutura usa a IV ATM do vencimento em `p_breakeven_rn`. As duas
+fichas completas já existem neste glossário — "Probabilidade neutra ao risco da série" e
+"Probabilidade neutra ao risco do breakeven"; este verbete é o atalho da ficha de entrada.
+
+**Erro comum** — ler como probabilidade real de lucro: é neutra ao risco, usa uma única IV e
+não olha o resto do smile. Sem IV ou sem forward gravado o campo é `null` com `no_iv` ou
+`no_forward` em `p_itm_rn_flags`.
+
+**No painel** — `ABEVB159` (03/12): **0,6044** (fração 0–1). `PETRL414`: **0,7744**. O valor
+aparece com 4 casas e a unidade escrita ao lado para não ser confundido com percentual.
+
+## Dias úteis até o vencimento da série
+
+**O que é** — `round(t × 252)`, o prazo do vencimento em **dias úteis** de pregão. É a unidade
+de `t` usada em IV, gregas, theta e nas interpolações do papel.
+
+**Erro comum** — contar dias corridos (o `T` do modelo é du/252) ou usar `iv_atm_30cd` (30
+dias **corridos**, comparação) como se fosse o mesmo campo. Vencimento no próprio dia tem `du
+= 0` e IV `null` com `iv_expired` — a grade existe, o prazo acabou.
+
+**No painel** — `ABEVB159` (19/02/2027): **50** du (`t = 0,198413`). `PETRL414` (18/12): **11**.
+
+## Eventos antes do vencimento
+
+**O que é** — a lista de eventos com data entre a sessão e o vencimento da série:
+`resultado` (calendário da CVM), `copom`, `fomc`, `ipca` (agenda macro do lake) e `ex_div`
+(provento declarado com data ex no intervalo). Cada item é `{date, kind, label}`. A lista é
+informativa: não muda preço, IV nem breakeven.
+
+**Erro comum** — achar que o evento "já está" na IV: a IV pode ou não conter prêmio de evento, e
+o produto não decompõe isso. Outro erro é tratar a lista como escolha de vencimento — é
+calendário, na ordem da data.
+
+**No painel** — `ABEVB159` (vencimento 19/02/2027) em 03/12: **7 eventos** — Copom e Fomc em
+09/12, IPCA em 11/12, IPCA em 12/01, Copom e Fomc em 27/01 e Resultado em 11/02. Fonte que
+falha vira `events_unavailable`, não lista vazia.
+
+## Posição em aberto da série
+
+**O que é** — `oi_qty`: o total de posições em aberto da série na **unidade do ativo-objeto**
+(ações), lido do arquivo de posições do BDI; `oi_change_5d_qty` é a diferença contra 5 sessões.
+Não é número de contratos: quem opera sabe o tamanho do contrato.
+
+**Erro comum** — ler como contratos (PETR tem totais múltiplos de 100 porque o contrato é de
+100 ações) e tratar `null` como zero: o BDI publica depois do `prepare`, então a sessão mais
+recente costuma vir `null` + `oi_unavailable`.
+
+**No painel** — 03/12, `ABEVB159`: **1.015.500 ações** e **−26.700** em 5 sessões. Em 25/11,
+`PETRL436` tinha 687.100 e `PETRX393` 1.382.000 (conferidos no CSV do BDI).
+
+## Negócios da série
+
+**O que é** — `trades_5d` é a soma dos negócios do COTAHIST nas 5 sessões que terminam na
+sessão (0 é contagem real, não ausência); `trades_full` é o número **sem truncamento** do BDI
+(`ConsolidatedTradesEquities`) para aquela sessão. O `trades` do COTAHIST tem 5 dígitos e
+trunca por **módulo 100.000**, o que só importa para papel muito negociado.
+
+**Erro comum** — usar `trades` do COTAHIST como medida de liquidez em papel muito ativo
+(B3SA3 27/11: 13.698 no arquivo contra 113.724 no BDI) e tratar a ausência de `trades_full`
+como zero — sem a tabela do BDI o campo é `null` com `trades_full_unavailable`.
+
+**No painel** — 03/12, `ABEVB159`: `trades_5d = 37` e `trades_full = 7`. A série não tem
+truncamento (7 < 100.000); a comparação só é usada quando `trades_full` existe.
+
+## Filtro salvo
+
+**O que é** — uma definição de condições guardada no PostgreSQL do journal, com `id`, `nome` e
+`versao`. Salvar de novo o mesmo nome grava uma **versão nova**; a anterior não é apagada nem
+editada (`archived_at` fica sempre `null`, e o registro de linhas é append-only). "Ativo" é a
+última versão do nome, derivado na leitura.
+
+**Erro comum** — esperar um botão de "editar" que sobrescreva a versão, ou tratar versão antiga
+como inativa para fins de registro: ela continua avaliando e pode ter `filter_hit` na sessão.
+
+**No painel** — 2026-12-04: `f19-b-exemplo` na **v2** (`ret_20d_pct < -15`, `rsi14 < 40`,
+`n_liquid_series >= 3`), com a **v1** (`rsi14 < 35`) preservada e `active=false`; a lista ativa
+tem 5 filtros e 7 versões no total.
+
+## Definição de filtro
+
+**O que é** — lista de condições `{field, op, value}` ligadas por **E**. `op` é `<`, `<=`, `>`,
+`>=`, `=`, `between` (`[min, max]`) ou `in` (lista de 1 a 50 itens). Campo fora da lista branca
+de 46 campos (grupos `screen`, `stock`, `vol_clean`, `skew_pct`, `entry_sheet`) devolve **400**
+com a lista completa no `hint`. `null` nunca casa, qualquer que seja o operador.
+
+**Erro comum** — achar que existe OU ou expressão livre (não existe na v1) e esperar que
+`bad_definition` seja erro de sintaxe: é definição inválida, com o motivo no `message`. Texto
+(`ticker`, `liquidity_tier`) só aceita `=` e `in`.
+
+**No painel** — `f19-b-exemplo` v2 = `ret_20d_pct < -15` **e** `rsi14 < 40` **e**
+`n_liquid_series >= 3`; `n_liquid_series` vem do `screen` e `delta`/`entry_price_brl` da ficha.
+o campo de classe do portão F1b fica fora da lista de propósito.
+
+## Nível do filtro
+
+**O que é** — `underlying` quando todos os campos da definição são de papel; `series` quando
+qualquer um é da ficha. Um filtro misto é nível `series` e só casa quando o papel **e** a série
+satisfazem tudo. O nível é derivado da definição, nunca escolhido à mão.
+
+**Erro comum** — achar que um filtro de papel devolve séries: no nível `underlying` a resposta é
+uma linha por papel do `screen`; no nível `series`, uma linha por série da ficha.
+
+**No painel** — `f19-b-liquido` (`n_liquid_series >= 2`) é `underlying` e devolveu **9 papéis**
+em 03/12; `f19-b-serie` (`delta` entre 0,4 e 0,6 e `entry_price_brl > 0`) é `series` e devolveu
+**391 séries** de 5.911 avaliadas.
+
+## Acertos do filtro
+
+**O que é** — as linhas da sessão que satisfazem **todas** as condições, calculadas na hora por
+`GET /api/filters/{id}/matches`: uma linha do `screen` (nível `underlying`) ou da ficha (nível
+`series`), com `filter_values` devolvendo o valor publicado de cada campo da definição. O
+universo é o do `screen` da sessão, e só linhas `status="ok"` participam.
+
+**Erro comum** — somar as linhas como se fossem um histórico (é a sessão pedida, não o
+passado) e tratar a lista vazia como erro: vazia é `[]` com `no_match`, e `counts` publica o
+denominador (`papers_evaluated`/`series_evaluated`).
+
+**No painel** — 03/12, `f19-b-serie` v1: **391** séries de **5.911** avaliadas e **24** papéis
+de **149**; `f19-b-liquido` v2: **9** papéis; `f19-b-tecnico`: **43**; `f19-f-ui`
+(`n_liquid_series >= 2`): **140**. Nenhum desses números mede resultado.
+
+## Acerto de filtro
+
+**O que é** — a linha gravada pelo `prepare-watch` em `filter_hit` para cada
+`(filtro, versão, sessão, papel ou série)` que satisfez o filtro na sessão avaliada. É
+append-only e idempotente (`UNIQUE` + `ON CONFLICT DO NOTHING`): rodar o ciclo duas vezes não
+duplica. O `brief` publica essas linhas em `filters`, com `matched` e o que é novo contra a
+sessão anterior.
+
+**Erro comum** — confundir com "acertos do filtro" (a leitura ao vivo de `matches`): o
+`filter_hit` é o **registro** da sessão, e uma versão superada pode ter linha nela. Também
+erra quem procurar no `filter_hit` uma taxa ou uma nota — não existe.
+
+**No painel** — sessão 2026-12-03: **443** linhas em `filter_hit` para 4 filtros ativos
+(`health.filters.hits_last_session = 443`), repetição do ciclo imprimiu **0**. O mesmo dia, o
+`brief` mostrou `f19-b-serie` com `matched = 391`, igual ao `matches` ao vivo.
+
+## Avaliação de filtros
+
+**O que é** — a sessão em que o `prepare-watch` avaliou os filtros: `filters_evaluated_session`
+no `health` e `evaluated_session` no bloco `filters` do `brief`. É a data do **registro**, não
+do relógio; se o ciclo ainda não rodou, é `null` com `filters_not_evaluated`.
+
+**Erro comum** — achar que "sessão do brief" e "sessão da avaliação" são sempre iguais: quando
+o watch não roda, o brief mostra a última avaliação com a flag. E tratar `null` como "nenhum
+filtro": `saved` e `hits_last_session` continuam publicados.
+
+**No painel** — 04/12/2026: `health.filters = {evaluated_session: 2026-12-03, saved: 4,
+hits_last_session: 443, flags: []}`; o `brief` do mesmo dia trouxe `filters.evaluated_session =
+2026-12-03`.
+
+## Pré-registro do filtro
+
+**O que é** — o documento `docs/preregistro/f19-<filtro>.md` **commitado antes** da primeira
+execução do histórico condicional: fixa estruturas, entrada, saída, deduplicação, amostra e o
+`n` mínimo. O sha256 do arquivo viaja no JSON do histórico (`prereg.sha256`) e a ferramenta só
+aceita o arquivo cujo hash bate com o pré-registro.
+
+**Erro comum** — escrever o pré-registro depois de ver o resultado (escolher dado) ou mudar
+limiar "porque quase passou". O histórico é descritivo; o pré-registro existe para que a regra
+não mude depois do número.
+
+**No painel** — `f19-exemplo`: sha256 `faf98c90…`, commit `2d7c83f` em 2026-12-04T14:42:04-03:00,
+**anterior** ao primeiro run (18:10:38Z). O hash confere nas três pontas (disco, blob do git e
+JSON).
+
+## Distribuição de PNL do filtro
+
+**O que é** — a distribuição do P&L **líquido de custo** das trilhas do filtro, por estrutura
+(call ATM ~30 du, put ATM ~30 du, ação) e por amostra: `n`, mediana, p25, p75, mínimo, máximo,
+em R$ por 100 ações e em % do financeiro bruto de entrada. `void` conta as trilhas que não
+fecharam, por motivo.
+
+**Erro comum** — ler a mediana como retorno esperado (é distribuição **passada**, não
+previsão), ignorar o `n` (12 entradas não são 1.000) e transformar em taxa de êxito — não há
+contagem de positivos. `n_below_min` é aviso de amostra curta, não corte.
+
+**No painel** — `f19-exemplo` v1: 2026 call **n 12 · mediana −47,12** (p25 −79,37, p75
+−16,52); put n 16 · −32,31; ação n 32 · −2,65. 2024-2025 call **n 14 · −21,95**; ação n 25 ·
+**+12,97**. Valores em `data/out/filter-history-…json`.
+
+## Base incondicional
+
+**O que é** — as **mesmas estruturas**, em **todas** as sessões dos **mesmos papéis**, sem
+aplicar o filtro. É o contraste que mostra se a condição muda a distribuição ou só reduz a
+amostra. Sai ao lado da condicional, no mesmo JSON.
+
+**Erro comum** — comparar a condicional com a base de **outro** conjunto de papéis, ou achar
+que base maior é "melhor": a base é o que aconteceria sem o filtro, não um alvo.
+
+**No painel** — 2026: call base **n 3.887 · mediana −38,05** contra condicional 12 · −47,12;
+ação base **n 15.601 · −7,11** contra condicional 32 · **−2,65**. 2024-2025: call base
+**10.049 · −32,70** contra 14 · −21,95.
+
+## Amostra fora da amostra
+
+**O que é** — o histórico é partido em **2024–2025** (desenvolvimento) e **2026** (fora da
+amostra), fixado no pré-registro. Cada bloco publica sessões, papéis elegíveis, papéis com
+registro e entradas condicionais/base.
+
+**Erro comum** — escolher o período depois de ver o resultado, ou somar as duas amostras numa
+distribuição única: o teste é justamente ver se o padrão sobrevive fora do período em que
+algo foi escolhido.
+
+**No painel** — 2024–2025: 501 sessões, 161 papéis elegíveis, 15 com registro, 138 entradas
+condicionais. 2026: 221 sessões, 173 papéis, 38 com registro, 207 entradas. 16 entradas de 2026
+saíram `void` porque a saída cairia depois do fim do lake (`exit_beyond_lake`).
+
+## Faixa de liquidez
+
+**O que é** — classificação **de leitura** da série: **A** = `is_liquid` (a regra §6.9: book
+dos dois lados, spread ≤ 10% e ≥ 5 negócios em 5 sessões); **B** = ≥ 1 negócio em 5 sessões,
+book dos dois lados e spread ≤ 20%; **C** = o resto. `is_liquid` não muda; a faixa é calculada
+na leitura, sem `model_version`, e viaja em `chain`, `series`, `liquid` e na ficha.
+
+**Erro comum** — tratar a faixa como aval ou como "pode negociar": B e C podem ter
+negócio, só não passam a regra estrita. E confundir `tier_wide_spread` (20%) com `wide_spread`
+(10%) — são dois limiares com nomes diferentes de propósito.
+
+**No painel** — 02/12/2026: **A 93 · B 174 · C 10.886** nas 11.153 séries; A é exatamente o
+`is_liquid` (0 divergências). Spread de 20,000000% ainda é **B** (`ALOSL320`).
+
+## IV relativa ao BOVA11
+
+**O que é** — `iv_atm_30d` do papel menos a do **BOVA11** na mesma sessão, em **pontos de
+volatilidade**. Descreve a posição da volatilidade do papel contra o mercado; não é juízo de
+valor.
+
+**Erro comum** — usar `iv_atm_30cd` (30 dias corridos) ou o `IBOV11` (índice em pontos) como
+benchmark: o único benchmark é o BOVA11, com `iv_atm_30d` (du/252). Sem IV de um dos dois lados
+o campo é `null` com `no_paper_iv`/`no_bova_iv`.
+
+**No painel** — sessão 02/12/2026, PETR4: **30,169578 − 21,81259 = 8,356988 pontos**
+(`iv_rel_bova_pct_252 = 33,6`, `n_obs_iv_rel_bova = 250`).
+
+## Percentil da IV relativa ao BOVA11
+
+**O que é** — o percentil **inclusivo** do próprio diferencial (papel − BOVA11) na janela de
+252 sessões, com piso de 60 observações. Diz onde a IV relativa de hoje está dentro do que o
+papel costuma fazer contra o mercado.
+
+**Erro comum** — percentil da IV do papel (outro campo: `iv_pct_252`) ou percentil contra
+amostra curta: com menos de 60 observações o campo é `null` + `warmup_short`.
+
+**No painel** — PETR4 em 02/12: **33,6** com 250 observações — ou seja, o diferencial contra o
+BOVA11 está no terço de baixo da própria história de um ano.
+
+## Observações da IV relativa ao BOVA11
+
+**O que é** — `n_obs_iv_rel_bova`: quantas sessões da janela de 252 têm o diferencial
+calculável (os dois lados com IV ATM). É contagem observada, não ausência: `0` significa que
+nenhum par foi válido.
+
+**Erro comum** — ler `0` como "não há métrica" e esconder o campo; e comparar com
+`n_obs_rr25` como se fossem a mesma janela de cálculo — o número de observações muda com o
+insumo.
+
+**No painel** — PETR4 em 02/12: **250** observações válidas em 252 sessões (duas sem par
+válido). O percentil usa exatamente esse `n`.
+
+## IV relativa ao setor
+
+**O que é** — `iv_atm_30d` do papel menos a **mediana das IVs ATM do mesmo setor** na sessão,
+considerando setores com **≥ 3 papéis mapeados e com IV**. Setor vem do mapa oficial da B3
+(raiz de 4 letras do ticker), com refresh **semanal**; a data da coleta sai em
+`sector_snapshot_on` ao lado do número. Papel sem setor (ETF/índice, ex.: BOVA11, IBOV11,
+SMAL11) é `null` + `sector_unmapped`; setor pequeno é `null` + `sector_too_small`.
+
+**Erro comum** — derivar setor do nome ou do ticker, tratar ETF como setor, e ler o número como
+juízo contra os pares. A mediana inclui o próprio papel, e com `n = 3` o valor pode ser
+0,0 exato.
+
+**No painel** — 02/12/2026: PETR4 **−8,505529** (n 5), ITUB4 **−6,595246** (n 12), B3SA3
+**+8,615119** (n 12), EMBJ3 **0,0** (n 3); `sector_snapshot_on = 2026-12-04` (353 códigos, 11
+setores).

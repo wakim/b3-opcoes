@@ -90,6 +90,20 @@ const KEYS: Record<string, string> = {
   void_count: 'sem-dados-void',
   personal_hit_rate: 'taxa-de-acerto-pessoal',
 
+  // Ficha de entrada (F19.14): campos da ficha e da faixa de liquidez.
+  entry_price_brl: 'preco-de-entrada-da-ficha',
+  entry_sheet_breakeven_brl: 'breakeven-da-serie',
+  breakeven_move_pct: 'movimento-ate-o-breakeven',
+  breakeven_move_sigma: 'breakeven-em-sigmas',
+  theta_pct_premium: 'theta-sobre-o-premio',
+  elasticity: 'elasticidade-da-entrada',
+  roundtrip_cost_pct: 'custo-de-ida-e-volta-da-ficha',
+  p_itm_rn: 'probabilidade-neutra-ao-risco',
+  du: 'dias-uteis-ate-o-vencimento-da-serie',
+  oi_qty: 'posicao-em-aberto-da-serie',
+  trades_5d: 'negocios-da-serie',
+  liquidity_tier: 'faixa-de-liquidez',
+
   // Nível 3 — gregas e modelo
   theta_brl: 'theta',
   vega_brl: 'vega',

@@ -71,7 +71,7 @@ for (const file of walk(srcDir)) {
 const missingSlug = [...used.entries()].filter(([field]) => !fieldToSlug.has(field))
 
 const base = (process.env.B3_HTTP_URL ?? 'http://app:8083').replace(/\/$/, '')
-let glossaryKeys
+let glossaryCount
 try {
   const response = await fetch(`${base}/api/glossary`, {
     headers: { Accept: 'application/json' },
@@ -80,23 +80,38 @@ try {
   if (!response.ok || !body?.data?.entries) {
     throw new Error(body?.error?.message ?? `HTTP ${response.status}`)
   }
-  glossaryKeys = new Set(body.data.entries.map((entry) => entry.key))
+  glossaryCount = body.meta?.total ?? body.data.entries.length
 } catch (cause) {
   console.error(`coverage: não consegui ler ${base}/api/glossary — ${cause.message}`)
   console.error('subiu o app? use B3_HTTP_URL=http://app:8083 (ou a URL publicada)')
   process.exit(1)
 }
 
-const missingEntry = [...new Set(fieldToSlug.values())]
-  .filter((slug) => !glossaryKeys.has(slug))
-  .map((slug) => {
-    const fields = [...fieldToSlug].filter(([, value]) => value === slug).map(([field]) => field)
-    return { slug, fields }
-  })
+// `GET /api/glossary` devolve só as primeiras 60 entradas (teto do envelope).
+// A existência do verbete é conferida no detalhe `/api/glossary/{slug}`, que
+// cobre os níveis novos (F19 entre eles). O índice serve só para a contagem.
+async function entryExists(slug) {
+  try {
+    const response = await fetch(`${base}/api/glossary/${encodeURIComponent(slug)}`, {
+      headers: { Accept: 'application/json' },
+    })
+    return response.ok
+  } catch {
+    return false
+  }
+}
+
+const missingEntry = []
+for (const [slug, fields] of [...new Set(fieldToSlug.values())].map((slug) => [
+  slug,
+  [...fieldToSlug].filter(([, value]) => value === slug).map(([field]) => field),
+])) {
+  if (!(await entryExists(slug))) missingEntry.push({ slug, fields })
+}
 
 console.log(
   `coverage: ${used.size} campos tocáveis · ${fieldToSlug.size} campos no mapa · ` +
-    `${glossaryKeys.size} verbetes servidos`,
+    `${glossaryCount} verbetes no índice`,
 )
 
 let failed = false

@@ -946,3 +946,103 @@ Tool MCP `brief(date=None, horizon_sessions=10)` e `GET /api/brief` (inteiro de 
 ### 22.10 Prova
 
 `backend/scripts/f17_recalc.py` (sem `import b3o`, DuckDB direto no Parquet) reproduz percentis de skew, `volume_brl`/`oi_qty`, `fronts`, `exits_on` e o `event_moves` do Copom; `backend/scripts/brief_smoke.py` confere o `brief` campo a campo contra as rotas individuais; `mcp_smoke.py` exige as 10 tools. A conferência dos critérios de aceitação fica em `data/out/f17-aceitacao-2026-12-03.md` (não versionado).
+
+## 23. Funil, filtros salvos e histórico (F19)
+
+Decisão do dono em 03/12/2026 (ADR-106…111) e contrato em `docs/contratos/f19.md`. A F19 é
+**descritiva**: a ficha mostra o que o preço e o modelo dizem de cada série da sessão, e quem
+filtra e ordena é o dono. Nada aqui escolhe série, dá nota ou chama algo de caro/barato/sinal.
+`model_version` **continua 10** (o F19.10 foi cortado; ver §23.4).
+
+### 23.1 Ficha de entrada (`/api/entry-sheets`, tool `entry_sheet`)
+
+Uma linha por série da sessão, em R$ por ação, IV/RV em % a.a. e `t` em du/252. Campos:
+`entry_price_brl` (`ask` comprado / `bid` vendido; sem book → `close` + `entry_from_close`),
+`breakeven_brl` (**call `K+P`, put `K−P`**, nos dois sentidos), `breakeven_move_pct`,
+`breakeven_move_sigma` (÷ `exp_move_1s` do **mesmo** vencimento), `theta_pct_premium` (θ por dia
+útil ÷ preço), `elasticity` (Δ·S ÷ preço), `roundtrip_cost_pct` (ida e volta de
+`derive/cost.py`), `p_itm_rn` (F18.14), `du`, `events_before_expiry` (`resultado`, `copom`,
+`fomc`, `ipca`, `ex_div`), `oi_qty`/`oi_change_5d_qty`, `trades_5d`/`trades_full` e
+`liquidity_tier`.
+
+Filtros por parâmetro (`tickers`, `side`, `direction`, `du_min/max`, `delta_min/max` — o par
+completo ou nenhum —, `max_breakeven_sigma`, `max_theta_pct` — teto do valor **com sinal** —,
+`tier` máximo) e ordem `sort`/`order` valem **antes** da paginação. `sort` neutro (`ticker`,
+`maturity`) não emite nota; `sort` por métrica emite `meta.sort_note` fixa (“ordem de
+apresentação; não é recomendação nem classe de sinal”). A resposta cabe em **60 KB**: a página
+física sai com 45–57 linhas mesmo pedindo 60, e `meta.next_offset` é o caminho honesto.
+
+### 23.2 Filtros salvos (F19.4–F19.6, ADR-107)
+
+`GET/POST /api/filters` e tools `filters`/`filter_save`. A definição é uma lista de
+`{field, op, value}` ligada por **E** (`op ∈ {<, <=, >, >=, =, between, in}`); a lista branca
+tem **46 campos** em 5 grupos (`screen`, `stock`, `vol_clean`, `skew_pct`, `entry_sheet`) e
+campo fora dela devolve **400** com a lista completa no `hint`. `null` nunca casa. O **nível**
+é derivado: `underlying` se todos os campos são de papel, `series` se algum é da ficha (misto
+exige o papel e a série).
+
+O journal é **append-only** (`saved_filter`/`filter_hit`, migration `0004`, triggers da 0001):
+salvar o mesmo nome grava **versão nova**; não há `UPDATE`, `DELETE` nem arquivamento
+(`archived_at` fica sempre `null`; “ativo” é a última versão do nome, derivado na leitura). A
+unicidade do acerto é por **`subject`** (`papel` ou `TICKER|AAAA-MM-DD`), nunca por colunas
+nulas.
+
+Duas leituras que não se confundem: **acertos do filtro** (`GET /api/filters/{id}/matches`) são
+as linhas da sessão que satisfazem a definição, calculadas na hora (universo do `screen` da
+sessão, só `status="ok"`, com `filter_values`); **acerto de filtro** (`filter_hit`) é o
+registro que o `prepare-watch` grava por `(filtro, versão, sessão, papel ou série)`, com
+`UNIQUE` + `ON CONFLICT DO NOTHING`. O `brief` publica os acertos gravados em `filters.rows`
+(`matched`, `new_since_previous`) e o `health` publica
+`filters.evaluated_session`/`saved`/`hits_last_session`/`flags`.
+
+### 23.3 Histórico condicional (F19.7–F19.9, ADR-108)
+
+`b3o filter-history --filter <id> --prereg <arquivo>` avalia o filtro sessão a sessão, sem
+olhar o futuro, com o motor de `derive/strategy.py` (o mesmo da F16), e grava
+`data/out/filter-history-<id>-<sha do pré-registro>.json`. Cada estrutura (call ATM ~30 du, put
+ATM ~30 du, ação) sai com `n`, mediana, p25, p75, mínimo, máximo e `void` por motivo, em R$ por
+100 ações e em % do bruto, ao lado da **base incondicional** (mesmas estruturas em todas as
+sessões dos mesmos papéis) e da base restrita aos mesmos papéis. Amostras fixas: **2024–2025**
+(desenvolvimento) e **2026** (fora da amostra).
+
+A tool `filter_history` e `GET /api/filters/{id}/history` só **leem o arquivo gravado** — não
+rodam o comando, não leem o lake e não recalculam nada; `as_of_session`/`model_version` vêm do
+arquivo. Não existe taxa de acerto, classe ou melhor filtro; a nota “distribuição passada, não
+é previsão” é fixa.
+
+### 23.4 Faixa de liquidez (F19.11, ADR-110)
+
+`liquidity_tier` é calculado **na leitura** (sem `model_version`) e não muda `is_liquid`:
+**A** = `is_liquid` (book dos dois lados, spread ≤ 10%, ≥ 5 negócios em 5 sessões); **B** = ≥ 1
+negócio em 5 sessões, book dos dois lados e spread ≤ 20% (inclusive); **C** = o resto. A flag
+`tier_unavailable` aparece quando não há dado de book/negócios; `tier_wide_spread` (20%) é
+distinto de `wide_spread` (10%, §6.9). Viaja em `chain`, `series`, `liquid` e `entry_sheet`.
+
+### 23.5 IV relativa (F19.12–F19.13, ADR-111)
+
+`iv_rel_bova_pts` = `iv_atm_30d` do papel − a do **BOVA11** na mesma sessão (pontos de vol);
+`iv_rel_bova_pct_252` = percentil inclusivo do próprio diferencial na janela de 252 sessões
+(piso 60); `n_obs_iv_rel_bova` = sessões com diferencial válido. O benchmark é o BOVA11 — **não**
+`IBOV11` (índice em pontos) nem `iv_atm_30cd` (30 dias corridos).
+
+`iv_rel_sector_pts` = `iv_atm_30d` do papel − a **mediana do setor** com ≥ 3 papéis mapeados e
+com IV; vem com `sector_snapshot_on` (data da coleta) e `null` + `sector_unmapped`/
+`sector_too_small` quando não se aplica. **Regra: a IV relativa ao setor usa o mapa CORRENTE**
+— o mapa papel→setor é um retrato semanal do lake (`sector_map/`), **não versionado por
+sessão**; reprocessar uma sessão antiga usa o mapa de hoje, e é por isso que a data do snapshot
+acompanha o número. Setor nunca é derivado de nome ou ticker (BOVA11/IBOV11/SMAL11 ficam sem
+setor).
+
+### 23.6 Interface e prova (F19.14–F19.16)
+
+A PWA ganhou a tela **Funil** (`/funil`: filtros por parâmetro, ordem com a nota literal, ficha
+da série com os campos da §23.1 e os verbetes do glossário), a tela **Filtros** (`/filtros`:
+versões, criação append-only, acertos da sessão e histórico gravado) e o bloco de filtros na
+**Hoje** (a tela Manhã/F18.9 não existe; ADR-112). A rota `GET /api/filters/{id}/history` existe
+no HTTP desde a F19.14 (mesma função da tool) e `/api/filters*` é `NetworkOnly` no service
+worker, para um GET cacheado não esconder um filtro recém-gravado.
+
+`mcp_smoke.py` cobre as 13 tools (incluindo `entry_sheet`, `filters`, `filter_save` e
+`filter_history`) e o `brief` segue < 60 KB; `npm run coverage` confere os campos tocáveis
+contra o detalhe de cada verbete (`/api/glossary/{slug}`), não contra as 60 primeiras entradas
+do índice.

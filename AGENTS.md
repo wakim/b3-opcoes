@@ -303,7 +303,7 @@ Medido nesta máquina em 22/11/2026 — não redescubra:
 - **Carimbo honesto deriva de `age_sessions`.** `0` → `D-1`; `n > 0` → `D-{n+1} · atrasada`; `age_sessions` ausente ou item de erro → só a data (sem `D-n`). Offline mostra a sessão persistida em `localStorage` (`b3o:last-health`, gravada a cada `/api/health` com sucesso) + `offline`, e **nenhum** `D-n`. Nunca usar `new Date()` para a sessão.
 - **O lake avançou para 2026-11-23 e os números de tela mudaram.** Hoje agora fecha **289/157/132** e o aviso marca **113 de 157** (112 por 26/10); os valores de 19/11 (**163/126**, **116**, medianas 31,43/−30,66, B3SA3 91,8%) continuam reproduzíveis só com `?date=2026-11-19` na API — a tela não tem seletor de data. `events` **não aceita `date`** (contrato F3): lista a última sessão, e a contagem é **por sessão e não monotônica** — **25 em 19/11, 28 em 23/11, 23 em 26/11 (modelo 3)**. O `mcp_smoke` não testa piso histórico (o antigo `maturities >= 25` era sanity check envelhecido): exige `as_of_session == health.data.last_session`, `0 < len(maturities) <= MAX_ROWS` (60), `maturities == sorted(set(maturities))`, datas ISO válidas e `data.counts.maturities == len(maturities)`. Não "corrija" isso cravando data no smoke.
 - **Builder (F5.6) usa `date = as_of_session` e quantidade em ações.** `POST /api/structure` exige que todas as opções sejam do mesmo papel **e** vencimento; o painel só oferece o que está na cadeia exibida. Em 23/11 o vencimento default (smile) tem **1** linha strict e o 12-18 "Todas" vem truncado em 60 linhas, todas ilíquidas (`illiquid_leg` não bloqueia). As 5 formas foram montadas com os strikes 36,66/35,16 do 18/12 e os números do painel bateram campo a campo com o POST (nada é calculado em TS). `100 ações = 1 contrato` é rótulo: **não** se multiplica por 100.
-- **Cobertura campo↔glossário é script, não `pytest`.** `npm run coverage` roda no container `web` e lê `metricKeys.ts` por regex (`KEYS`), os tocáveis por `field="..."`/`openMetric('...')`/`onMetric('...')` e `GET /api/glossary` via `B3_HTTP_URL` (default `http://app:8083`). Medido: 15 campos tocáveis, 44 no mapa, 31 verbetes. `scripts/**/*.mjs` tem `globals.node` no ESLint.
+- **Cobertura campo↔glossário é script, não `pytest`.** `npm run coverage` roda no container `web` e lê `metricKeys.ts` por regex (`KEYS`), os tocáveis por `field="..."`/`openMetric('...')`/`onMetric('...')` e o glossário via `B3_HTTP_URL` (default `http://app:8083`). Medido em 04/12/2026 (modelo 10): **43 campos tocáveis, 80 no mapa, 197 verbetes**; a existência de cada slug é conferida no **detalhe** (`GET /api/glossary/{slug}`), porque o índice corta em 60. `scripts/**/*.mjs` tem `globals.node` no ESLint.
 - **Gráfico de termo: eixo x é `t` (anos), nunca o índice.** Plotar por índice faz 7 dias (11/12→18/12) ocuparem o mesmo que 3 meses (19/03→18/06) e o `null` de vencimento sem IV quebra o traço em pedaços — era o “gráfico cortado”. `LineChart` usa `xValues`, `xTickValues` (todos os vencimentos), `dashedGap` + `gapStyle="band"` (faixa neutra “sem IV” entre 19/03 e 18/06, linha sólida de 1 `path`, rótulo em HTML de 9,5 px) e `tipLabels`/`details`; o 45,02 de 11/12 é semanal sem série líquida (ponto vazado) e estica o eixo y — é real, não artefato. O tooltip (hover/toque/setas/Home/End/Escape) é o mesmo nos três gráficos da Ticker e **não** substitui a tabela: 6 vencimentos com IV sempre visíveis (Vencimento/IV/Líquidas, 363 px no mobile, sem scroll) + `<details>` dos 22 sem IV. O antigo seletor de 28 chips virou **‹ / select / ›** (28 opções, 44 px). Gráficos ocupam a coluna inteira (868/365 px) com `vector-effect: non-scaling-stroke`. No builder, a perna de ação é um grid de 2 campos (select 253 px no mobile/156 no desktop) e “Adicionar ação” ocupa a linha inteira embaixo.
 - **Tabelas de Hoje têm scroll vertical próprio.** “Com opções” e “Sem opções” usam `.table-wrap--scroll` (420 px desktop / 340 px mobile, `overflow:auto`), com `thead th` sticky no topo e a primeira coluna sticky na horizontal — o `th:first-child` precisa de `z-index:4` (corpo da primeira coluna fica em 1, demais cabeçalhos em 2). Sem isso a página passava de **15.988 px** (157 + 132 linhas); com o corte vai a **1.495 px**. A região tem `role="region"` + `tabIndex=0`; **não** aplicar `max-height` no `.table-wrap` global (afetaria chain, term e série).
 
@@ -491,7 +491,7 @@ Medido nesta máquina em 22/11/2026 — não redescubra:
 - **O regex de vocabulário proibido do `mcp_smoke` pega "ranking" também nas descrições**: escreva "não classifica papéis por mérito", não "não é ranking".
 - **`prepare-watch` + `app` + smoke estouram a VM (03/12/2026)**: o ciclo de partida do `prepare-watch` (prepare inteiro, ~1,7 GiB) junto com `app`, `db` e o `brief_smoke` matou o `prepare-watch` (exit 137) e a VM reiniciou sozinha; depois disso o bind deu `EIO` em `/app/scripts` e o próprio `/etc/containers` da VM deu `Input/output error` até `podman machine stop/start`. Rode os smokes com `prepare-watch` parado e religue-o depois. O `context_smoke` logo após reiniciar a `app` pegou um pior caso de 3,42 s (frio + S2 em paralelo); com a app aquecida e nada concorrente, 1,63 s.
 - **Reiniciar o `app` durante um smoke longo derruba o smoke** (`RemoteProtocolError`/"Server disconnected"); o `context_smoke` leva ~10 min. Não rode `build`/`up` em paralelo.
-- **`/api/glossary` lista só 60 dos 161 verbetes e não tem `offset`** (medido 03/12/2026, P5): `glossary_payload` corta em `MAX_ROWS` e `meta.truncated = true`; `?offset=60` devolve a mesma primeira página. Os verbetes do Nível 4 em diante só são alcançáveis por `GET /api/glossary/{slug}`, e o `npm run coverage` ("60 verbetes servidos") só confere os 60 primeiros. A chave do verbete é o slug do **título inteiro**: "Filtro `has_options`" vira `filtro-has-options`, não `has-options`. Para provar cobertura de campo → verbete, calcule os slugs a partir de `docs/glossario.md` e busque cada um pelo detalhe.
+- **`/api/glossary` lista só 60 dos 197 verbetes e não tem `offset`** (medido 03/12/2026, P5; números de 04/12): `glossary_payload` corta em `MAX_ROWS` e `meta.truncated = true`; `?offset=60` devolve a mesma primeira página. Os verbetes do Nível 4 em diante só são alcançáveis por `GET /api/glossary/{slug}`. O `npm run coverage` passou a conferir cada slug no **detalhe** (não no índice) justamente por isso — o texto antigo “60 verbetes servidos” descrevia a checagem velha. A chave do verbete é o slug do **título inteiro**: "Filtro `has_options`" vira `filtro-has-options`, não `has-options`. Para provar cobertura de campo → verbete, calcule os slugs a partir de `docs/glossario.md` e busque cada um pelo detalhe.
 - **`screen?date=` usa o universo do `prepare_state` mais recente, não o do dia pedido**: em 01/12/2026 há **94** séries `is_liquid` em `metrics_series`, mas `has_options=true&min_liquid_series=1` soma **92** (23 papéis). As 2 de diferença são `BHIAM300` (BHIA3) e `POSIL500` (POSI3): os dois papéis têm linha em `metrics_underlying` de 01/12, mas já não estão no universo do screen de 02/12, então não aparecem nem sem filtro. Em 02/12/2026 a soma é **93** (29 papéis) e fecha com o `is_liquid` do `coverage` (93). Conferido por ISIN do ativo-objeto, nunca por prefixo de ticker. `/api/health` ignora `date`: o `coverage` é sempre o da última sessão.
 - **Percentil de skew `null` não quer dizer amostra curta**: o campo é `null` sem flag quando o valor de hoje é nulo (PETR4 em 02/12/2026: `n_obs_rr25 = 76`, `rr25` de hoje nulo → `rr25_pct_252 = null`, `flags = []`; em 01/12 o mesmo papel dá 39,473684). `warmup_short` só liga com valor de hoje presente e menos de 60 observações (ALOS3: 38; RENT3 `ts_slope`: 53). BBAS3 tem 50 observações de `rr25` em 01/12 e 02/12.
 - **`exits_on` em BOVA11 (choque de 26/10/2026, posição 704 no calendário do lake)**: `rv20` sai em **2026-11-24**, `rv30` em **2026-12-08** e `rv60` em **2027-01-25** (p + 19, p + 29, p + 59; nenhuma data ex de provento em BOVA11 no período). Com `date=2026-11-12` as três são futuras; a partir de 25/11 a de 20 pregões vem `null` + `shock_outside_window`. `rv30`/`rv60` ficam depois da última sessão do lake, por isso `calendar_extended`. Para reproduzir por fora, estenda o calendário com dia útil menos os feriados do AGENTS (24/12, 25/12, 31/12, 01/01/2027 etc.).
@@ -682,3 +682,62 @@ Resultado em `data/out/f18-fontes-2026-12-03.json`, script `backend/scripts/f18_
 - **A tool `filter_history` só varre `data/out`** (regex `filter-history-<id>-<sha64>.json`), nunca o lake. `as_of_session`/`model_version` vêm do arquivo; a resposta não muda quando o lake avança. Mais de um arquivo para o mesmo id sem `prereg_sha256` é `ambiguous_filter_history`.
 - **Campos do filtro sem leitura histórica por sessão dão erro explícito.** `rr25_pct_252`, `bfly25_pct_252`, `ts_slope_pct_252` e `shock_date` são cálculo da borda (janela de 252 sessões), não coluna do lake: o comando recusa com `field_unavailable_in_history` em vez de reimplementar a regra.
 - **O comando lê uma sessão por vez em ~0,09 s (uma consulta com `$raw` e `$metrics` nomeados) e um bloco de mês por tabela.** 731 sessões = **97 s** de ponta a ponta e ~1 GiB de pico; a janela deslizante de 11 sessões é o que mantém isso. As trilhas (274.284 linhas, **8,1 MB gzip** / 130 MB descomprimido) vão para `data/out/f19-c-<data>/trails-<id>-<sha16>.jsonl.gz`, ordenadas por `(amostra, estrutura, data, papel, ticker)` e com `gzip mtime=0` para o sha ser determinístico.
+
+## Armadilhas do F19.14–F19.16 (medidas em 04/12/2026)
+
+- **A tela Manhã (F18.9) não existe, e não se inventa rota para ela.** O bloco de filtros da
+  F19.14 entrou na **Hoje** (`components/FilterBlock.tsx`), alimentado por `GET /api/filters`
+  (versões ativas) + `GET /api/filters/{id}/matches?max_rows=1` (só `meta.total`), e não pelo
+  `brief`: o `brief` custa ~3,3 s e ~50 KB por visita, e a contagem de `matches` é a **mesma** do
+  `filter_hit` (0/9/391 conferidos contra `brief.filters` em 03/12/2026). O bloco não mostra
+  `new_since_previous` — esse dado só existe no brief. Quando a F18.9 nascer, o componente muda
+  de lugar sem mudar de código (ADR-112).
+- **`GET /api/filters/{id}/history` é HTTP desde a F19.14** e chama `payloads.filter_history_payload`
+  (a mesma função da tool `filter_history`), sem SQL nova e sem rodar o comando. O status vem de
+  `_STATUS_BY_CODE`: `filter_history_missing` **404**, `ambiguous_filter_history` **409**,
+  `filter_history_corrupt` **500** (antes caíam no 500 genérico). Abrir o histórico de um filtro
+  sem arquivo gravado devolve 404 e o Chromium registra a requisição no console — é o mesmo
+  comportamento de qualquer rota 404 da app; a tela mostra o estado vazio honesto.
+- **`/api/filters*` é `NetworkOnly` no service worker**, antes da rota genérica `/api/` (mesmo
+  motivo de `positions`/`journal`): um GET cacheado não pode esconder um filtro recém-gravado.
+  Provado com `caches.delete('b3o-api')` + reload de `/filtros`: só `/api/health` volta ao cache.
+  O regex precisa casar a query string (`/\/api\/filters(?:[/?]|$)/`).
+- **A ordem por métrica da ficha emite `meta.sort_note`; a neutra não.** `sort=ticker|maturity`
+  sem `order` não traz a nota, e a tela não pode inventá-la. A lista de ordens da UI é
+  apresentação das 10 chaves documentadas — o servidor valida; `p_itm_rn` **não** é chave.
+- **`max_theta_pct` é teto do valor COM SINAL.** Em opção comprada o theta é negativo; um teto
+  positivo quase não corta (`2` → 237 de 270 séries, `−1` → 189). O rótulo da tela diz “Theta %
+  do prêmio ≤ teto (valor com sinal)” e traz a explicação; chamar de “custo máximo do tempo”
+  mentiria sobre o filtro.
+- **`delta_min` sozinho é 400** (“delta_min e delta_max devem vir juntos”). A tela valida a
+  forma antes de enviar (as duas pontas ou nenhuma) e mostra a mensagem; não manda meia banda
+  para “ver o erro do servidor”.
+- **A página física da ficha não é `max_rows`.** O teto de 60 KB reduz a página a 45–57 linhas
+  (medido: 270 séries → 57 na 1ª página com `tier=B`; 54 pedindo 60). O consumidor segue
+  `meta.next_offset`, nunca 60.
+- **A criação de filtro é `POST /api/filters` com `apiWrite` (X-App-Token quando existir).** O
+  `saved_filter` é append-only: o formulário sempre grava versão nova, não edita. Criar pela tela
+  é escrita real no journal (`f19-f-ui` v1 em 04/12/2026, com a lista passando de 4 para 5
+  ativos); não há DELETE nem arquivar.
+- **O slug do verbete nasce do título inteiro, e “P&L” não vira “pnl”.** `slugify("Distribuição
+  de P&L do filtro")` = `distribuicao-de-p-l-do-filtro`; para o slug declarado no contrato
+  (`distribuicao-de-pnl-do-filtro`) o título tem de ser **“Distribuição de PNL do filtro”**.
+  Mesma armadilha de "Filtro `has_options`" → `filtro-has-options`.
+- **`npm run coverage` confere o slug no detalhe, não no índice.** `/api/glossary` corta em 60
+  verbetes e não tem `offset`; os 27 verbetes novos (Nível 8) ficam fora do índice. O script lê
+  `GET /api/glossary/{slug}` para cada slug do mapa (medido 04/12/2026: **43 campos tocáveis · 80
+  no mapa · 197 verbetes**).
+- **A ficha da série precisa de `MetricModal` na rota.** `GlossaryMetric` só abre o verbete se a
+  tela passar `openMetric` e renderizar `<MetricModal target={modal} …/>`; sem isso os rótulos
+  viram botões mortos. Campos sem verbete global de mesmo nome usam chave própria no mapa
+  (`entry_sheet_breakeven_brl` → `breakeven-da-serie`), porque `breakeven_brl` já aponta para o
+  verbete “Breakeven” das estruturas.
+- **Nav com 6 itens cabe em 412 px; 7 não.** 6 colunas de **66,16 px** (alvo ≥ 44 px); 7 dariam
+  ~58,8 px e “Carteira”/“Aprender” não caberiam. Não colocar Manhã no nav sem um padrão novo.
+- **Números de referência da F19.14 (sessão 2026-12-03, modelo 10)**: ficha **270** séries no
+  default (`tier=B`, 57 na 1ª página), `tier=A` **79**, `side=P&du 20–45&|Δ| 0,35–0,65` **19**,
+  `tickers=PETR4` **42**; 5 filtros ativos / 7 versões; acertos **0/9/391/43/140**;
+  `f19-b-serie` **391 de 5.911** séries e **24 de 149** papéis; histórico do exemplo v1 com 2024-
+  2025 **14/−21,95 · 14/−40,70 · 25/+12,97** e 2026 **12/−47,12 · 16/−32,31 · 32/−2,65**.
+  Layout: `/`, `/funil` e `/filtros` sem overflow em 412 (397/397) e 1280 (1265/1265), rolagem só
+  dentro de `.table-wrap`. Evidência em `data/out/f19-f-2026-12-04/`.

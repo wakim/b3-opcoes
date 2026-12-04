@@ -157,8 +157,8 @@ function Filtros() {
       </h1>
       <p className="mb-[16px] text-[calc(12.5px*var(--font-scale))] text-[color:var(--text-2)] lg:text-lede lg:leading-body">
         Filtros salvos são listas de condições ligadas por E. Editar um filtro grava uma versão
-        nova: a anterior não é apagada e continua com os acertos do passado. Nível do papel ou da
-        série vem da própria definição; o universo é o da sessão do lake.
+        nova: a anterior não é apagada e continua avaliando as sessões passadas. Nível do papel
+        ou da série vem da própria definição; o universo é o da sessão do lake.
       </p>
 
       {/* ---- lista ---- */}
@@ -235,7 +235,7 @@ function Filtros() {
                         className="h-[44px] rounded-[4px] border border-input px-[10px] font-normal text-[color:var(--text-2)]"
                         onClick={() => open(filter, 'matches')}
                       >
-                        Acertos
+                        Linhas
                       </Button>
                       <Button
                         type="button"
@@ -255,12 +255,12 @@ function Filtros() {
         </section>
       )}
 
-      {/* ---- acertos da sessão ---- */}
+      {/* ---- linhas da sessão ---- */}
       {selected && view === 'matches' && (
-        <section className="mt-[24px] min-w-0 max-w-full" aria-label={`Acertos de ${selected.name}`}>
+        <section className="mt-[24px] min-w-0 max-w-full" aria-label={`Linhas de ${selected.name}`}>
           <div className="mb-[8px] flex flex-wrap items-center justify-between gap-[8px]">
             <h2 className={`${blockTitle} mt-0`}>
-              Acertos de {selected.name} v{selected.version}{' '}
+              Linhas de {selected.name} v{selected.version}{' '}
               <span className="font-mono text-[calc(11px*var(--font-scale))] font-normal text-muted-foreground">
                 {selected.level}
               </span>
@@ -281,7 +281,7 @@ function Filtros() {
           {matches.data && (
             <>
               <p className={`${noteBase} mb-[8px]`}>
-                Acertos na sessão {dateBr(matches.data.as_of_session ?? undefined)}:{' '}
+                Na sessão {dateBr(matches.data.as_of_session ?? undefined)}:{' '}
                 <span className={num}>{matchMeta?.total ?? 0}</span> linha(s) ·{' '}
                 {Object.entries(matchCounts)
                   .map(([key, value]) => `${key} ${value}`)
@@ -307,7 +307,7 @@ function Filtros() {
                       <TableCell className={cellClass}>
                         {row.maturity ? dateBr(row.maturity) : '—'}
                       </TableCell>
-                      <TableCell className={`${cellClass} max-w-[420px]`}>
+                      <TableCell className={`${cellClass} whitespace-normal`}>
                         <span className="font-mono text-[calc(11px*var(--font-scale))]">
                           {row.filter_values
                             ? Object.entries(row.filter_values)
@@ -398,7 +398,7 @@ function Filtros() {
                       Amostra {sample.label}{' '}
                       <span className="font-mono text-[calc(11px*var(--font-scale))] font-normal text-muted-foreground">
                         {sample.role === 'desenvolvimento' ? 'desenvolvimento' : 'fora da amostra'} ·{' '}
-                        {sample.sessions} sessões · {sample.papers_hit} papéis com acerto
+                        {sample.sessions} sessões · {sample.papers_hit} papéis com registro
                       </span>
                     </h3>
                     {!block && (

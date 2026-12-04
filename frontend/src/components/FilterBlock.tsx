@@ -1,7 +1,7 @@
 /** F19.14 — bloco de filtros salvos na tela Hoje.
  *
  * Lê `/api/filters` (versões ativas) e, para cada filtro, o primeiro item de
- * `/api/filters/{id}/matches` só para conhecer `meta.total` (o acerto da
+ * `/api/filters/{id}/matches` só para conhecer `meta.total` (a contagem da
  * sessão vem do servidor; a tela não recalcula nem ranqueia nada). O bloco da
  * "Manhã" (F18.9) fica para um pacote futuro — decisão registrada em
  * `docs/decisoes.md`.
@@ -28,7 +28,7 @@ function FilterLine({
         {filter.level === 'series' ? 'série' : 'papel'}
       </span>
       <span className={`${num} ml-auto text-[calc(12px*var(--font-scale))]`}>
-        {loading ? '…' : matched == null ? '—' : `${matched} acerto(s)`}
+        {loading ? '…' : matched == null ? '—' : `${matched} linha(s)`}
       </span>
     </li>
   )
@@ -63,7 +63,7 @@ export function FilterBlock() {
           <span className={blockCount}>{active.length} ativo(s)</span>
           {session && (
             <span className="ml-[8px] font-mono text-[calc(11px*var(--font-scale))] font-normal text-muted-foreground">
-              acertos da sessão {session.split('-').reverse().join('/')}
+              avaliação de {session.split('-').reverse().join('/')}
             </span>
           )}
         </h2>
@@ -101,8 +101,8 @@ export function FilterBlock() {
       )}
 
       <p className={`${noteBase} mb-0 mt-[6px]`}>
-        Contagem de linhas que satisfazem a definição na sessão; não é taxa de acerto, nota ou
-        recomendação.
+        Contagem de linhas que satisfazem a definição na sessão; não é nota de mérito nem sugestão
+        de operação.
       </p>
     </section>
   )

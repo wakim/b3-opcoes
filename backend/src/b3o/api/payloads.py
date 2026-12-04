@@ -11,6 +11,7 @@ campo preditivo é exposto (`signal_class` não é lido).
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterable, Mapping
 from datetime import date
 from typing import Any
@@ -36,6 +37,7 @@ from b3o.ingest.errors import SourceError, SourceFailure
 from b3o.prediction import METRIC_SPECS
 from b3o.query.service import (
     ALL_CONTEXT_SECTIONS,
+    ENTRY_SHEET_SORT_NOTE,
     SCREEN_METRIC_SORTS,
     SCREEN_SORT_NOTE,
     PredictionRecord,
@@ -409,6 +411,113 @@ def liquid_payload(
     )
 
 
+ENTRY_SHEET_MAX_BYTES = 60_000
+"""Teto da ficha de entrada por página (contrato f19 §3.1), antes do global de 200 KB."""
+
+
+def _entry_sheet_size(payload: dict[str, Any]) -> int:
+    return len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
+def entry_sheet_payload(
+    service: QueryService,
+    date: Any = None,
+    tickers: Any = None,
+    side: str | None = None,
+    direction: str = "bought",
+    du_min: int | None = None,
+    du_max: int | None = None,
+    delta_min: float | None = None,
+    delta_max: float | None = None,
+    max_breakeven_sigma: float | None = None,
+    max_theta_pct: float | None = None,
+    tier: str = "B",
+    sort: str = "ticker",
+    order: str | None = None,
+    max_rows: int | None = DEFAULT_MAX_ROWS,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """`GET /api/entry-sheets` / tool `entry_sheet`: a mesma `QueryService`.
+
+    A paginação acontece na consulta (filtros e ordem antes dela); só depois o
+    envelope é reduzido até caber em **60 KB**, com `meta.returned`/`truncated`
+    e `next_offset` honestos. Nenhum número é calculado aqui.
+    """
+    limit = clamp_page_size(max_rows)
+    start = parse_offset(offset)
+    detail = service.entry_sheets(
+        date=_as_date(date),
+        tickers=tickers,
+        side=side,
+        direction=direction,
+        du_min=du_min,
+        du_max=du_max,
+        delta_min=delta_min,
+        delta_max=delta_max,
+        max_breakeven_sigma=max_breakeven_sigma,
+        max_theta_pct=max_theta_pct,
+        tier=tier,
+        sort=sort,
+        order=order,
+        max_rows=limit,
+        offset=start,
+    )
+    data = {
+        "session": detail.as_of_session.isoformat(),
+        "rows": [jsonable(row) for row in detail.rows],
+        "notes": list(detail.notes),
+    }
+    payload = envelope(
+        data,
+        as_of_session=detail.as_of_session,
+        model_version=detail.model_version,
+        list_key="rows",
+        total=detail.total,
+    )
+    meta = payload.get("meta")
+    if meta is not None:
+        meta["offset"] = start
+        if detail.sort_requested:
+            meta["sort_note"] = ENTRY_SHEET_SORT_NOTE
+
+    def set_page(returned: int) -> None:
+        if meta is None:
+            return
+        meta["returned"] = returned
+        meta["truncated"] = returned < detail.total
+        following = start + returned
+        meta["next_offset"] = following if following < detail.total else None
+
+    # `envelope` devolve uma cópia JSON-ready (`jsonable`): a lista que precisa
+    # ser cortada é `payload["data"]["rows"]`, não a `data` local usada para
+    # construir o envelope. Cortar a cópia errada deixa `returned`/`next_offset`
+    # mentirosos e pode travar um consumidor que pagina até `next_offset`.
+    rows = payload["data"]["rows"]
+    set_page(len(rows))
+    if _entry_sheet_size(payload) > ENTRY_SHEET_MAX_BYTES:
+        original = list(rows)
+        low, high = (1 if original else 0), len(original)
+        while low < high:
+            middle = (low + high + 1) // 2
+            payload["data"]["rows"] = original[:middle]
+            set_page(middle)
+            if _entry_sheet_size(payload) <= ENTRY_SHEET_MAX_BYTES:
+                low = middle
+            else:
+                high = middle - 1
+        payload["data"]["rows"] = original[:low]
+        set_page(low)
+        if meta is not None:
+            meta["note"] = (
+                "página reduzida para caber em 60 KB; siga meta.next_offset "
+                "(offset maior) para ver as demais linhas"
+            )
+            if low == 0:
+                meta["next_offset"] = None
+                meta["note"] = "resposta base acima de 60 KB mesmo sem linhas"
+    return payload
+
+
 def positions_payload(
     service: QueryService,
     date: Any = None,
@@ -659,6 +768,9 @@ def series_payload(
         "ex_div_before_expiry": detail.ex_div_before_expiry,
         "ex_div_amount_brl": detail.ex_div_amount_brl,
         "flow_flags": list(detail.flow_flags),
+        # ADR-110: chaves novas no fim; `flags` antigo não é alterado.
+        "liquidity_tier": detail.liquidity_tier,
+        "liquidity_tier_flags": list(detail.liquidity_tier_flags),
         "last": jsonable(detail.last),
         "history": history,
         "counts": {"history": len(detail.history)},

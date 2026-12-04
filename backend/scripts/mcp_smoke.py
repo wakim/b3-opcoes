@@ -60,6 +60,7 @@ TOOLS = (
     "chain",
     "series",
     "events",
+    "entry_sheet",
     "positions",
     "structure_eval",
     "context",
@@ -114,9 +115,19 @@ def lists_in(value: Any, path: str = "") -> list[tuple[str, list[Any]]]:
 
 
 def without_notes(value: Any) -> Any:
-    """`notes` é texto livre do dono; não entra no grep de vocabulário do produto."""
+    """Texto de apresentação não entra no grep de vocabulário do produto.
+
+    `notes` é texto livre do dono e `sort_note` é a nota **fixa** de apresentação
+    da ADR-098/106 ("não é recomendação..."). As duas chaves são excluídas sem
+    editar o texto nem renomear campo (o grep continua cobrindo os dados).
+    """
+    excluded = {"notes", "sort_note"}
     if isinstance(value, dict):
-        return {key: without_notes(item) for key, item in value.items() if key != "notes"}
+        return {
+            key: without_notes(item)
+            for key, item in value.items()
+            if key not in excluded
+        }
     if isinstance(value, list):
         return [without_notes(item) for item in value]
     return value
@@ -490,6 +501,8 @@ def verify_limits_and_banned() -> None:
         "net_premium_with_cost_brl",
         "total_pct_of_premium",
         "no_premium",
+        # F19.1: nome de campo do contrato f19 §3.1, não vocabulário preditivo.
+        "theta_pct_premium",
     ):
         text = text.replace(field, "campo")
     hits = sorted(set(BANNED.findall(text)))
@@ -577,7 +590,8 @@ async def main_async() -> int:
         names = [tool.name for tool in tools.tools]
         check(
             names == list(TOOLS),
-            "tools/list = as 10 tools (F3/F4 + positions + context + brief)",
+            f"tools/list = as {len(TOOLS)} tools "
+            "(F3/F4 + entry_sheet + positions + context + brief)",
             json.dumps(names),
         )
         for tool in tools.tools:
@@ -621,6 +635,9 @@ async def main_async() -> int:
             {"ticker": SERIES_TICKER, "maturity": SERIES_MATURITY, "days": 0},
         )
         events = await call(client, "events", {"ticker": TICKER})
+        # F19.1–3: mesma ferramenta da ficha entra no grep de vocabulário e na
+        # medição de tamanho; a prova funcional está em entry_sheet_smoke.py.
+        await call(client, "entry_sheet", {"date": SESSION, "max_rows": 2})
         position_pages: list[dict[str, Any]] = []
         position_offset = 0
         for _ in range(1000):

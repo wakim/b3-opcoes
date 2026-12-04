@@ -58,9 +58,14 @@ from b3o.derive.corporate_events import dividend_dates, event_factor_series, sca
 from b3o.derive.cost import CostBreakdown, CostConfig, CostInput, round_trip_cost
 from b3o.derive.dist import implied_div_pv
 from b3o.derive.dividends import declared_ahead, dividend_ttm, projected
-from b3o.derive.iv_site import iv_site
 from b3o.derive.dividends import published_on as _published_on
-from b3o.derive.liquidity import DAYS_WINDOW, VOLUME_MIN_CENTS
+from b3o.derive.entry_sheet import du as entry_du
+from b3o.derive.entry_sheet import (
+    entry_price_brl as sheet_entry_price,
+)
+from b3o.derive.entry_sheet import entry_sheet_values, merge_flags, sheet_cost
+from b3o.derive.iv_site import iv_site
+from b3o.derive.liquidity import DAYS_WINDOW, VOLUME_MIN_CENTS, liquidity_tier
 from b3o.derive.position import (
     aggregate_greeks,
     derive_kind,
@@ -76,6 +81,7 @@ from b3o.derive.realized import (
     dominant_day,
     flag_unexplained,
 )
+from b3o.derive.relative import iv_rel_bova
 from b3o.derive.sensitivity import SENSITIVITY_THRESHOLD_PTS, iv_forward_sensitivity_pts
 from b3o.derive.structure import PayoffPoint, StructureLeg, StructureResult, evaluate
 from b3o.derive.vol_context import (
@@ -84,12 +90,17 @@ from b3o.derive.vol_context import (
     iv_vs_rv_forward,
     rv_snapshot,
 )
+from b3o.derive.vrp import percentile_inclusive
 from b3o.fsutil import replace_file
 from b3o.ingest.corporate_actions import (
     CASH_KINDS,
-    PART_FILE as CORPORATE_ACTIONS_FILE,
-    TABLE_DIR as CORPORATE_ACTIONS_DIR,
     read_corporate_actions,
+)
+from b3o.ingest.corporate_actions import (
+    PART_FILE as CORPORATE_ACTIONS_FILE,
+)
+from b3o.ingest.corporate_actions import (
+    TABLE_DIR as CORPORATE_ACTIONS_DIR,
 )
 from b3o.ingest.earnings import estimated_date as estimated_earnings_date
 from b3o.ingest.errors import SourceError, SourceFailure
@@ -1041,6 +1052,30 @@ SCREEN_ORDERS = ("asc", "desc")
 SCREEN_SORT_NOTE = "ordem de apresentação; não é recomendação nem classe de sinal"
 """Texto exato de `meta.sort_note` (contrato f18 §6.1) — não editar."""
 
+ENTRY_SHEET_SORT_NOTE = "ordem de apresentação; não é recomendação nem classe de sinal"
+"""Nota fixa da ficha (ADR-106 D4); o texto é o mesmo da ADR-098."""
+
+ENTRY_SHEET_NEUTRAL_SORTS = ("ticker", "maturity")
+"""Ordem neutra da ficha: papel ou vencimento, sem nota de apresentação."""
+
+ENTRY_SHEET_METRIC_SORTS = (
+    "breakeven_move_pct",
+    "breakeven_move_sigma",
+    "theta_pct_premium",
+    "elasticity",
+    "roundtrip_cost_pct",
+    "du",
+    "delta",
+    "iv_pct",
+)
+"""Chaves de ordem da ficha — `p_itm_rn` fica de fora por decisão (ADR-099)."""
+
+ENTRY_SHEET_SORTS = ENTRY_SHEET_NEUTRAL_SORTS + ENTRY_SHEET_METRIC_SORTS
+ENTRY_SHEET_TIERS = ("A", "B", "C")
+ENTRY_SHEET_DIRECTIONS = ("bought", "sold")
+ENTRY_SHEET_DEFAULT_MAX_ROWS = 20
+"""Página da ficha antes do teto de 60 KB da resposta (contrato f19 §3.1)."""
+
 
 def screen_effective_order(order: str | None) -> str | None:
     """Valida `order` e devolve o valor **efetivo** (ou `None`).
@@ -1361,6 +1396,11 @@ class ChainRow:
     p_itm_rn_flags: list[str] = field(default_factory=list)
     """Flags só da probabilidade (`no_iv`, `no_forward`); não mexem em `flags`."""
 
+    liquidity_tier: str | None = None
+    """Faixa A/B/C calculada na leitura (ADR-110); `null` só com `tier_unavailable`."""
+    liquidity_tier_flags: list[str] = field(default_factory=list)
+    """Flags do tier, separadas para não alterar a lista `flags` antiga."""
+
 
 @dataclass(frozen=True, slots=True)
 class ChainResult:
@@ -1401,6 +1441,10 @@ class LiquidSeriesRow:
     delta: float | None = None
     is_liquid: bool = True
     flags: list[str] = field(default_factory=list)
+    liquidity_tier: str | None = None
+    """Faixa A/B/C calculada na leitura (ADR-110); `null` só com `tier_unavailable`."""
+    liquidity_tier_flags: list[str] = field(default_factory=list)
+    """Flags do tier, separadas para não alterar a lista `flags` antiga."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -1412,6 +1456,66 @@ class LiquidSeriesResult:
     rows: list[LiquidSeriesRow]
     total: int
     notes: list[str]
+
+
+@dataclass(frozen=True, slots=True)
+class EntrySheetRow:
+    """Uma série da ficha de entrada (F19.1/2), preço em R$ por ação.
+
+    Todos os campos do contrato `f19.md` §3.1 vêm aqui; os de ausência saem
+    `None` com a flag em `flags` (ou em `p_itm_rn_flags`/`flow_flags`, para não
+    mexer nas listas antigas de `chain`/`series`). `exp_move_1s` é a fração do
+    **mesmo vencimento** gravada em `metrics_term`.
+    """
+
+    ticker: str
+    underlying: str
+    side: str
+    style: str | None
+    maturity: date
+    strike_brl: float | None
+    t: float | None
+    du: int | None
+    iv_pct: float | None
+    delta: float | None
+    theta_brl: float | None
+    spot_brl: float | None
+    bid_brl: float | None
+    ask_brl: float | None
+    close_brl: float | None
+    exp_move_1s: float | None
+    forward_brl: float | None
+    entry_price_brl: float | None
+    entry_from_close: bool
+    breakeven_brl: float | None
+    breakeven_move_pct: float | None
+    breakeven_move_sigma: float | None
+    theta_pct_premium: float | None
+    elasticity: float | None
+    roundtrip_cost_pct: float | None
+    p_itm_rn: float | None
+    p_itm_rn_flags: list[str]
+    is_liquid: bool
+    liquidity_tier: str | None
+    oi_qty: int | None
+    oi_change_5d_qty: int | None
+    trades_5d: int | None
+    trades_full: int | None
+    events_before_expiry: list[dict[str, object]]
+    flags: list[str]
+    flow_flags: list[str]
+
+
+@dataclass(frozen=True, slots=True)
+class EntrySheetResult:
+    """Ficha filtrada/ordenada, paginada antes do corte de 60 KB."""
+
+    as_of_session: date
+    model_version: int
+    rows: list[EntrySheetRow]
+    total: int
+    notes: list[str]
+    sort_requested: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -1656,6 +1760,11 @@ class SeriesDetail:
     `trades_truncated`, `trades_full_unavailable`, `corporate_actions_unavailable`);
     `flags` guarda só o que já existia."""
 
+    liquidity_tier: str | None = None
+    """Faixa A/B/C calculada na leitura (ADR-110); `null` só com `tier_unavailable`."""
+    liquidity_tier_flags: list[str] = field(default_factory=list)
+    """Flags do tier, separadas para não alterar a lista `flags` antiga."""
+
 
 ALL_CONTEXT_SECTIONS: tuple[str, ...] = (
     "price",
@@ -1672,8 +1781,12 @@ ALL_CONTEXT_SECTIONS: tuple[str, ...] = (
 )
 """Seções da tool `context` (contrato F15 §6) pedidas por padrão."""
 
-OPT_IN_CONTEXT_SECTIONS: tuple[str, ...] = ("event_moves",)
-"""Seções que só saem quando pedidas por nome (contrato F17 §0.1: o padrão não muda)."""
+OPT_IN_CONTEXT_SECTIONS: tuple[str, ...] = ("event_moves", "relative")
+"""Seções que só saem quando pedidas por nome (contrato F17 §0.1: o padrão não muda).
+
+`relative` (F19.12/ADR-111) traz `iv_rel_bova_pts`/`iv_rel_bova_pct_252` com
+`n_obs_iv_rel_bova` e flags; BOVA11 é o benchmark, nunca IBOV11 (preço em pontos).
+"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -3249,6 +3362,18 @@ class QueryService:
             curve = _dedup_curve(self.rates_curve(session))
             shown = [_with_iv_site(row, spot_brl, curve) for row in shown]
             shown = self._with_flow(shown, paper, session)
+            tiered: list[ChainRow] = []
+            for row in shown:
+                level, tier_flags = _tier_from_reading(
+                    is_liquid=row.is_liquid,
+                    trades_5d=row.trades_5d,
+                    has_both_books=row.bid_brl is not None and row.ask_brl is not None,
+                    spread_pct=row.spread_pct,
+                )
+                tiered.append(
+                    replace(row, liquidity_tier=level, liquidity_tier_flags=tier_flags)
+                )
+            shown = tiered
         return ChainResult(
             ticker=paper,
             as_of_session=session,
@@ -3347,9 +3472,7 @@ class QueryService:
             spread_pct = None
             if bid is not None and ask is not None and bid > 0 and ask > 0:
                 spread_brl = ask - bid
-                mid_book = (bid + ask) / 2.0
-                if mid_book > 0:
-                    spread_pct = (ask - bid) / mid_book * 100.0
+                spread_pct = _spread_pct_from_raw(row[8], row[9])
             trades = int(row[7])
             full = trades_map.get(str(row[1]))
             flow_flags: list[str] = []
@@ -3357,6 +3480,13 @@ class QueryService:
                 flow_flags.append("trades_full_unavailable")
             elif full >= TRADES_TRUNCATED_MIN and trades != full:
                 flow_flags.append("trades_truncated")
+            is_liquid = bool(row[13])
+            level, tier_flags = _tier_from_reading(
+                is_liquid=is_liquid,
+                trades_5d=None,  # o atalho A da ADR-110 vale para toda série desta tabela
+                has_both_books=bid is not None and ask is not None,
+                spread_pct=spread_pct,
+            )
             result.append(
                 LiquidSeriesRow(
                     underlying=str(row[0]),
@@ -3373,8 +3503,10 @@ class QueryService:
                     spread_pct=spread_pct,
                     iv_pct=None if row[11] is None else float(row[11]),
                     delta=None if row[12] is None else float(row[12]),
-                    is_liquid=bool(row[13]),
+                    is_liquid=is_liquid,
                     flags=[str(flag) for flag in (row[14] or ())],
+                    liquidity_tier=level,
+                    liquidity_tier_flags=tier_flags,
                 )
             )
         total = len(result)
@@ -3385,6 +3517,538 @@ class QueryService:
             rows=result[: max(0, int(limit))],
             total=total,
             notes=notes,
+        )
+
+    # ---------------- ficha de entrada (F19.1–F19.3, ADR-106/110) ------------- #
+
+    @staticmethod
+    def _entry_tickers(value: object) -> tuple[str, ...]:
+        """`tickers` aceita string com vírgulas ou lista; vazio não é filtro."""
+        if value is None:
+            return ()
+        parts: Sequence[object]
+        if isinstance(value, str):
+            parts = value.split(",")
+        elif isinstance(value, Sequence):
+            parts = value
+        else:
+            raise SourceFailure(
+                SourceError(
+                    code="bad_request",
+                    message=f"tickers inválido ({value!r})",
+                    hint="use uma lista de tickers ou uma string separada por vírgulas",
+                )
+            )
+        return tuple(
+            dict.fromkeys(
+                _clean_ticker(str(item)) for item in parts if str(item).strip()
+            )
+        )
+
+    @staticmethod
+    def _entry_int(value: object, name: str, *, minimum: int = 0) -> int | None:
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+            raise SourceFailure(
+                SourceError(
+                    code="bad_request",
+                    message=f"{name} inválido ({value!r})",
+                    hint=f"use um inteiro >= {minimum}",
+                )
+            )
+        return value
+
+    @staticmethod
+    def _entry_float(value: object, name: str) -> float | None:
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int | float):
+            raise SourceFailure(
+                SourceError(
+                    code="bad_request",
+                    message=f"{name} inválido ({value!r})",
+                    hint="use um número finito",
+                )
+            )
+        number = float(value)
+        if not math.isfinite(number):
+            raise SourceFailure(
+                SourceError(
+                    code="bad_request",
+                    message=f"{name} inválido ({value!r})",
+                    hint="use um número finito",
+                )
+            )
+        return number
+
+    def _entry_events(
+        self, session: date, papers: set[str], maturities: Sequence[date]
+    ) -> tuple[dict[str, list[dict[str, object]]], list[dict[str, object]], list[str]]:
+        """Eventos com ``sessão <= data <= vencimento``, em lote.
+
+        resultado (CVM), Copom/FOMC/IPCA (calendário macro) e data ex declarada
+        (B3). Sem fonte, a chave sai ``[]`` com ``events_unavailable`` — nunca
+        data inventada. O horizonte é o maior vencimento da página de leitura.
+        """
+        flags: list[str] = []
+        macro: list[dict[str, object]] = []
+        try:
+            raw, problem = self._context_macro()
+            if problem:
+                flags.append("events_unavailable")
+            for item in raw:
+                if str(item.get("kind")) in ("copom", "fomc", "ipca"):
+                    macro.append(
+                        {
+                            "date": item["date"],
+                            "kind": str(item.get("kind")),
+                            "label": str(item.get("label")),
+                        }
+                    )
+        except Exception:
+            flags.append("events_unavailable")
+        by_paper: dict[str, list[dict[str, object]]] = {paper: [] for paper in papers}
+        try:
+            for item in self.earnings_known_at(session):
+                if item.ticker in by_paper and session <= item.date:
+                    by_paper[item.ticker].append(
+                        {"date": item.date, "kind": "resultado", "label": "Resultado"}
+                    )
+        except Exception:
+            flags.append("events_unavailable")
+        if maturities:
+            try:
+                horizon = max((day - session).days for day in maturities)
+                actions = read_corporate_actions(self.data_dir)
+                for event in declared_ahead(actions, as_of=session, horizon_days=horizon):
+                    if event.ticker in by_paper and event.kind in CASH_KINDS:
+                        by_paper[str(event.ticker)].append(
+                            {
+                                "date": event.date,
+                                "kind": "ex_div",
+                                "label": str(event.label),
+                            }
+                        )
+            except Exception:
+                flags.append("events_unavailable")
+
+        def clean(items: Sequence[dict[str, object]]) -> list[dict[str, object]]:
+            unique: dict[tuple[str, str, str], dict[str, object]] = {}
+            for item in items:
+                when = item["date"]
+                if isinstance(when, date) and when >= session:
+                    key = (when.isoformat(), str(item["kind"]), str(item["label"]))
+                    unique.setdefault(key, item)
+            # A chave é ISO para ordenar/deduplicar; o valor conserva o `date`
+            # para o filtro por vencimento e vira ISO só na serialização.
+            return [unique[key] for key in sorted(unique)]
+
+        global_events = clean(macro)
+        return (
+            {paper: clean(items) for paper, items in by_paper.items()},
+            global_events,
+            sorted(set(flags)),
+        )
+
+    def entry_sheets(
+        self,
+        *,
+        date: date | None = None,
+        tickers: object = None,
+        side: str | None = None,
+        direction: str = "bought",
+        du_min: int | None = None,
+        du_max: int | None = None,
+        delta_min: float | None = None,
+        delta_max: float | None = None,
+        max_breakeven_sigma: float | None = None,
+        max_theta_pct: float | None = None,
+        tier: str = "B",
+        sort: str = "ticker",
+        order: str | None = None,
+        max_rows: int | None = ENTRY_SHEET_DEFAULT_MAX_ROWS,
+        offset: int = 0,
+    ) -> EntrySheetResult:
+        """Ficha de entrada de **todas** as séries da sessão (contrato f19 §3.1).
+
+        Filtros (`tickers`, `side` C/P, `du_min/max`, banda `|Δ|`,
+        `max_breakeven_sigma`, `max_theta_pct`, `tier` máximo) e ordem valem
+        **antes** da paginação; `meta.total` é o total filtrado. O default
+        `tier=B` inclui A e B (ADR-110). `sort` neutro (`ticker`/`maturity`)
+        ou por métrica com nota de apresentação (ADR-106 D4); `p_itm_rn`
+        não é chave de ordem (ADR-099). Nada é gravado.
+        """
+        session = self._session(date)
+        wanted = self._entry_tickers(tickers)
+        if side is not None:
+            side = str(side).strip().upper()
+            if side not in ("C", "P"):
+                raise SourceFailure(
+                    SourceError(
+                        code="bad_request",
+                        message=f"side inválido ({side!r})",
+                        hint="use side=C (call) ou side=P (put)",
+                    )
+                )
+        if direction not in ENTRY_SHEET_DIRECTIONS:
+            raise SourceFailure(
+                SourceError(
+                    code="bad_request",
+                    message=f"direction inválido ({direction!r})",
+                    hint="use direction=bought (ask) ou direction=sold (bid)",
+                )
+            )
+        tier = str(tier).strip().upper()
+        if tier not in ENTRY_SHEET_TIERS:
+            raise SourceFailure(
+                SourceError(
+                    code="bad_request",
+                    message=f"tier inválido ({tier!r})",
+                    hint=f"use um de {list(ENTRY_SHEET_TIERS)} (tier máximo, inclusivo)",
+                )
+            )
+        allowed_tiers = set(ENTRY_SHEET_TIERS[: ENTRY_SHEET_TIERS.index(tier) + 1])
+        low_du = self._entry_int(du_min, "du_min")
+        high_du = self._entry_int(du_max, "du_max")
+        if low_du is not None and high_du is not None and low_du > high_du:
+            raise SourceFailure(
+                SourceError(
+                    code="bad_request",
+                    message=f"du_min ({low_du}) maior que du_max ({high_du})",
+                    hint="use du_min <= du_max em dias úteis",
+                )
+            )
+        if (delta_min is None) != (delta_max is None):
+            raise SourceFailure(
+                SourceError(
+                    code="bad_request",
+                    message="delta_min e delta_max devem vir juntos",
+                    hint="informe a banda completa sobre |delta| ou nenhuma",
+                )
+            )
+        low_delta = self._entry_float(delta_min, "delta_min")
+        high_delta = self._entry_float(delta_max, "delta_max")
+        if low_delta is not None and high_delta is not None and not (
+            0.0 <= low_delta < high_delta <= 1.0
+        ):
+            raise SourceFailure(
+                SourceError(
+                    code="bad_request",
+                    message=f"banda de delta inválida ({low_delta}, {high_delta})",
+                    hint="use 0 <= delta_min < delta_max <= 1 sobre |delta|",
+                )
+            )
+        max_sigma = self._entry_float(max_breakeven_sigma, "max_breakeven_sigma")
+        max_theta = self._entry_float(max_theta_pct, "max_theta_pct")
+        if sort not in ENTRY_SHEET_SORTS:
+            raise SourceFailure(
+                SourceError(
+                    code="bad_request",
+                    message=f"sort inválido ({sort!r})",
+                    hint=f"use um de {list(ENTRY_SHEET_SORTS)}",
+                )
+            )
+        effective_order = screen_effective_order(order)
+        sort_requested = sort in ENTRY_SHEET_METRIC_SORTS or effective_order is not None
+        limit = (
+            ENTRY_SHEET_DEFAULT_MAX_ROWS
+            if max_rows is None
+            else self._entry_int(max_rows, "max_rows", minimum=1)
+        )
+        limit = min(60, int(limit))
+        start = self._entry_int(offset, "offset") or 0
+
+        raw_paths = self._partitions(session.year)
+        if not raw_paths:
+            raise _missing_lake_failure(self.data_dir)
+        metric_paths = self._partitions_for("metrics_series", session.year)
+        if not metric_paths or not self._fetch_named(
+            "SELECT 1 FROM read_parquet($metrics) WHERE refdate = $day LIMIT 1",
+            {"metrics": [str(path) for path in metric_paths], "day": session},
+        ):
+            raise SourceFailure(
+                SourceError(
+                    code="metrics_missing",
+                    message=f"a sessão {session.isoformat()} não tem metrics_series",
+                    hint="rode `b3o metrics --date <sessão>` antes da ficha",
+                )
+            )
+        version_rows = self._fetch_named(
+            "SELECT max(model_version) FROM read_parquet($metrics)",
+            {"metrics": [str(path) for path in metric_paths]},
+        )
+        model_version = (
+            int(version_rows[0][0])
+            if version_rows and version_rows[0][0] is not None
+            else MODEL_VERSION
+        )
+        sql = (
+            "WITH spot AS ("
+            "  SELECT ticker, isin_underlying, close,"
+            "         row_number() OVER (PARTITION BY isin_underlying"
+            "           ORDER BY CASE WHEN tpmerc = '010' THEN 0 ELSE 1 END) AS rn"
+            "  FROM read_parquet($raw)"
+            "  WHERE refdate = $day AND tpmerc IN ('010', '020')"
+            "    AND isin_underlying <> ''"
+            "), options AS ("
+            "  SELECT DISTINCT ticker, isin_underlying FROM read_parquet($raw)"
+            "  WHERE refdate = $day AND tpmerc IN ('070', '080')"
+            "    AND isin_underlying <> ''"
+            "), mapped AS ("
+            "  SELECT o.ticker AS option_ticker, s.ticker AS underlying, s.close AS spot_close"
+            "  FROM options o JOIN spot s"
+            "    ON s.isin_underlying = o.isin_underlying AND s.rn = 1"
+            "), bars AS ("
+            "  SELECT ticker, best_bid, best_ask, close, quote_factor, volume,"
+            "         row_number() OVER (PARTITION BY ticker ORDER BY volume DESC) AS rn"
+            "  FROM read_parquet($raw)"
+            "  WHERE refdate = $day AND tpmerc IN ('070', '080')"
+            ")"
+            " SELECT m.ticker, m.side, m.style, m.maturity, m.strike, m.t, m.iv,"
+            "        m.delta, m.theta_brl, m.is_liquid, m.flags,"
+            "        b.best_bid, b.best_ask, b.close, b.quote_factor, b.volume,"
+            "        p.underlying, p.spot_close"
+            " FROM read_parquet($metrics) m"
+            " JOIN mapped p ON p.option_ticker = m.ticker"
+            " LEFT JOIN bars b ON b.ticker = m.ticker AND b.rn = 1"
+            " WHERE m.refdate = $day AND m.model_version = $model_version"
+            " ORDER BY p.underlying, m.maturity, m.strike, m.side, m.ticker"
+        )
+        fetched = self._fetch_named(
+            sql,
+            {
+                "raw": [str(path) for path in raw_paths],
+                "metrics": [str(path) for path in metric_paths],
+                "day": session,
+                "model_version": model_version,
+            },
+        )
+        wanted_set = set(wanted)
+        candidates: list[dict[str, object]] = []
+        for row in fetched:
+            code = str(row[0])
+            paper = str(row[16])
+            if wanted_set and not ({code, paper} & wanted_set):
+                continue
+            if side is not None and str(row[1]) != side:
+                continue
+            t_value = _float_or_none(row[5])
+            days = entry_du(t=t_value)
+            if low_du is not None and (days is None or days < low_du):
+                continue
+            if high_du is not None and (days is None or days > high_du):
+                continue
+            delta = _float_or_none(row[7])
+            if low_delta is not None and (
+                delta is None or not low_delta <= abs(delta) <= high_delta  # type: ignore[operator]
+            ):
+                continue
+            factor = int(row[14]) if row[14] else 1
+            bid = None if row[11] is None or int(row[11]) <= 0 else float(row[11]) / factor / 100.0
+            ask = None if row[12] is None or int(row[12]) <= 0 else float(row[12]) / factor / 100.0
+            close = None if row[13] is None else float(row[13]) / factor / 100.0
+            # ADR-110: o spread do tier vem dos centavos crus (20% inclusive).
+            spread_pct = _spread_pct_from_raw(row[11], row[12])
+            candidates.append(
+                {
+                    "ticker": code,
+                    "underlying": paper,
+                    "side": str(row[1]),
+                    "style": None if row[2] is None else str(row[2]),
+                    "maturity": row[3],
+                    "strike_brl": _float_or_none(row[4]) / 100.0 if row[4] is not None else None,
+                    "t": t_value,
+                    "du": days,
+                    "iv_pct": _float_or_none(row[6]),
+                    "delta": delta,
+                    "theta_brl": _float_or_none(row[8]),
+                    "is_liquid": bool(row[9]),
+                    "flags": [str(flag) for flag in (row[10] or ())],
+                    "bid_brl": bid,
+                    "ask_brl": ask,
+                    "close_brl": close,
+                    "volume_brl": None if row[15] is None else float(row[15]) / 100.0,
+                    "spot_brl": None if row[17] is None else float(row[17]) / 100.0,
+                    "spread_pct": spread_pct,
+                }
+            )
+        if not candidates:
+            return EntrySheetResult(
+                as_of_session=session,
+                model_version=model_version,
+                rows=[],
+                total=0,
+                notes=["nenhuma série da sessão passou nos filtros da ficha"],
+                sort_requested=sort_requested,
+            )
+
+        # ADR-110: o tier é calculado na leitura, pela implementação compartilhada
+        # com chain/series/liquid (F19.11). Duas implementações são proibidas.
+        flow = self._flow_fields([str(item["ticker"]) for item in candidates], session)
+        papers = {str(item["underlying"]) for item in candidates}
+        terms = self._stored_terms_all(session, papers)
+        per_paper_events, macro_events, events_flags = self._entry_events(
+            session, papers, [item["maturity"] for item in candidates]
+        )
+        cost_config, cost_problem = _cost_config()
+        rows: list[EntrySheetRow] = []
+        for item in candidates:
+            fields = dict(flow[str(item["ticker"])])
+            flow_flags = [str(flag) for flag in fields.pop("flags")]
+            is_liquid = bool(item["is_liquid"])
+            level, tier_flags = _tier_from_reading(
+                is_liquid=is_liquid,
+                trades_5d=fields.get("trades_5d"),  # type: ignore[arg-type]
+                has_both_books=item["bid_brl"] is not None and item["ask_brl"] is not None,
+                spread_pct=item["spread_pct"],  # type: ignore[arg-type]
+            )
+            if level not in allowed_tiers:
+                continue
+            saved = terms.get(str(item["underlying"]), {}).get(item["maturity"])
+            forward_brl = (
+                None
+                if saved is None or saved.forward_cents is None
+                else float(saved.forward_cents) / 100.0
+            )
+            exp_move = None if saved is None else saved.exp_move_1s
+            price = sheet_entry_price(
+                bid_brl=item["bid_brl"],  # type: ignore[arg-type]
+                ask_brl=item["ask_brl"],  # type: ignore[arg-type]
+                close_brl=item["close_brl"],  # type: ignore[arg-type]
+                is_bought=direction == "bought",
+            )[0]
+            cost = sheet_cost(
+                ticker=str(item["ticker"]),
+                side=str(item["side"]),
+                entry_price_brl=price,
+                volume_brl=fields.get("volume_brl"),  # type: ignore[arg-type]
+                bid_brl=item["bid_brl"],  # type: ignore[arg-type]
+                ask_brl=item["ask_brl"],  # type: ignore[arg-type]
+                config=cost_config,
+            )
+            values = entry_sheet_values(
+                side=str(item["side"]),
+                direction=direction,
+                strike_brl=item["strike_brl"],  # type: ignore[arg-type]
+                bid_brl=item["bid_brl"],  # type: ignore[arg-type]
+                ask_brl=item["ask_brl"],  # type: ignore[arg-type]
+                close_brl=item["close_brl"],  # type: ignore[arg-type]
+                spot_brl=item["spot_brl"],  # type: ignore[arg-type]
+                theta_brl=item["theta_brl"],  # type: ignore[arg-type]
+                delta=item["delta"],  # type: ignore[arg-type]
+                iv_pct=item["iv_pct"],  # type: ignore[arg-type]
+                t=item["t"],  # type: ignore[arg-type]
+                forward_brl=forward_brl,
+                exp_move_1s=exp_move,
+                cost=cost,
+                cost_problem=cost_problem,
+            )
+            if max_sigma is not None and (
+                values.breakeven_move_sigma is None
+                or values.breakeven_move_sigma > max_sigma
+            ):
+                continue
+            if max_theta is not None and (
+                values.theta_pct_premium is None or values.theta_pct_premium > max_theta
+            ):
+                continue
+            events = [
+                event
+                for event in [
+                    *macro_events,
+                    *per_paper_events.get(str(item["underlying"]), []),
+                ]
+                if isinstance(event["date"], dt.date)
+                and session <= event["date"] <= item["maturity"]
+            ]
+            events.sort(
+                key=lambda event: (
+                    str(event["date"]),
+                    str(event["kind"]),
+                    str(event["label"]),
+                )
+            )
+            rows.append(
+                EntrySheetRow(
+                    ticker=str(item["ticker"]),
+                    underlying=str(item["underlying"]),
+                    side=str(item["side"]),
+                    style=item["style"],  # type: ignore[arg-type]
+                    maturity=item["maturity"],  # type: ignore[arg-type]
+                    strike_brl=item["strike_brl"],  # type: ignore[arg-type]
+                    t=item["t"],  # type: ignore[arg-type]
+                    du=values.du,
+                    iv_pct=item["iv_pct"],  # type: ignore[arg-type]
+                    delta=item["delta"],  # type: ignore[arg-type]
+                    theta_brl=item["theta_brl"],  # type: ignore[arg-type]
+                    spot_brl=item["spot_brl"],  # type: ignore[arg-type]
+                    bid_brl=item["bid_brl"],  # type: ignore[arg-type]
+                    ask_brl=item["ask_brl"],  # type: ignore[arg-type]
+                    close_brl=item["close_brl"],  # type: ignore[arg-type]
+                    exp_move_1s=exp_move,
+                    forward_brl=forward_brl,
+                    entry_price_brl=values.entry_price_brl,
+                    entry_from_close=values.entry_from_close,
+                    breakeven_brl=values.breakeven_brl,
+                    breakeven_move_pct=values.breakeven_move_pct,
+                    breakeven_move_sigma=values.breakeven_move_sigma,
+                    theta_pct_premium=values.theta_pct_premium,
+                    elasticity=values.elasticity,
+                    roundtrip_cost_pct=values.roundtrip_cost_pct,
+                    p_itm_rn=values.p_itm_rn,
+                    p_itm_rn_flags=list(values.p_itm_rn_flags),
+                    is_liquid=is_liquid,
+                    liquidity_tier=level,
+                    oi_qty=fields.get("oi_qty"),  # type: ignore[arg-type]
+                    oi_change_5d_qty=fields.get("oi_change_5d_qty"),  # type: ignore[arg-type]
+                    trades_5d=fields.get("trades_5d"),  # type: ignore[arg-type]
+                    trades_full=fields.get("trades_full"),  # type: ignore[arg-type]
+                    events_before_expiry=events,
+                    flags=merge_flags(item["flags"], tier_flags, values.flags, events_flags),  # type: ignore[arg-type]
+                    flow_flags=flow_flags,
+                )
+            )
+
+        if sort in ENTRY_SHEET_METRIC_SORTS:
+            from b3o.api.serialize import rounded_public
+
+            def metric(row: EntrySheetRow) -> float | int | None:
+                if sort == "du":
+                    return row.du
+                return rounded_public(getattr(row, sort))
+
+            decorated = [(metric(row), row) for row in rows]
+            present = [(value, row) for value, row in decorated if value is not None]
+            absent = [row for value, row in decorated if value is None]
+            sign = -1.0 if (effective_order or "asc") == "desc" else 1.0
+            present.sort(
+                key=lambda pair: (
+                    sign * float(pair[0]),  # type: ignore[arg-type]
+                    pair[1].ticker,
+                    pair[1].maturity,
+                )
+            )
+            absent.sort(key=lambda row: (row.ticker, row.maturity))
+            rows = [row for _value, row in present] + absent
+        elif sort == "maturity":
+            rows.sort(
+                key=lambda row: (row.maturity, row.underlying, row.ticker),
+                reverse=effective_order == "desc",
+            )
+        else:
+            rows.sort(
+                key=lambda row: (row.underlying, row.maturity, row.ticker),
+                reverse=effective_order == "desc",
+            )
+        total = len(rows)
+        return EntrySheetResult(
+            as_of_session=session,
+            model_version=model_version,
+            rows=rows[start : start + limit],
+            total=total,
+            notes=[],
+            sort_requested=sort_requested,
         )
 
     def series(
@@ -3481,6 +4145,14 @@ class QueryService:
         flow = dict(self._flow_fields([code], session)[code])
         div = self._ex_div_by_maturity(paper, session, [maturity])[maturity]
         flow_flags = [*flow.pop("flags"), *div["flags"]]  # type: ignore[misc]
+        bid, ask, book_spread_pct = self._series_book(code, series_day)
+        is_liquid = bool(last[7])
+        tier, tier_flags = _tier_from_reading(
+            is_liquid=is_liquid,
+            trades_5d=flow.get("trades_5d"),  # type: ignore[arg-type]
+            has_both_books=bid is not None and ask is not None,
+            spread_pct=book_spread_pct,
+        )
         return SeriesDetail(
             underlying=paper,
             ticker=code,
@@ -3490,7 +4162,7 @@ class QueryService:
             strike_brl=float(last[11]) / 100.0,
             leg_id=str(last[12]),
             t=float(last[13]),
-            is_liquid=bool(last[7]),
+            is_liquid=is_liquid,
             flags=flags,
             gamma=None if last[4] is None else float(last[4]),
             theta_brl=None if last[5] is None else float(last[5]),
@@ -3505,6 +4177,8 @@ class QueryService:
             ex_div_before_expiry=div["ex_div_before_expiry"],  # type: ignore[arg-type]
             ex_div_amount_brl=div["ex_div_amount_brl"],  # type: ignore[arg-type]
             flow_flags=flow_flags,
+            liquidity_tier=tier,
+            liquidity_tier_flags=tier_flags,
             **flow,  # type: ignore[arg-type]
         )
 
@@ -3553,6 +4227,7 @@ class QueryService:
         by_date = {row["refdate"]: row for row in rows}
         row = by_date.get(session)
         state = load_prepare_state(self.data_dir)
+        model_version = self._model_versions(load_ingest_state(self.data_dir))[0]
         flags: list[str] = list(row.get("flags") or ()) if row else ["stock_metrics_missing"]
         notes: list[str] = []
         lake = self.lake_calendar()
@@ -3591,6 +4266,11 @@ class QueryService:
             output["history_position"] = self._context_history_position(paper, session, rows)
         if "changes" in wanted:
             output["changes"] = self._context_changes(paper, session, by_date, flags)
+        if "relative" in wanted:
+            # Seção opt-in (F19.12): IV do papel menos a do BOVA11 na mesma sessão.
+            output["relative"] = self._relative_bova_by_paper(
+                session, [paper], model_version
+            )[paper]
         if "events_ahead" in wanted:
             output["events_ahead"] = self._context_events_ahead(
                 paper, session, horizon_days, scale_events, cash_events, notes, flags
@@ -3614,7 +4294,7 @@ class QueryService:
         return ContextDetail(
             ticker=paper,
             as_of_session=session,
-            model_version=self._model_versions(load_ingest_state(self.data_dir))[0],
+            model_version=model_version,
             stock_version=int(row["stock_version"]) if row else None,
             in_universe=paper in state.universe,
             sections=output,
@@ -6354,9 +7034,9 @@ class QueryService:
             spread_pct = None
             if bid is not None and ask is not None and bid > 0 and ask > 0:
                 spread_brl = ask - bid
-                mid_book = (bid + ask) / 2.0
-                if mid_book > 0:
-                    spread_pct = (ask - bid) / mid_book * 100.0
+                # ADR-110: o tier compara o spread exato dos centavos crus
+                # (20% inclusive); a conta convertida só alimenta `spread_brl`.
+                spread_pct = _spread_pct_from_raw(row[15], row[16])
             roundtrip = None
             if (
                 spread_brl is not None
@@ -6407,19 +7087,18 @@ class QueryService:
             )
         return result
 
-    def _roundtrip_vol_pts(
-        self, ticker: str, session: date, vega_brl: float | None
-    ) -> float | None:
-        """`spread / vega` da última linha (F15.13, §4.9); `None` + flag no payload.
+    def _series_book(
+        self, ticker: str, session: date
+    ) -> tuple[float | None, float | None, float | None]:
+        """`(bid, ask, spread_pct)` por ação da série no dia, com book `0` → `None`.
 
-        Lê `best_bid`, `best_ask` e `quote_factor` do `raw_cotahist` do dia (a
-        mesma regra do `_chain_rows`: lado `<= 0` é ausência, não preço zero).
+        A mesma leitura do `_roundtrip_vol_pts`; extraída para o tier (ADR-110)
+        reusar o book sem uma segunda consulta e sem reimplementar a regra de
+        spread do `_chain_rows`.
         """
-        if vega_brl is None or vega_brl <= 0.0001:
-            return None
         paths = self._partitions(session.year)
         if not paths:
-            return None
+            return None, None, None
         rows = self._fetch(
             "SELECT best_bid, best_ask, quote_factor FROM read_parquet(?) "
             "WHERE refdate = ? AND ticker = ? AND tpmerc IN ('070', '080') "
@@ -6429,13 +7108,33 @@ class QueryService:
             ticker,
         )
         if not rows:
+            return None, None, None
+        bid_raw, ask_raw, factor_raw = rows[0]
+        factor = int(factor_raw) if factor_raw else 1
+        bid = (
+            None if bid_raw is None or int(bid_raw) <= 0 else float(bid_raw) / factor / 100.0
+        )
+        ask = (
+            None if ask_raw is None or int(ask_raw) <= 0 else float(ask_raw) / factor / 100.0
+        )
+        # Mesma conta exata dos centavos crus do tier (20% inclusive).
+        spread_pct = _spread_pct_from_raw(bid_raw, ask_raw)
+        return bid, ask, spread_pct
+
+    def _roundtrip_vol_pts(
+        self, ticker: str, session: date, vega_brl: float | None
+    ) -> float | None:
+        """`spread / vega` da última linha (F15.13, §4.9); `None` + flag no payload.
+
+        Usa `_series_book` (a mesma regra de book `<= 0` = ausência); nenhum
+        número muda com a extração da leitura.
+        """
+        if vega_brl is None or vega_brl <= 0.0001:
             return None
-        bid, ask, factor = rows[0]
-        factor = int(factor) if factor else 1
-        if bid is None or ask is None or int(bid) <= 0 or int(ask) <= 0:
+        bid, ask, _spread_pct = self._series_book(ticker, session)
+        if bid is None or ask is None:
             return None
-        spread = (float(ask) - float(bid)) / factor / 100.0
-        return spread / vega_brl
+        return (ask - bid) / vega_brl
 
     def _spot_brl(self, ticker: str, session: date) -> float | None:
         """Fechamento do papel em R$ (mercado `010` antes de `020`), se houver."""
@@ -6702,6 +7401,34 @@ class QueryService:
             for name, series in history.items()
         }
 
+    def _relative_bova_by_paper(
+        self, session: date, papers: Sequence[str], model_version: int
+    ) -> dict[str, dict[str, object]]:
+        """Bloco de IV relativa ao BOVA11 (F19.12) em lote, por papel da página.
+
+        Uma leitura de `metrics_underlying` nas 252 sessões do lake que terminam
+        em `session`, filtrada pelo `model_version` da sessão. Pares `(IV papel,
+        IV BOVA11)` por sessão, do mais antigo ao mais recente, entram em
+        `derive/relative.iv_rel_bova`; BOVA11 é o benchmark (IBOV11 está em
+        pontos e não serve). Nada é recalculado na borda.
+        """
+        window = [day for day in self.lake_calendar() if day <= session][-252:]
+        start = window[0] if window else session
+        by_paper: dict[str, dict[date, float | None]] = {}
+        for item in self.metrics_underlying_rows(start=start, end=session):
+            if item.model_version != model_version:
+                continue
+            by_paper.setdefault(item.underlying, {})[item.refdate] = _float_or_none(
+                item.iv_atm_30d
+            )
+        bova = by_paper.get("BOVA11", {})
+        result: dict[str, dict[str, object]] = {}
+        for paper in papers:
+            series = by_paper.get(paper, {})
+            pairs = [(series.get(day), bova.get(day)) for day in window]
+            result[paper] = iv_rel_bova(pairs).as_dict()
+        return result
+
     def _summary_reading(
         self,
         paper: str,
@@ -6779,6 +7506,12 @@ class QueryService:
             skew = self._skew_pct_by_paper(bundle.session, bundle.model_version)
             for paper in papers:
                 out[paper]["skew_pct"] = skew.get(paper) or _skew_pct_block({}, {})
+        if "relative" in include:
+            relative = self._relative_bova_by_paper(
+                bundle.session, papers, bundle.model_version
+            )
+            for paper in papers:
+                out[paper]["relative"] = relative[paper]
         if "changes" in include:
             unmapped: dict[str, object] = {}
             changes = self._changes_by_paper(bundle, papers, unmapped)
@@ -8189,14 +8922,21 @@ def _ahead_items(events: Sequence[object]) -> list[dict[str, object]]:
 
 
 def _pct_252(values: Sequence[object], current: object) -> float | None:
-    """Posição de `current` na própria série (§4.10): inclusivo, mínimo 60."""
+    """Posição de `current` na própria série (§4.10): inclusivo, mínimo 60.
+
+    A conta é a de `derive/vrp.percentile_inclusive` (F19.12): a mesma chamada
+    que o `iv_rel_bova` usa. Para reproduzir a convenção anterior, o último elemento
+    da janela é substituído por `current` (o chamador sempre passa `values[-1]`),
+    mantendo ``n`` e a inclusão. Nenhum número publicado muda com o redirecionamento.
+    """
     if current is None:
         return None
-    window = [float(value) for value in values[-252:] if value is not None]
-    if len(window) < 60:
-        return None
-    target = float(current)
-    return 100.0 * sum(1 for value in window if value <= target) / len(window)
+    series = list(values)
+    if series:
+        series[-1] = current
+    else:
+        series = [current]
+    return percentile_inclusive(series, window=252, min_obs=60)
 
 
 def _unique(values: Sequence[str]) -> list[str]:
@@ -8371,6 +9111,49 @@ def _float_or_none(value: object) -> float | None:
     if isinstance(value, bool) or not isinstance(value, int | float):
         return None
     return float(value)
+
+
+def _spread_pct_from_raw(bid_raw: object, ask_raw: object) -> float | None:
+    """Spread em % do mid calculado dos **inteiros crus** do COTAHIST.
+
+    O `quote_factor` cancela na razão; usando os centavos convertidos antes da
+    divisão, um book `9/11` dava `20.000000000000004` e caía como C, enquanto a
+    regra ADR-110 é `<= 20` **inclusive** (o mesmo número da medição F19.11:
+    `ALOSL320` em 02/12 é B). O campo público `spread_pct` continua vindo do
+    mesmo book; só a entrada do tier usa a conta exata.
+    """
+    if bid_raw is None or ask_raw is None:
+        return None
+    bid, ask = float(bid_raw), float(ask_raw)
+    if bid <= 0.0 or ask <= 0.0:
+        return None
+    mid = (bid + ask) / 2.0
+    return (ask - bid) / mid * 100.0 if mid > 0.0 else None
+
+
+def _tier_from_reading(
+    *,
+    is_liquid: bool,
+    trades_5d: int | None,
+    has_both_books: bool,
+    spread_pct: float | None,
+) -> tuple[str | None, list[str]]:
+    """Chama a ÚNICA regra de tier (ADR-110) e aplica a convenção de ausência.
+
+    O módulo `derive/liquidity.py` devolve ``"A"|"B"|"C"`` com flags. Quando
+    ``tier_unavailable`` aparece, o campo publicado é ``null`` (nunca um C
+    inventado com dado faltando) e a flag vai junto. `is_liquid` é o campo
+    gravado, passado sem alteração.
+    """
+    level, flags = liquidity_tier(
+        is_liquid=is_liquid,
+        trades_5d=trades_5d,
+        has_both_books=has_both_books,
+        spread_pct=spread_pct,
+    )
+    if "tier_unavailable" in flags:
+        return None, list(flags)
+    return level, list(flags)
 
 
 # --------------------------------------------------------------------------- #
@@ -8888,8 +9671,9 @@ def _skew_pct_block(
             if "warmup_short" not in flags:
                 flags.append("warmup_short")
         else:
-            today = values[-1]
-            block[key] = 100.0 * sum(1 for value in values if value <= today) / len(values)
+            # Mesma conta inclusiva de `_pct_252`, agora pelo helper compartilhado
+            # com o IV relativo (`derive/vrp.percentile_inclusive`, F19.12).
+            block[key] = percentile_inclusive(values, window=252, min_obs=60)
     block["flags"] = flags
     return block
 

@@ -25,6 +25,8 @@ export interface Meta {
   next_offset?: number | null
   lists?: Record<string, { total: number; returned: number; truncated: boolean }>
   note?: string
+  /** F18.13/F19.3 — ordem por métrica é apresentação, nunca nota de mérito. */
+  sort_note?: string
 }
 
 export interface Envelope<T> {
@@ -505,6 +507,56 @@ export interface LiquidRow {
 export interface LiquidData {
   session: string
   rows: LiquidRow[]
+  notes: string[]
+}
+
+/** Ficha de entrada (F19.1–F19.3): um registro por série da sessão. */
+export interface EntrySheetRow {
+  ticker: string
+  underlying: string
+  side: string
+  style: string | null
+  maturity: string
+  strike_brl: number | null
+  t: number | null
+  du: number | null
+  iv_pct: number | null
+  delta: number | null
+  theta_brl: number | null
+  spot_brl: number | null
+  bid_brl: number | null
+  ask_brl: number | null
+  close_brl: number | null
+  /** Movimento esperado a 1 sigma do mesmo vencimento, em fração. */
+  exp_move_1s: number | null
+  forward_brl: number | null
+  entry_price_brl: number | null
+  entry_from_close: boolean
+  breakeven_brl: number | null
+  breakeven_move_pct: number | null
+  breakeven_move_sigma: number | null
+  /** Theta por dia útil como % do prêmio — não é por dia corrido. */
+  theta_pct_premium: number | null
+  elasticity: number | null
+  roundtrip_cost_pct: number | null
+  /** Medida neutra ao risco; rótulo obrigatório, não é previsão. */
+  p_itm_rn: number | null
+  p_itm_rn_flags: string[]
+  is_liquid: boolean
+  /** Faixa calculada na leitura (ADR-110); `is_liquid` não muda. */
+  liquidity_tier: string | null
+  oi_qty: number | null
+  oi_change_5d_qty: number | null
+  trades_5d: number | null
+  trades_full: number | null
+  events_before_expiry: { date: string; kind: string; label: string }[]
+  flags: string[]
+  flow_flags: string[]
+}
+
+export interface EntrySheetData {
+  session: string
+  rows: EntrySheetRow[]
   notes: string[]
 }
 

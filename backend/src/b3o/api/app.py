@@ -438,6 +438,51 @@ def create_app() -> FastAPI:
             _service(), date=_date(date), limit=limit
         )
 
+    @app.get("/api/entry-sheets")
+    def api_entry_sheets(
+        date: str | None = None,
+        # `list[str]` sem Query explícito vira corpo no FastAPI e some do query:
+        # a lista chega como string separada por vírgulas e a QueryService divide.
+        tickers: str | None = None,
+        side: str | None = None,
+        direction: str = "bought",
+        du_min: int | None = None,
+        du_max: int | None = None,
+        delta_min: float | None = None,
+        delta_max: float | None = None,
+        max_breakeven_sigma: float | None = None,
+        max_theta_pct: float | None = None,
+        tier: str = "B",
+        sort: str = "ticker",
+        order: str | None = None,
+        max_rows: int = DEFAULT_MAX_ROWS,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Ficha de entrada da sessão (F19.3): uma linha por série, até 60 KB por página.
+
+        `tickers` repete ou aceita vírgulas; `side` é C/P; `direction=bought`
+        usa o `ask` e `direction=sold` o `bid` (ADR-106). `tier` é o máximo
+        inclusivo (A, B ou C; default B). Sem parâmetro novo nas outras rotas.
+        """
+        return payloads.entry_sheet_payload(
+            _service(),
+            date=_date(date),
+            tickers=tickers,
+            side=side,
+            direction=direction,
+            du_min=du_min,
+            du_max=du_max,
+            delta_min=delta_min,
+            delta_max=delta_max,
+            max_breakeven_sigma=max_breakeven_sigma,
+            max_theta_pct=max_theta_pct,
+            tier=tier,
+            sort=sort,
+            order=order,
+            max_rows=max_rows,
+            offset=offset,
+        )
+
     @app.get("/api/journal")
     def api_journal(
         date: str | None = None,

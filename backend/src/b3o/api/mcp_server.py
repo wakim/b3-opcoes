@@ -134,6 +134,22 @@ TOOL_CONTEXT = (
     "risk reversal, rv20, volume relativo, novos proventos e ajustes de strike). Para a cadeia use `chain`; para IV, skew e termo use "
     "`underlying`."
 )
+TOOL_ENTRY_SHEET = (
+    "Ficha de entrada do funil: uma linha por série da sessão, com preço executável "
+    "(ask de quem compra, bid de quem vende, close + `entry_from_close` sem book), "
+    "breakeven em R$, em % e em sigmas do mesmo vencimento, theta por dia útil sobre "
+    "o prêmio, elasticidade, custo de ida e volta, probabilidade neutra ao risco e "
+    "dias úteis. Traz também eventos até o vencimento (resultado, Copom, Fomc, IPCA, "
+    "data ex), OI, negócios em 5 sessões e sem truncamento, e a faixa de liquidez "
+    "calculada na leitura. Filtros por papel, lado C/P, prazo, |delta|, limites de "
+    "breakeven em sigmas e de theta, e faixa máxima (`tier=A|B|C`, padrão B). "
+    "`sort` neutro por papel/vencimento ou por uma métrica com `order=asc|desc` — "
+    "ordem de apresentação, sem julgamento de mérito. `offset` pagina depois dos "
+    "filtros, com no máximo 60 KB por resposta. Use quando quiser inspecionar a "
+    "grade da sessão com os números de entrada. Não use para prever retorno nem "
+    "para escolher série: o produto não tem classe, nota ou alvo."
+)
+
 TOOL_POSITIONS = (
     "Posições abertas do diário, com marcação EOD, P&L, capital, gregas líquidas, "
     "breakevens, dias para vencimento e flags. Use quando precisar saber o que o dono "
@@ -286,6 +302,47 @@ def events(ticker: str) -> dict[str, Any]:
     return _safe(lambda: payloads.events_payload(get_service(), ticker))
 
 
+@mcp.tool(description=TOOL_ENTRY_SHEET)
+def entry_sheet(
+    date: str | None = None,
+    tickers: list[str] | None = None,
+    side: str | None = None,
+    direction: str = "bought",
+    du_min: int | None = None,
+    du_max: int | None = None,
+    delta_min: float | None = None,
+    delta_max: float | None = None,
+    max_breakeven_sigma: float | None = None,
+    max_theta_pct: float | None = None,
+    tier: str = "B",
+    sort: str = "ticker",
+    order: str | None = None,
+    max_rows: int = DEFAULT_MAX_ROWS,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """Ficha de entrada da sessão; `meta.next_offset` pagina os filtros aplicados."""
+    return _safe(
+        lambda: payloads.entry_sheet_payload(
+            get_service(),
+            date=date,
+            tickers=tickers,
+            side=side,
+            direction=direction,
+            du_min=du_min,
+            du_max=du_max,
+            delta_min=delta_min,
+            delta_max=delta_max,
+            max_breakeven_sigma=max_breakeven_sigma,
+            max_theta_pct=max_theta_pct,
+            tier=tier,
+            sort=sort,
+            order=order,
+            max_rows=max_rows,
+            offset=offset,
+        )
+    )
+
+
 @mcp.tool(description=TOOL_POSITIONS)
 def positions(
     date: str | None = None,
@@ -357,6 +414,7 @@ __all__ = [
     "TOOL_BRIEF",
     "TOOL_CHAIN",
     "TOOL_CONTEXT",
+    "TOOL_ENTRY_SHEET",
     "TOOL_EVENTS",
     "TOOL_HEALTH",
     "TOOL_POSITIONS",

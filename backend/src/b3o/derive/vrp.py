@@ -17,6 +17,11 @@ de sinal (§6.9): `premium_rich` é `vrp_z >= +1,5` **e** `vrp >= +4` vol points
   dias foram mais baratos que hoje", que é diferente do rank min–max. As duas
   estão na spec §5.3 e são **duas** métricas, não uma (ADR-013). O campo do lake
   é `iv_pct_252` (spec §5.3); a função leva o nome do contrato §5.4.
+- `percentile_inclusive` é a **mesma** conta com piso de observações configurável:
+  `iv_percentile_252` usa 252 (aquecimento cheio) e a leitura (`_pct_252` e
+  `_skew_pct_block` em `query/service.py`) usa 60 sobre as 252 sessões do lake.
+  O F19.12 reusa essa base para o diferencial de IV contra BOVA11, sem escrever
+  uma segunda fórmula de percentil.
 
 **Nada aqui olha o futuro.** As três funções fatiam `series[-window:]` por
 dentro, então o caller passa o histórico **até a data** e a janela é contada
@@ -86,18 +91,39 @@ def iv_rank_252(iv_series: Sequence[float]) -> float | None:
     return 100.0 * (sample[-1] - low) / (high - low)
 
 
+def percentile_inclusive(
+    series: Sequence[object], *, window: int = IV_WINDOW, min_obs: int = 60
+) -> float | None:
+    """Percentil inclusivo `100·#{v <= último}/n` dos valores não nulos da janela.
+
+    Base comum das duas convenções do produto: `iv_percentile_252` exige a janela
+    cheia (`min_obs = 252`); `_pct_252` e `_skew_pct_block` em `query/service.py`
+    usam `min_obs = 60` nas 252 sessões do lake. `None`/não finito fica de fora
+    e não vira zero; abaixo de `min_obs` válidos não há
+    percentil. O chamador deve garantir que o último valor da série é o de hoje.
+    """
+    sample: list[float] = []
+    for value in list(series)[-window:]:
+        if value is None:
+            continue
+        number = float(value)
+        if not math.isfinite(number):
+            continue
+        sample.append(number)
+    if len(sample) < min_obs:
+        return None
+    today = sample[-1]
+    return 100.0 * sum(1 for value in sample if value <= today) / len(sample)
+
+
 def iv_percentile_252(iv_series: Sequence[float]) -> float | None:
     """Percentil inclusivo de hoje nas últimas 252 observações, em 0–100.
 
     `100·#{v <= hoje}/n` — "em quantos dias a IV esteve igual ou abaixo de
     hoje". `None` com janela incompleta (aquecimento) ou valor não finito.
+    Implementado via `percentile_inclusive` com piso 252 (mesma conta de sempre).
     """
-    sample = _window(iv_series, IV_WINDOW)
-    if sample is None:
-        return None
-    today = sample[-1]
-    count = sum(1 for value in sample if value <= today)
-    return 100.0 * count / len(sample)
+    return percentile_inclusive(iv_series, window=IV_WINDOW, min_obs=IV_WINDOW)
 
 
 def _window(series: Sequence[float], window: int) -> list[float] | None:

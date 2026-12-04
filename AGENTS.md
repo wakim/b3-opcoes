@@ -580,6 +580,19 @@ Resultado em `data/out/f18-fontes-2026-12-03.json`, script `backend/scripts/f18_
 - **Ferramenta da sondagem:** o `test` tem `duckdb` e `httpx`, mas **não** tem `openpyxl`/`pandas`; XLSX se lê com `zipfile` + `xml.etree`. Com mais de um `read_parquet`, use parâmetros **nomeados** e materialize o raw numa tabela (`CREATE TABLE raw_year AS …`) — o `?` posicional repetido continua armadilha (F1a).
 - **Grep de vocabulário preditivo a partir do F19.5:** `backend/scripts/mcp_smoke.py` (`BANNED`, ~linha 78) e `backend/scripts/brief_smoke.py` (`BANNED`, ~linha 27) incluem `acerto|recomend`. Os textos de contrato "Acerto de filtro" e `meta.sort_note` ("...não é recomendação nem classe de sinal") vão disparar o grep quando aparecerem em respostas. A saída é **excluir esses textos do grep**, como já se faz com `notes`/`sort_note` — **não** trocar nome de campo nem editar o texto fixo da nota.
 
+## Armadilhas da integração E2 (F19.1–3/F19.11–12, medidas em 03/12/2026)
+
+- `serialize.envelope()` devolve uma **cópia** JSON-ready (`jsonable`): o corte de 60 KB da ficha tem de operar em `payload["data"]["rows"]`. Cortar a lista local `data["rows"]` deixa `meta.returned=0` com as linhas ainda no corpo e `next_offset=0` → laço infinito no consumidor (aconteceu na 1ª rodada; `entry_sheet_smoke` agora exige avanço).
+- FastAPI infere `tickers: list[str] | None` como **corpo**, não query: na rota HTTP é `str | None` separada por vírgulas; na tool MCP é `list[str]`. Medido: `?tickers=PETR4` devolvia 260 linhas antes do ajuste, 34 depois.
+- `_context_macro()` devolve `date`. Deduplicar por string ISO e devolver a string fazia `events_before_expiry` sair sempre `[]` (comparação `str × date` contra o vencimento); a chave dedup é ISO, o valor conserva `date` até a serialização.
+- Com eventos, a página de 60 linhas da ficha passa de 60 KB: o teto real fica em **55–58 linhas** (59.983 B / 59.360 B), com `meta.note`; o consumidor segue `next_offset`, nunca assume 60.
+- `tier_wide_spread` (20%) ≠ `wide_spread` (10%, §6.9): dois limiares, dois nomes; nunca renomear um com o outro.
+- `no_book` implica `spread_missing` e **não** é `tier_unavailable`: bid/ask `0` é ausência de oferta **observada**, a série é C, não `null` (8.036 séries com `no_book`+`spread_missing` em 02/12).
+- Spread **20,000000% é B (inclusive)**: caso real `ALOSL320` em 02/12. Calcular o spread dos centavos crus do COTAHIST; converter para R$ antes da razão dá `20.000000000000004` e classifica 7 séries como C por erro de ponto flutuante (A 93 / B 174 / C 10.886 com a conta exata; 93/167/10.893 com a convertida).
+- `iv_atm_30cd` (30 dias **corridos**, ADR-067) ≠ `iv_atm_30d` (du/252): em 02/12 PETR4 dá **33,99948 × 30,169578**, ~3,8 vol points de erro se trocar. A IV relativa usa `iv_atm_30d`.
+- `trades_5d` é a soma de `trades` do COTAHIST, que trunca por **módulo 100.000**; `trades_full` do BDI (F18.3) é a fonte sem truncamento. O tier usa `trades_5d` porque o contrato §3.1 o define assim.
+- Refatorar `derive/vrp.py` para extrair `percentile_inclusive` não mexeu número: prova independente com a fórmula antiga inline, 3 papéis × 2 sessões, **84/84** comparações com `|Δ| = 0` na precisão publicada (6 casas). As respostas de `screen`/`health`/`context` sem parâmetro novo seguem idênticas; `chain`/`series`/`liquid` ganham só `liquidity_tier`+`liquidity_tier_flags`.
+
 ## Armazenamento
 
 - Parquet + DuckDB, particionado por `year`, escrita atômica (`tmp/` → `os.replace`).

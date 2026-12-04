@@ -308,7 +308,7 @@ def parse_liquidity(value: str | None) -> str:
 SCREEN_ALWAYS_FIELDS: tuple[str, ...] = ("underlying", "status", "exclusion", "flags")
 """Colunas do `screen` que o recorte `fields` nunca remove (F17.1)."""
 
-SCREEN_INCLUDES: tuple[str, ...] = ("fronts", "vol_clean", "skew_pct", "changes")
+SCREEN_INCLUDES: tuple[str, ...] = ("fronts", "vol_clean", "skew_pct", "relative", "changes")
 """Blocos opcionais por linha do `screen` (`include=`; F17.3–F17.8)."""
 
 

@@ -32,6 +32,7 @@ janela de 20 sessões **antes** de agregar.
 
 from __future__ import annotations
 
+import math
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -359,3 +360,122 @@ def _liquid_in_band(
     start = max(0, index - TRADES_WINDOW + 1)
     total = sum(series_trades.get(sessions[position], 0) for position in range(start, index + 1))
     return total >= TRADES_MIN
+
+
+# --------------------------------------------------------------------------- #
+# F19.11 / ADR-110 — faixa de liquidez da série, calculada NA LEITURA
+# --------------------------------------------------------------------------- #
+
+TIER_A = "A"
+"""Faixa A: a série já é `is_liquid` no lake (§6.9) — o campo gravado manda."""
+
+TIER_B = "B"
+"""Faixa B: não-A com ≥ 1 negócio em 5 sessões, book dos dois lados e spread ≤ 20%."""
+
+TIER_C = "C"
+"""Faixa C: o resto — nenhum julgamento de mérito, só ausência das condições de B."""
+
+TIER_B_SPREAD_MAX_PCT = 20.0
+"""Limite do tier B, em % do mid. **Não** é o `SPREAD_MAX_PCT = 10` da §6.9/ADR-110."""
+
+TIER_B_TRADES_MIN = 1
+"""Mínimo de negócios em 5 sessões para o tier B (ADR-110)."""
+
+FLAG_TRADES_UNAVAILABLE = "trades_unavailable"
+"""`trades_5d` desconhecido — ausência não vira zero (P-N)."""
+
+FLAG_THIN_TRADES = "thin_trades"
+"""`trades_5d` conhecido mas abaixo de 1 negócio nas 5 sessões."""
+
+FLAG_NO_BOOK = "no_book"
+"""Falta um dos lados do book (`bid`/`ask` zero no lake = sem oferta)."""
+
+FLAG_SPREAD_MISSING = "spread_missing"
+"""`spread_pct` não calculável (ou não finito) — não é spread de 0%."""
+
+FLAG_WIDE_SPREAD = "tier_wide_spread"
+"""Spread conhecido acima dos 20% do tier B (10–20% ainda cabe em B).
+
+Nome distinto do `wide_spread` já gravado em `metrics_series` (limite de 10%):
+a mesma palavra com limites diferentes seria ambígua na borda.
+"""
+
+FLAG_TIER_UNAVAILABLE = "tier_unavailable"
+"""Falta insumo para avaliar B; a borda publica `liquidity_tier = null` com esta flag."""
+
+
+def liquidity_tier(
+    *,
+    is_liquid: bool,
+    trades_5d: int | None,
+    has_both_books: bool,
+    spread_pct: float | None,
+) -> tuple[str, list[str]]:
+    """Devolve `("A"|"B"|"C", flags)` para uma série na sessão (ADR-110).
+
+    **Puro:** recebe os quatro insumos já lidos, não faz I/O e não toca no lake.
+    `is_liquid` é o campo **gravado** em `metrics_series` (regra §6.9, este mesmo
+    módulo): lê-se, nunca se recalcula e nunca se reescreve. O tier é grandeza
+    **derivada na leitura** — não vai para `metrics_*`, não muda `model_version`
+    e nenhum consumidor antigo que filtra por `is_liquid` muda de comportamento.
+
+    Regra (ADR-110):
+
+    - **A** = `is_liquid` verdadeiro. Atalho: a verdade gravada vence mesmo que
+      os outros insumos faltem; não emite flag.
+    - **B** = não-A, `trades_5d >= 1`, book dos dois lados e `spread_pct <= 20`.
+      Não emite flag.
+    - **C** = o resto, com uma flag por condição que bloqueou B.
+
+    `has_both_books` é `bid > 0 and ask > 0` na linha crua: `0` no lake significa
+    **sem oferta**, nunca preço zero. `spread_pct` é o spread em % do mid;
+    quando falta um lado é `None` (não é 0%), e aí a série é C, nunca B.
+
+    Flags possíveis (ordem fixa de emissão):
+
+    - `trades_unavailable`: `trades_5d is None` — ausência, não zero;
+    - `thin_trades`: `trades_5d == 0` conhecido;
+    - `no_book`: `has_both_books is False`;
+    - `spread_missing`: `spread_pct is None` ou não finito;
+    - `tier_wide_spread`: `spread_pct > 20` conhecido (nome distinto do
+      `wide_spread` gravado na §6.9, que usa 10%);
+    - `tier_unavailable`: falta insumo para avaliar B (`trades_5d is None`, ou
+      `spread_pct` ausente **com** book dos dois lados). A borda publica o campo
+      como `null` com esta flag; um `no_book` observado **não** é ausência — é C
+      com `no_book` (e `spread_missing`, quando o spread não é calculável).
+
+    Uso típico na leitura (fora deste módulo, feito pelo dono do `QueryService`)::
+
+        tier, flags = liquidity_tier(
+            is_liquid=row.is_liquid,
+            trades_5d=flow.trades_5d,
+            has_both_books=bid is not None and ask is not None,
+            spread_pct=spread_pct,
+        )
+    """
+    if is_liquid:
+        return (TIER_A, [])
+
+    flags: list[str] = []
+    if trades_5d is None:
+        flags.append(FLAG_TRADES_UNAVAILABLE)
+    elif trades_5d < TIER_B_TRADES_MIN:
+        flags.append(FLAG_THIN_TRADES)
+
+    if not has_both_books:
+        flags.append(FLAG_NO_BOOK)
+
+    spread_unknown = spread_pct is None or not math.isfinite(spread_pct)
+    if spread_unknown:
+        flags.append(FLAG_SPREAD_MISSING)
+    elif spread_pct > TIER_B_SPREAD_MAX_PCT:
+        flags.append(FLAG_WIDE_SPREAD)
+
+    # Só é "sem dado" o que não pôde ser observado. `no_book` é observação:
+    # bid/ask zero é ausência de oferta, não ausência de informação.
+    if trades_5d is None or (spread_unknown and has_both_books):
+        flags.append(FLAG_TIER_UNAVAILABLE)
+
+    if not flags:
+        return (TIER_B, [])
+    return (TIER_C, flags)

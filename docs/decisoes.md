@@ -1436,3 +1436,37 @@ Em qualquer outro caso: adote o default, registre, siga.
 - **Consequência:** a linha F19.14 fecha com Funil, Filtros e o bloco na Hoje; `F18.9` continua aberta e **não** foi marcada.
 - **Proibido:** apresentar `matches` como taxa de acerto, nota ou recomendação; criar rota Manhã sem decisão do dono; gravar `POST /api/filters` sem token quando `APP_TOKEN` existe.
 - **Revisar em:** quando a F18.9 for construída (mover o bloco) e se o `brief` ganhar `sections=` (aí o bloco pode voltar a ler `brief.filters`).
+
+## ADR-113 — um só "movimento implícito do resultado": `earnings_implied` repassa a fórmula do `event_moves`
+
+- **Data:** 2026-12-04 · **Status:** decidida pelo dono (auditoria de fórmulas, achado 1) · **Custo de reverter:** barato
+- **Contexto:** a auditoria de 04/12 (`data/out/audit-formulas-2026-12-04/veredito.md`) mediu dois números para o mesmo resultado na mesma resposta do `context`: `vol.earnings_implied` (F15, `derive/vol_context.py`, `(σ2²−σ1²)·t2` com escala absoluta √(2/π)) e `event_moves` (F17, ADR-095 revista, 1 desvio). PETR4 04/03/2027: **6,09% × 10,24%**; em 15 de 49 papéis um lado é `null` e o outro tem número. A revisão da ADR-095 já tinha declarado a fórmula da F15 defeituosa.
+- **Decisão do dono:** **unificar**. `earnings_implied` passa a repassar a conta do `event_moves` (ADR-095 revista, 1 desvio, mesmas flags de ausência). Uma fórmula, um helper; o campo da F15 continua existindo para não quebrar consumidor, mas o número é o mesmo do `event_moves` para o mesmo evento.
+- **Consequência:** muda número exibido no `context` (F15); não toca `metrics_*` nem `model_version`. Contrato `docs/contratos/f15.md` e glossário atualizados.
+- **Proibido:** duas fórmulas para o mesmo movimento implícito; preencher um lado com o outro quando a fórmula diz `null`.
+- **Revisar em:** se o dono decidir remover o campo da F15.
+
+## ADR-114 — IV ATM por vencimento é a de `derive/atm.py`; a série de |Δ|≈0,5 deixa de ser "ATM"
+
+- **Data:** 2026-12-04 · **Status:** decidida pelo dono (auditoria de fórmulas, achados 2 e 6) · **Custo de reverter:** médio
+- **Contexto:** o `term` da API publicava como "IV ATM" a IV da série de |Δ| mais próximo de 0,5 (`query/service._atm_row`), não a ATM interpolada em ln(K/F) que gera `iv_atm_30d` (`derive/atm.py`). Em 03/12: mediana 0,73 pt, P90 4,58, até 27 pts (CSAN3 19/03/2027 54,88 × 27,75); no `iv_atm_30cd` até 15 pts (GGBR4 51,56 × 36,54). `iv_atm_30cd`, `event_moves`, `earnings_implied` e `p_breakeven_rn` liam essa IV; e em 98 de 214 vencimentos o `exp_move_1s` vinha de outro strike.
+- **Decisão do dono:** a IV ATM por vencimento publicada e consumida na leitura é a **de `derive/atm.py`** (a mesma regra do pipeline). `iv_atm_30cd`, `event_moves`, `earnings_implied` e `p_breakeven_rn` passam a lê-la. O `atm_ticker`/`atm_side` continuam como identificação da série de referência quando existirem, sem ser chamados de "a IV ATM".
+- **Consequência:** muda número exibido no termo, no contexto e na probabilidade de breakeven; calculado na leitura, sem gravar em `metrics_*` e sem subir `model_version`. Glossário deixa de dizer "~1 ponto de prazo".
+- **Proibido:** duas IVs ATM diferentes para o mesmo vencimento na mesma resposta; recalcular ATM com outra regra.
+- **Revisar em:** se a IV ATM por vencimento passar a ser gravada em `metrics_term` (aí com `model_version` e backfill).
+
+## ADR-115 — cenários com horizonte rolam o forward com o prazo
+
+- **Data:** 2026-12-04 · **Status:** decidida pelo dono (auditoria de fórmulas, achado 3); altera `docs/contratos/onda-j.md` §3.6 · **Custo de reverter:** barato
+- **Contexto:** os cenários de 7/15 dias faziam `F' = F·s'/S` (forward do prazo inteiro) e descontavam com o DF do prazo restante: todo cenário com horizonte saía deslocado pelo carry não decorrido. PETR4 19/11, spot parado, sem choque: coberta 15d **78,14 → 95,85**; até R$ 44,88 por estrutura de 100 ações. O horizonte 0 estava certo.
+- **Decisão do dono:** **rolar o forward**: `F' = s'·e^{(r−q)T'}`, com o carry `(r−q)` tirado do próprio vencimento (`ln(F/S)/T`, coerente com F, S e DF gravados) e `T'` o prazo restante após o horizonte. Horizonte 0 continua idêntico.
+- **Consequência:** muda número de cenário com horizonte > 0; `(S,0,0)` continua 0; payoff, breakeven e extremos não mudam.
+- **Proibido:** reintroduzir o forward do prazo inteiro em cenário com horizonte.
+
+## ADR-116 — sensibilidade da IV ao forward com `DF·|Δ|`; `pnl_pct` da carteira em %
+
+- **Data:** 2026-12-04 · **Status:** decidida pelo dono (auditoria de fórmulas, achados 5 e 7) · **Custo de reverter:** barato
+- **Contexto:** (5) `iv_fwd_sensitivity_pts` usava o Δ de spot `N(d1)` depois que a ADR-070 tirou o `DF` do delta; a derivada do preço em relação ao **forward** é `DF·N(d1)`, então a sensibilidade saía 1/DF maior (até +29%; 24 de 8.213 séries de 03/12 trocavam a flag `iv_forward_sensitive`). (7) `pnl_pct` da carteira era fração (0,05 = 5%) num campo `_pct`, enquanto o histórico de filtro publica `pnl_pct` em %.
+- **Decisão do dono:** (5) sensibilidade com `DF·|Δ|`; (7) `pnl_pct` passa a ser **em %**, e o valor antigo em fração continua disponível com nome explícito (`pnl_frac`) para o PWA migrar.
+- **Consequência:** muda número exibido; não toca `metrics_*` nem `model_version`. O PWA deixa de multiplicar por 100.
+- **Proibido:** campo `_pct` em fração.

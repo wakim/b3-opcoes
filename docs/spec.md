@@ -235,7 +235,7 @@ Entre vencimentos: interpolar `w` linearmente em `T`, avaliar em `T = 30/252`.
 ### 6.5 Realizada
 Yang-Zhang sobre OHLC, janelas de 20, 30 e 60 sessões, base 252. Detectar gap overnight compatível com provento e excluir da janela.
 **Desdobramento/grupamento:** o fator vem de `core.corporate_events` (§6.6), detectado pelo ajuste de strike das opções — não por heurística de retorno. **Ajustar a série do subjacente pelo fator** antes de qualquer RV. Sem isso, um desdobramento 1:3 gera três meses de RV falsa.
-*Rede de segurança:* return overnight `|r| > 40%` sem evento correspondente → flag `unexplained_gap` no `health` (não ajusta nada sozinho).
+*Rede de segurança:* return overnight `|r| > 40%` sem evento correspondente → flag `unexplained_gap` no `health` (não ajusta nada sozinho). **Duas regras com o mesmo nome (auditoria de 04/12/2026):** (a) *health* — `realized.DEFAULT_GAP_THRESHOLD = 0,40` em `ln(O/C₋₁)`, mercado `010` sem ajuste, piso de fechamento anterior ≥ R$ 1,00, exige barra na sessão anterior do lake e é explicada por qualquer linha de `strike_events` na data; (b) *metrics_stock* — `adjust.GAP_LIMIT = ln 1,5 ≈ 0,4055` na série ajustada, explicada por escala ou provento declarado (§15.2), sem piso, e anula os campos da janela (§15.5, exceto gap de mercado ≥ 5 papéis). Os conjuntos diferem: no raw do lake, 1.224 overnights > 0,40, 1.150 > ln 1,5 e **74** entre os dois limiares (17 com fechamento anterior ≥ R$ 1). A flag não é renomeada (contrato); unificar limiar ou conjunto de eventos é decisão do dono, não correção de redação.
 
 ### 6.6 Provento implícito no strike
 A classificação **não** pode usar um limiar de razão. Medido no COTAHIST 2026: provento grande sobre strike baixo dá razão de até 0,51 numa série (desconto constante em R$ sobre strike pequeno), e eventos de provento chegam a razão mediana 0,90 — a mesma faixa de uma bonificação de 10% (0,909).
@@ -267,9 +267,9 @@ Mínimo de 5 strikes entre 20Δ e 80Δ; abaixo disso `null` + `sparse_chain`.
 
 ### 6.9 Liquidez e classes de sinal
 
-**Série líquida:** `trades ≥ 5` em 5 sessões **e** `spread_pct ≤ 10` **e** `bid > 0` (e `ask > 0`).
+**Série líquida:** `trades ≥ 5` em 5 sessões **e** `spread_pct ≤ 10` **e** `bid > 0` (e `ask > 0`). O escritor (`metrics/series.py`) exige ainda **negócio na própria sessão** (`trades > 0`); como `metrics_series` só tem linha em dia com negócio, a condição é redundante e o efeito medido é 0 série (02/12/2026), mas é uma divergência de redação entre código e spec, registrada na auditoria de 04/12/2026 (V5). `is_liquid` é sempre o valor **gravado**; nenhuma leitura o recalcula.
 **Papel no funil:** volume financeiro médio 20d `≥ R$ 5 M`.
-`days_to_liquidate = oi / média de quantidade (ações) 20d` (10 primeiros dias úteis) — o OI vem em ações do ativo-objeto, não em reais (ADR-020).
+`days_to_liquidate = oi / média de quantidade (ações) 20d` (média de **20 sessões**, janela do código) — o OI vem em ações do ativo-objeto, não em reais (ADR-020).
 
 Classes de sinal — **fora do produto** (ADR-023/024: o portão F1b não passou). Até o modelo 9 eram gravadas em `metrics_underlying.signal_class`; a **F18.6 (modelo 10) parou de calculá-las** e a coluna sai nula em toda linha nova (o histórico ≤ 9 continua legível). Nenhuma tela, rota, tool ou relatório as exibe ou filtra; `b3o backtest` conta linhas sem classe como descarte explícito. Reintroduzir exige novo ADR e novo portão pré-registrado fora da amostra:
 

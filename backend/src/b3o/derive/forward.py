@@ -13,7 +13,9 @@ Regras do contrato (Onda D §1) e o que cada uma protege
   1.508.144 linhas `E`, zero `A`); calls existem nos dois estilos. Então:
   - par **E/E** (call E + put E) é exato em qualquer strike;
   - **call americana** só entra **OTM** (`K > F₀`, onde o prêmio de exercício
-    antecipado é desprezível) **e** sem ex-dividendo no prazo (`call_ex_div=False`);
+    antecipado é desprezível) **e** sem ex-dividendo no prazo (`call_ex_div=False`; desde a ADR-070 o pipeline
+    não usa mais esse filtro — o campo fica sempre `False` e a call americana ITM é
+    tratada pela flag `american_call_itm`, não por provento futuro);
   - **put 'A'** (não existe no dado de 2026, mas se aparecer) exclui o par;
   - estilo `None` (desconhecido) exclui o par em `style_strict=True` — `None`
     significa "não sei", e "não sei" não entra em conta de preço.

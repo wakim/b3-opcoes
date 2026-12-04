@@ -11,8 +11,10 @@ Duas leituras diretas do smile do 30d, sem modelo:
   o campo leva a unidade no nome (contrato §5.6).
 - `implied_div_yield = r − ln(F/S)/T`, em **% a.a.** — o carry entre spot e
   forward: o que sobra do `ln(F/S)/T` depois do juro é o dividendo (ou o custo de
-  empréstimo) implícito no forward da paridade (spec §6.2/§6.10). Mesma unidade do
-  `rate_annual` (% a.a.), então a subtração é direta — não se divide `r` por 100.
+  empréstimo) implícito no forward da paridade (spec §6.2/§6.10). `r_pct` é a taxa
+  **contínua** anual implícita no DF (`−ln DF·252/du·100`, a de `metrics/underlying.py`),
+  **não** o `rate_annual` da curva DI, que é **efetiva** base 252 (ADR-065): a conta
+  é `ln(F/S)/T`, que só combina com taxa contínua. Não se divide `r` por 100.
 
 Guardas (falha explícita, nunca zero silencioso): preço ≤ 0 ou `t <= 0` → `None`.
 Spot/forward em qualquer unidade **desde que os dois iguais** (o `ln(F/S)` é

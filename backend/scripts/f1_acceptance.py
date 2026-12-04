@@ -129,22 +129,30 @@ for maturity, by_strike in sorted(pairs.items())[:4]:
 
 # ------------------------------------------- 4. sensibilidade a r ± 100 bp
 def df_at(du: int, shift: float) -> float:
-    nodes = [(d, r_ + shift) for d, r_ in curve]
-    sorted_nodes = sorted(nodes)
-    if du <= sorted_nodes[0][0]:
-        log_df = -(sorted_nodes[0][1] / 100.0) * (du / 252.0)
+    """DF na convenção da ADR-065: taxa DI **efetiva** base 252, `(1+r)^(−du/252)`.
+
+    Interpola no log-DF entre nós (como `derive/conventions.py`); abaixo do 1º nó usa o
+    DF do nó e acima do último nó o DF do último nó (script de aceitação, sem extrapolar).
+    """
+    nodes = sorted((d, r_ + shift) for d, r_ in curve)
+
+    def node_log_df(d: int, r_pct: float) -> float:
+        return -math.log1p(r_pct / 100.0) * (d / 252.0)
+
+    if du <= nodes[0][0]:
+        log_df = -math.log1p(nodes[0][1] / 100.0) * (du / 252.0)
     else:
         position = 0
-        for i, (d, _r) in enumerate(sorted_nodes):
+        for i, (d, _r) in enumerate(nodes):
             if d <= du:
                 position = i
-        if position == len(sorted_nodes) - 1:
-            log_df = -(sorted_nodes[position][1] / 100.0) * (du / 252.0)
+        if position == len(nodes) - 1:
+            log_df = -math.log1p(nodes[position][1] / 100.0) * (du / 252.0)
         else:
-            d0, r0 = sorted_nodes[position]
-            d1, r1 = sorted_nodes[position + 1]
+            d0, r0 = nodes[position]
+            d1, r1 = nodes[position + 1]
             w = (du - d0) / (d1 - d0)
-            log_df = -(((r0 / 100) * (d0 / 252)) * (1 - w) + ((r1 / 100) * (d1 / 252)) * w)
+            log_df = node_log_df(d0, r0) * (1 - w) + node_log_df(d1, r1) * w
     return math.exp(log_df)
 
 

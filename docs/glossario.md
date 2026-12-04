@@ -64,7 +64,7 @@ O gráfico "Fechamento do papel" mostra esse número pregão a pregão. Desdobra
 
 ## Expected move
 
-**O que é** — quanto o mercado espera que a ação ande até o vencimento, em %. Sai direto do preço da trava ATM (call + put no mesmo strike), sem modelo.
+**O que é** — quanto o mercado espera que a ação ande até o vencimento, em %. Sai direto do preço do straddle ATM (call + put no mesmo strike), sem modelo.
 
 **Erro comum** — ler como previsão. É uma **estimativa de dispersão**, não de direção, e o mercado erra com frequência — inclusive porque o número embute prêmio de risco.
 
@@ -164,7 +164,7 @@ O gráfico "Fechamento do papel" mostra esse número pregão a pregão. Desdobra
 
 **O que é** — o prêmio de risco de volatilidade: `IV − RV`. Quanto o mercado cobra acima do que o papel costuma entregar.
 
-**Erro comum** — comparar IV de 30 dias com RV de 20 ou de 5. Tenores diferentes produzem VRP fabricado. **O tenor tem que ser casado.**
+**Erro comum** — comparar IV de 30 dias com RV de 20 ou de 5 **e chamar o resultado de VRP**. Tenores diferentes produzem VRP fabricado. O `vrp` gravado é `iv_atm_30d − rv30` (30 pregões, tenor casado). A conta `iv_atm_30d − rv20` existe no produto, mas com **outro nome**: `vrp_rv20_pts` (verbete próprio), publicada como leitura descritiva da janela mais curta e como chave de ordenação do `screen` (ADR-098) — não é VRP, não substitui o `vrp` e não é sinal. Nenhuma das duas contas é sinal (ADR-023).
 
 **No painel** — `VRP +6,3`: o mercado cobra 6,3 pontos de vol acima do realizado. Historicamente, prêmio positivo persistente é a norma — vender vol "funciona" na média e quebra nas caudas.
 
@@ -530,9 +530,9 @@ Os campos `_pct` são porcento (0–100, não fração), `_brl` são reais por a
 
 ## Preço ajustado e origem do ajuste
 
-**O que é** — `close_brl` é o fechamento **como o arquivo traz**; `close_adj_brl` é o fechamento da série ajustada **como se via na sessão** (provento e escala aplicados para trás). `adjust_source` diz de onde veio o ajuste: `declared` (proventos declarados pela B3), `strike_events` (o ajuste que o B2 deduziu do strike), `mixed` (os dois) ou `none`.
+**O que é** — `close_brl` é o fechamento **como o arquivo traz**; `close_adj_brl` é o fechamento da série ajustada **como se via na sessão** (provento e escala aplicados para trás, só com os eventos conhecidos até aquela sessão). **Não é uma série encadeável:** cada linha foi ajustada com os eventos até a **sua** data, então `close_adj_brl` de datas diferentes não está na mesma escala (numa sessão sem evento posterior visível é igual a `close_brl`). Para encadear histórico (RSI, retornos) use a série de barras ajustada do cálculo (`adjust_bars`), não esta coluna — reencadear `close_adj_brl` dá RSI 34,196090 contra os 34,217978 gravados (PETR4, 30/11/2026). `adjust_source` diz de onde veio o ajuste: `declared` (proventos declarados pela B3), `strike_events` (o ajuste que o B2 deduziu do strike), `mixed` (os dois) ou `none`.
 
-**Erro comum** — comparar `close_brl` de duas datas separadas por um provento e concluir que o papel caiu. O degrau é real, mas não é desempenho. Use `close_adj_brl` para comparar e `close_brl` para conferir contra o arquivo.
+**Erro comum** — comparar `close_brl` de duas datas separadas por um provento e concluir que o papel caiu. O degrau é real, mas não é desempenho. Para comparar datas separadas por provento use os retornos da série de barras ajustada (`ret_*_pct`), não a subtração de `close_adj_brl` entre linhas; `close_brl` serve para conferir contra o arquivo.
 
 **No painel** — PETR4 em 30/11/2026: `close_brl` 30,31 e `close_adj_brl` 30,31 (nenhum evento posterior visível). `adjust_source` é `mixed` quando o papel tem dividendo declarado **e** provento deduzido do strike na mesma série.
 
@@ -812,7 +812,7 @@ Os campos `_pct` são porcento (0–100, não fração), `_brl` são reais por a
 
 ## Flags de história e de janela
 
-**O que é** — `insufficient_history` (faltam barras para o campo), `warmup_short` (RSI publicado com menos de 100 barras, indicador ainda aquecendo), `window_short` (menos de 252 barras: os campos de 52 semanas usam o que houver), `flat_window` (janela sem variação: %B e largura de Bollinger não existem), `unexplained_gap` (salto de abertura acima de ln 1,5 sem evento na data; a janela que contém a barra sai `null` — **exceto** quando ≥ 5 papéis saltam no mesmo dia, que é movimento do mercado: a flag fica e o campo não é anulado).
+**O que é** — `insufficient_history` (faltam barras para o campo), `warmup_short` (RSI publicado com menos de 100 barras, indicador ainda aquecendo), `window_short` (menos de 252 barras: os campos de 52 semanas usam o que houver), `flat_window` (janela sem variação: %B e largura de Bollinger não existem), `unexplained_gap` (salto de abertura acima de ln 1,5 sem evento na data; a janela que contém a barra sai `null` — **exceto** quando ≥ 5 papéis saltam no mesmo dia, que é movimento do mercado: a flag fica e o campo não é anulado). **Atenção: o nome `unexplained_gap` existe com duas regras diferentes**, e não se renomeia (contrato): (a) a do `health` (`realized.DEFAULT_GAP_THRESHOLD`) — `|ln(abertura/fechamento anterior)| > 0,40` no mercado `010` **sem ajuste**, com piso de fechamento anterior ≥ R$ 1,00, exigindo negócio na sessão anterior do calendário do lake e descontando qualquer evento do B2 (`strike_events`) na data; (b) a da `metrics_stock` (`derive/adjust.py::GAP_LIMIT`) — `|ln(abertura/fechamento anterior)| > ln 1,5 ≈ 0,4055` na série **ajustada**, sem escala nem provento declarado, sem piso de preço, e com anulação de janela. Consequência: as duas listas não coincidem — no raw de 2026 há 1.224 overnights acima de 0,40 e 1.150 acima de ln 1,5, **74 entre os dois limiares** (17 com fechamento anterior ≥ R$ 1) — e um mesmo salto pode acender a flag num lugar e não no outro. Ao citar a flag, diga de qual das duas fala (`health` ou `metrics_stock`).
 
 **Erro comum** — tratar `null` como zero. Ausência de dado nunca vira número.
 

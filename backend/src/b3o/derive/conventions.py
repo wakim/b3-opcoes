@@ -150,8 +150,9 @@ def log_df_interp(du: int, curve: Sequence[tuple[int, float]]) -> float:
     no log-DF (equivalente a taxa forward constante por trecho), não na taxa.
 
     Regras de borda (contrato §1):
-    - **abaixo do primeiro nó**: usa o primeiro nó (a curva DI começa em `du=1`; um
-      vencimento mais curto que o primeiro nó é curto demais para extrapolar taxa);
+    - **abaixo do primeiro nó**: devolve o **log-DF do próprio nó** (não extrapola a
+      taxa). A curva DI começa em `du=1` e `du ≤ 0` é tratado antes, então não há
+      efeito prático;
     - **acima do último nó**: `ValueError` — a curva não se extrapola para frente.
       Quem precisa de `None` + flag usa `log_df_interp_or_none`.
     """

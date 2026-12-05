@@ -203,8 +203,11 @@ def schema_assertions(engine: Engine) -> None:
                 "prediction",
                 "decision",
                 "prediction_evaluation",
+                # F19.4–F19.6 (0004): filtros salvos e acertos.
+                "saved_filter",
+                "filter_hit",
             },
-            "schema temporário tem as seis tabelas do journal",
+            "schema temporário tem as oito tabelas do journal",
             ", ".join(sorted(tables)),
         )
         triggers = {
@@ -234,6 +237,10 @@ def schema_assertions(engine: Engine) -> None:
                 "prediction_no_truncate",
                 "decision_no_truncate",
                 "prediction_evaluation_no_truncate",
+                "saved_filter_no_update_delete",
+                "filter_hit_no_update_delete",
+                "saved_filter_no_truncate",
+                "filter_hit_no_truncate",
             },
             "triggers append-only de UPDATE/DELETE/TRUNCATE estão instalados",
         )

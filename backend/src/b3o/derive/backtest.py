@@ -33,13 +33,13 @@ Este módulo é puro: math/statistics/dataclasses/typing apenas. Zero I/O.
 
 from __future__ import annotations
 
-import math
 import statistics
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date
 
 from b3o.derive.signal import CLASS_ORDER, NONE, PREMIUM_CHEAP, PREMIUM_RICH
+from b3o.derive.stats import percentile_linear
 
 GATE_N_MIN = 50
 """`n ≥ 50` por classe (contrato onda-fg §2, pré-registrado)."""
@@ -299,18 +299,8 @@ def gate_verdicts(report: BacktestReport) -> dict[str, GateVerdict]:
     return verdicts
 
 
-def _percentile(ordered: Sequence[float], q: float) -> float:
-    """Percentil por interpolação linear entre ranks vizinhos (convenção `linear`).
-
-    `ordered` já está ordenado e não vazio; `q` em [0, 1]. Posição `q·(n−1)`:
-    a parte inteira escolhe o rank, a fracionária interpola até o próximo.
-    """
-    position = (len(ordered) - 1) * q
-    lower = math.floor(position)
-    upper = math.ceil(position)
-    if lower == upper:
-        return ordered[lower]
-    return ordered[lower] + (ordered[upper] - ordered[lower]) * (position - lower)
+_percentile = percentile_linear
+"""Percentil linear (`ordered` já ordenado e não vazio): `derive/stats.py`."""
 
 
 __all__ = [

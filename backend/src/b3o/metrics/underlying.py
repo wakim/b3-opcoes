@@ -29,6 +29,7 @@ from datetime import date
 
 from b3o.derive.atm import ExpiryAtm
 from b3o.derive.dist import expected_move_1s, implied_div_yield
+from b3o.derive.stats import median_sorted
 
 TARGET_T_30D = 30 / 252
 """Tenor de 30 dias úteis — o mesmo `TARGET_T_30D` do `atm.py`."""
@@ -197,11 +198,8 @@ def median_and_std(values: Sequence[float] | None) -> tuple[float | None, float 
     ordered = sorted(values)
     if not all(math.isfinite(value) for value in ordered):
         return None, None
-    middle = len(ordered) // 2
-    if len(ordered) % 2 == 1:
-        median = ordered[middle]
-    else:
-        median = 0.5 * (ordered[middle - 1] + ordered[middle])
+    median = median_sorted(ordered)
+    assert median is not None  # len ≥ 2
     mean = math.fsum(ordered) / len(ordered)
     variance = math.fsum((value - mean) ** 2 for value in ordered) / (len(ordered) - 1)
     if variance < 0.0:  # pragma: no cover - só com NaN, já barrado acima

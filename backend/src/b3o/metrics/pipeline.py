@@ -67,7 +67,7 @@ from b3o.config import Config
 from b3o.derive import calendar as b3calendar
 from b3o.derive.atm import Atm30d, ExpiryAtm, atm_by_expiry, atm_interpolate_30d
 from b3o.derive.checks import check_chain
-from b3o.derive.conventions import log_df_interp_or_none
+from b3o.derive.conventions import RATE_SOURCE_PRIORITY, log_df_interp_or_none
 from b3o.derive.corporate_events import dividend_dates, event_factor_series, scale_factors
 from b3o.derive.forward import (
     FLAG_FROM_CARRY,
@@ -216,8 +216,7 @@ _ORIGIN_FLAG_BY_METHOD: dict[str, str] = {
 }
 """Flag que a linha carrega quando o forward daquele vencimento não é cruzamento cheio."""
 
-_RATE_SOURCE_PRIORITY: dict[str, int] = {"b3_reference": 0, "selic_flat": 1}
-"""Precedência da curva por sessão: PRE da B3 manda; Selic plana é fallback (ADR-014)."""
+_RATE_SOURCE_PRIORITY = RATE_SOURCE_PRIORITY
 
 
 # --------------------------------------------------------------------------- #

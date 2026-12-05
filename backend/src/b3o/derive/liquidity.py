@@ -38,6 +38,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import date
 
+from b3o.derive.stats import spread_pct_cents
 from b3o.ingest.parse import SPOT_MARKETS, CotahistRow
 
 DAYS_WINDOW = 20
@@ -341,10 +342,10 @@ def _liquid_in_band(
     """A série está líquida **naquele dia** e dentro da banda de moneyness?"""
     if strike <= 0:
         return False  # órfã de ajuste de grade (AGENTS.md): fora de toda conta
-    if bid <= 0 or ask <= 0:
+    spread = spread_pct_cents(bid, ask)
+    if spread is None:
         return False  # one_sided não é líquida (spec §6.9)
-    mid = (bid + ask) / 2
-    if mid <= 0 or (ask - bid) / mid * 100 > SPREAD_MAX_PCT:
+    if spread > SPREAD_MAX_PCT:
         return False
 
     spot = spots.get(day)

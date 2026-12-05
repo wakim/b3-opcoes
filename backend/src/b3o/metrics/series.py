@@ -45,6 +45,7 @@ from datetime import date
 from b3o.derive.atm import SmilePoint
 from b3o.derive.greeks import Greeks, greeks_black76
 from b3o.derive.iv import implied_vol_detail
+from b3o.derive.stats import spread_pct_cents
 
 MIN_TRADES_5D = 5
 """`trades ≥ 5` em 5 sessões para a série ser líquida (spec §6.9)."""
@@ -246,14 +247,8 @@ class SeriesMetrics:
         }
 
 
-def spread_pct(best_bid: int, best_ask: int) -> float | None:
-    """Spread em % do mid; `None` quando falta um dos lados (`one_sided`)."""
-    if best_bid <= 0 or best_ask <= 0:
-        return None
-    mid = (best_bid + best_ask) / 2.0
-    if mid <= 0.0:
-        return None
-    return (best_ask - best_bid) / mid * 100.0
+spread_pct = spread_pct_cents
+"""Spread em % do mid; `None` quando falta um dos lados (`one_sided`) — `derive/stats.py`."""
 
 
 def is_liquid_series(

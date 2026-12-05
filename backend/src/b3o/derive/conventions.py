@@ -36,6 +36,16 @@ from bisect import bisect_left, bisect_right
 from collections.abc import Iterable, Sequence
 from datetime import date
 
+from b3o.derive.calendar import business_days as _business_days
+
+RATE_SOURCE_PRIORITY: dict[str, int] = {"b3_reference": 0, "selic_flat": 1}
+"""Precedência da curva por sessão: PRE da B3 manda; Selic plana é fallback (ADR-014).
+
+Fonte única de `metrics/pipeline.py` e `query/service.py` (auditoria E). `di1_futures`
+não está na tabela por decisão do dono pendente (achado 11): fonte fora dela cai em
+`len(tabela)`.
+"""
+
 SESSIONS_PER_YEAR = 252
 """Base de anualização (spec §6.0: `T` em dias úteis ÷ 252; DI é efetiva base 252)."""
 
@@ -116,9 +126,7 @@ class TradingCalendar:
         `0`. Com as duas pontas no calendário o resultado é a diferença de índices.
         `end < start` levanta `ValueError` — tempo negativo é erro de chamada, não dado.
         """
-        if end < start:
-            raise ValueError(f"business_days com end < start: {start} -> {end}")
-        return bisect_right(self._sessions, end) - bisect_right(self._sessions, start)
+        return _business_days(self._sessions, start, end)
 
 
 def business_days_between(cal: TradingCalendar, start: date, end: date) -> int:

@@ -36,7 +36,6 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
-import math
 from bisect import bisect_left, bisect_right
 from collections import Counter
 from collections.abc import Mapping, Sequence
@@ -58,6 +57,7 @@ from b3o.derive.filters import (
 from b3o.derive.filters import (
     matches as filter_matches,
 )
+from b3o.derive.stats import percentile_linear as stats_percentile_linear
 from b3o.derive.strategy import (
     LegPath,
     LegPoint,
@@ -147,14 +147,7 @@ def percentile_linear(values: Sequence[float], q: float) -> float | None:
         return None
     if not 0.0 <= q <= 1.0:
         raise ValueError(f"quantil inválido: {q!r}")
-    ordered = sorted(values)
-    position = (len(ordered) - 1) * q
-    low = math.floor(position)
-    high = math.ceil(position)
-    if low == high:
-        return float(ordered[low])
-    fraction = position - low
-    return float(ordered[low] + (ordered[high] - ordered[low]) * fraction)
+    return float(stats_percentile_linear(values, q))
 
 
 def distribution(values: Sequence[float]) -> dict[str, float | int | None]:

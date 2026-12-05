@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import date
 from typing import TYPE_CHECKING
 
-from b3o.derive.structure import LegRow, PayoffPoint, StructureLeg, evaluate
+from b3o.derive.structure import LegRow, PayoffPoint, StructureLeg, _sign, evaluate
 
 if TYPE_CHECKING:
     from b3o.journal import PositionLegRecord
@@ -334,10 +334,6 @@ def _terminal_value(leg: _Leg, spot_brl: float) -> float:
     if leg.type == "call":
         return max(spot_brl - leg.strike_brl, 0.0)
     return max(leg.strike_brl - spot_brl, 0.0)
-
-
-def _sign(side: str) -> float:
-    return 1.0 if side == "long" else -1.0
 
 
 def _mark_number(mark: object, name: str) -> float | None:

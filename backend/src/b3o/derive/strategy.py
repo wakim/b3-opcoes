@@ -81,6 +81,8 @@ from dataclasses import dataclass
 from datetime import date
 
 from b3o.derive.conventions import SESSIONS_PER_YEAR
+from b3o.derive.stats import percentile_linear
+from b3o.derive.structure import _sign, _terminal_value
 
 strategy_version = 1
 """Versão da matemática on-demand (nunca entra no `model_version` — nada é gravado)."""
@@ -1121,19 +1123,8 @@ BASELINES = {
 # --------------------------------------------------------------------------- #
 
 
-def _sign(side: str) -> float:
-    """`+1` em long, `−1` em short (única fonte do sinal da perna)."""
-    return 1.0 if side == "long" else -1.0
-
-
-def _terminal_value(leg: LegSpec, spot_brl: float) -> float:
-    """Valor terminal por ação em `spot_brl` (contrato §3.1 do `structure_eval`)."""
-    if leg.kind == "stock":
-        return spot_brl
-    strike = leg.strike_brl or 0.0
-    if leg.option_side == "C":
-        return max(spot_brl - strike, 0.0)
-    return max(strike - spot_brl, 0.0)
+# `_sign` e `_terminal_value` vêm de `derive/structure.py` (fonte única, auditoria E);
+# `LegSpec` tem os mesmos campos (`kind`, `option_side`, `strike_brl`) lidos por eles.
 
 
 def _default_label(spec: PositionSpec) -> str:
@@ -1285,20 +1276,8 @@ def _quote_leg(quote: StrikeQuote, maturity: date, side: str, qty: int) -> LegSp
     )
 
 
-def _percentile(values: Sequence[float], q: float) -> float:
-    """Percentil com interpolação **linear** (a convenção default do numpy)."""
-    ordered = sorted(values)
-    if not ordered:  # pragma: no cover — chamado só com n ≥ 2
-        raise ValueError("percentil de lista vazia")
-    if not 0.0 <= q <= 1.0:
-        raise ValueError(f"quantil inválido: {q!r}")
-    position = (len(ordered) - 1) * q
-    low = math.floor(position)
-    high = math.ceil(position)
-    if low == high:
-        return ordered[low]
-    fraction = position - low
-    return ordered[low] + (ordered[high] - ordered[low]) * fraction
+_percentile = percentile_linear
+"""Percentil linear: `derive/stats.py` (fonte única, auditoria E)."""
 
 
 __all__ = [

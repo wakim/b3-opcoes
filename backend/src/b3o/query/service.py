@@ -53,7 +53,11 @@ import yaml
 from b3o.config import load_cost_config
 from b3o.derive.adjust import CashEvent, ScaleEvent, adjust_bars
 from b3o.derive.calendar import business_days, trading_sessions
-from b3o.derive.conventions import SESSIONS_PER_YEAR, log_df_interp_or_none
+from b3o.derive.conventions import (
+    RATE_SOURCE_PRIORITY,
+    SESSIONS_PER_YEAR,
+    log_df_interp_or_none,
+)
 from b3o.derive.corporate_events import dividend_dates, event_factor_series, scale_factors
 from b3o.derive.cost import CostBreakdown, CostConfig, CostInput, round_trip_cost
 from b3o.derive.dist import implied_div_pv
@@ -107,6 +111,7 @@ from b3o.derive.relative import combine as combine_relative
 from b3o.derive.relative import iv_rel_bova
 from b3o.derive.sector import code_of_ticker, sector_block, sector_medians
 from b3o.derive.sensitivity import SENSITIVITY_THRESHOLD_PTS, iv_forward_sensitivity_pts
+from b3o.derive.stats import median_sorted, spread_pct_cents
 from b3o.derive.structure import PayoffPoint, StructureLeg, StructureResult, evaluate
 from b3o.derive.term_atm import SmileSeries, atm_by_maturity
 from b3o.derive.vol_context import (
@@ -3671,8 +3676,8 @@ class QueryService:
         trades_map = self.trades_bdi_on(session)
         for row in fetched:
             factor = int(row[10]) if row[10] else 1
-            bid = None if row[8] is None or int(row[8]) <= 0 else float(row[8]) / factor / 100.0
-            ask = None if row[9] is None or int(row[9]) <= 0 else float(row[9]) / factor / 100.0
+            bid = _book_price_brl(row[8], factor)
+            ask = _book_price_brl(row[9], factor)
             spread_brl = None
             spread_pct = None
             if bid is not None and ask is not None and bid > 0 and ask > 0:
@@ -4094,8 +4099,8 @@ class QueryService:
             ):
                 continue
             factor = int(row[14]) if row[14] else 1
-            bid = None if row[11] is None or int(row[11]) <= 0 else float(row[11]) / factor / 100.0
-            ask = None if row[12] is None or int(row[12]) <= 0 else float(row[12]) / factor / 100.0
+            bid = _book_price_brl(row[11], factor)
+            ask = _book_price_brl(row[12], factor)
             close = None if row[13] is None else float(row[13]) / factor / 100.0
             # ADR-110: o spread do tier vem dos centavos crus (20% inclusive).
             spread_pct = _spread_pct_from_raw(row[11], row[12])
@@ -4748,8 +4753,8 @@ class QueryService:
         counts: dict[str, dict[str, int]] = {}
         for row in rows:
             factor = int(row[15]) if row[15] else 1
-            bid = None if row[12] is None or int(row[12]) <= 0 else float(row[12]) / factor / 100.0
-            ask = None if row[13] is None or int(row[13]) <= 0 else float(row[13]) / factor / 100.0
+            bid = _book_price_brl(row[12], factor)
+            ask = _book_price_brl(row[13], factor)
             option = FilterHistoryOption(
                 ticker=str(row[0]),
                 underlying=str(row[1]),
@@ -4811,16 +4816,8 @@ class QueryService:
             factor = int(row[6]) if row[6] else 1
             result.setdefault(row[1], {})[str(row[0])] = FilterHistorySpot(
                 close_cents=float(row[2]),
-                bid_brl=(
-                    None
-                    if row[3] is None or int(row[3]) <= 0
-                    else float(row[3]) / factor / 100.0
-                ),
-                ask_brl=(
-                    None
-                    if row[4] is None or int(row[4]) <= 0
-                    else float(row[4]) / factor / 100.0
-                ),
+                bid_brl=_book_price_brl(row[3], factor),
+                ask_brl=_book_price_brl(row[4], factor),
                 volume_brl=None if row[5] is None else float(row[5]) / 100.0,
                 quote_factor=factor,
             )
@@ -5818,14 +5815,7 @@ class QueryService:
                 if len(past) == 8:
                     break
             moves = sorted(float(entry["move_pct"]) for entry in past)  # type: ignore[arg-type]
-            middle = len(moves) // 2
-            median = (
-                None
-                if not moves
-                else moves[middle]
-                if len(moves) % 2
-                else (moves[middle - 1] + moves[middle]) / 2.0
-            )
+            median = median_sorted(moves)
             event_flags = list(block.pop("flags"))  # type: ignore[arg-type]
             if kind == "earnings":
                 event_flags.append("timing_assumed")
@@ -6521,8 +6511,8 @@ class QueryService:
             if int(row[6]) != 1:
                 continue
             factor = int(row[4]) if row[4] else 1
-            bid = None if row[1] is None or int(row[1]) <= 0 else float(row[1]) / factor / 100.0
-            ask = None if row[2] is None or int(row[2]) <= 0 else float(row[2]) / factor / 100.0
+            bid = _book_price_brl(row[1], factor)
+            ask = _book_price_brl(row[2], factor)
             volume = None if row[3] is None else float(row[3]) / 100.0
             books[str(row[0])] = _StructureBook(
                 bid_brl=bid,
@@ -8198,8 +8188,8 @@ class QueryService:
             )
             # `best_bid/ask == 0` no lake significa "sem oferta" (é o que a regra
             # §6.9 usa). Expor 0,0 sugere "oferta a zero": ausência vira `None`.
-            bid = None if row[15] is None or int(row[15]) <= 0 else float(row[15]) / factor / 100.0
-            ask = None if row[16] is None or int(row[16]) <= 0 else float(row[16]) / factor / 100.0
+            bid = _book_price_brl(row[15], factor)
+            ask = _book_price_brl(row[16], factor)
             close = None if row[17] is None else float(row[17]) / factor / 100.0
             spread_brl = None
             spread_pct = None
@@ -8282,12 +8272,8 @@ class QueryService:
             return None, None, None
         bid_raw, ask_raw, factor_raw = rows[0]
         factor = int(factor_raw) if factor_raw else 1
-        bid = (
-            None if bid_raw is None or int(bid_raw) <= 0 else float(bid_raw) / factor / 100.0
-        )
-        ask = (
-            None if ask_raw is None or int(ask_raw) <= 0 else float(ask_raw) / factor / 100.0
-        )
+        bid = _book_price_brl(bid_raw, factor)
+        ask = _book_price_brl(ask_raw, factor)
         # Mesma conta exata dos centavos crus do tier (20% inclusive).
         spread_pct = _spread_pct_from_raw(bid_raw, ask_raw)
         return bid, ask, spread_pct
@@ -10433,6 +10419,13 @@ def _partition_year(path: Path) -> int | None:
         return None
 
 
+def _book_price_brl(raw: object, factor: int) -> float | None:
+    """Preço por ação (R$) de bid/ask crus em centavos; `None`/`<= 0` (sem oferta) → `None`."""
+    if raw is None or int(raw) <= 0:  # type: ignore[call-overload]
+        return None
+    return float(raw) / factor / 100.0  # type: ignore[arg-type]
+
+
 def _float_or_none(value: object) -> float | None:
     if isinstance(value, bool) or not isinstance(value, int | float):
         return None
@@ -10457,11 +10450,7 @@ def _spread_pct_from_raw(bid_raw: object, ask_raw: object) -> float | None:
     """
     if bid_raw is None or ask_raw is None:
         return None
-    bid, ask = float(bid_raw), float(ask_raw)
-    if bid <= 0.0 or ask <= 0.0:
-        return None
-    mid = (bid + ask) / 2.0
-    return (ask - bid) / mid * 100.0 if mid > 0.0 else None
+    return spread_pct_cents(float(bid_raw), float(ask_raw))
 
 
 def _tier_from_reading(
@@ -10700,8 +10689,7 @@ class _StoredTerm:
     flags: tuple[str, ...] = ()
 
 
-_RATE_SOURCE_PRIORITY: dict[str, int] = {"b3_reference": 0, "selic_flat": 1}
-"""Mesma precedência da curva do pipeline (ADR-014): PRE da B3 antes da Selic plana."""
+_RATE_SOURCE_PRIORITY = RATE_SOURCE_PRIORITY
 
 
 def _dedup_curve(nodes: Sequence[RateNode]) -> list[tuple[int, float]]:

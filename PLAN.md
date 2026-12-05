@@ -1288,6 +1288,34 @@ nota, alvo ou chance de lucro; otimizar parâmetro de filtro olhando o resultado
 
 ---
 
+## F20 — base de evidência para testar hipótese de lucro (PROPOSTA, 05/12/2026 — aguarda dono)
+
+**Objetivo:** dar ao dono amostra, dado e método para que uma hipótese "estrutura X na condição C
+dá P&L líquido positivo" possa ser testada e, na maioria dos casos, rejeitada com confiança. Não
+reabre o sinal do F1b (ADR-023, P-L) e não cria campo preditivo.
+
+**Contrato:** `docs/contratos/f20.md`, escrito para ser executado por agente sem contexto: regras
+(§0), diagnóstico (§1), ordem (§2), frentes de dado (§3), métricas de evidência (§4), protocolo
+com validação selada (§5), resultado das sondagens (§6), 16 pacotes passo a passo com arquivos,
+assinaturas, armadilhas e aceite (§7) e decisões D1–D10 (§8).
+
+**Sondagens feitas em 05/12/2026** (`backend/scripts/f20_probe.py`,
+`data/out/f20-fontes-2026-12-05.json`):
+- S11: COTAHIST 2015–2023 passa no validador atual sem regra nova (2.228 sessões, 6,95 M linhas de
+  opção); armadilha nova: 280 linhas com OHLC fora de ordem em 2020.
+- S12/S12b: **721 das 732 sessões do lake usam Selic plana**; a curva DI x pré histórica existe no
+  arquivo TaxaSwap da B3 desde 2015 (144/144 meses; 279/279 vértices iguais ao lake em
+  2026-12-04). Erro da Selic plana: até 4,4 p.p. no prazo de 1 ano → proposta de modelo 11.
+- S13: CVM 2015–2023 com o layout atual; FCA 2015–2017 sem código de negociação (mapear pelos FCAs
+  de 2018+); 12/15 papéis líquidos com 4 resultados/ano.
+- S14: proventos em dinheiro declarados só desde 2024-05/2025-12; escala tem histórico.
+- S15: Copom 95 reuniões desde 2015 (API de atas do BCB); FOMC 2015–2020 nas páginas históricas do
+  Fed; IPCA só desde 2017 (2015–2016 sem fonte).
+
+**Próximo passo:** F20.0 — o dono responde D1–D10 (ADR-118…). Nenhum código antes disso.
+
+---
+
 ## Fontes (medidas em 26/11/2026)
 
 | Fonte | Acesso | O que entrega | Restrição |

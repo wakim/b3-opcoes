@@ -657,6 +657,37 @@ Resultado em `data/out/f18-fontes-2026-12-03.json`, script `backend/scripts/f18_
 - **`load_prepare_state` jogava fora o `stage` de `failures`/`f15_failures`** (`_error_mapping` só guardava code/message/hint; corrigido em 05/12/2026). Efeitos até então: `_shortcut_check` via `previous_failures:None`, então o caminho parcial por falha re-tentável **nunca valia** (o watch refazia o ano: 102 s × 0,7 s no mock), e a troca da entrada de uma fonte em `f15_failures` não achava a antiga. O health passa a devolver `stage` em cada falha (campo a mais; o front tipa como `unknown`).
 - **Prova do watch**: `scripts/prepare_watch_check.py` (mock, cópia do lake, ciclos no mesmo processo; só no teste o intervalo vira 0,02 s) — coleta presa atravessando atalho/parcial e caminho completo, falha e conclusão: 25 checagens, inclusive nunca 2 coletas, finalize nunca junto da reescrita nem de outro finalize.
 
+## Armadilhas das sondagens da F20 (medidas em 05/12/2026)
+
+Detalhe completo em `docs/contratos/f20.md` §6; script `backend/scripts/f20_probe.py`.
+
+- **O lake usa Selic plana em 721 das 732 sessões** (2024-01-02 a 2026-11-18); só 11 têm a curva
+  `b3_reference`. A curva DI x pré histórica existe no arquivo **TaxaSwap** da B3:
+  `https://www.b3.com.br/pesquisapregao/download?filelist=TSAAMMDD.ex_,` (a vírgula final faz parte
+  da URL). O download é um ZIP com um `.ex_` que é **executável autoextraível (`MZ`) — nunca
+  executar**: abra os bytes do `.ex_` com `zipfile` (o ZIP vem anexado) e leia `TaxaSwap.txt`
+  (latin-1, largura fixa). Curva = descrição `[26:41]` **igual** a `DIxPRE` (existe
+  `DIxPRE Aj. PRE`), dias corridos `[41:46]`, **dias úteis `[46:51]`**, sinal `[51]`, taxa
+  `[52:66]` com 7 decimais. Em 2026-12-04 bate com o lake em 279/279 vértices (≤ 0,005 p.p.).
+- **COTAHIST 2015–2023 passa no validador atual sem mudança**: trailer = linhas + 2 em todos os
+  anos (convenção de 2024), zero linha torta, zero `style_unknown`, zero put americana, zero
+  semanal, `FATCOT` sempre 1 em opção. Calls americanas eram ~72–75% (hoje ~57%).
+- **A varredura da S11 com o `app` no ar matou o `app` por memória** (exit 137; o `db` reiniciou): parar `app` e `prepare-watch` antes de ler ano inteiro do COTAHIST, e religar os dois depois.
+- **2020 tem 280 linhas com OHLC fora de ordem** (`low > open` etc.) — não investigado ainda.
+- **ISIN de opção sem linha à vista**: 2.848 linhas em 2021 (vs. 0–403 nos outros anos).
+- **FCA da CVM de 2015–2017 tem `Codigo_Negociacao` vazio em todas as linhas**: o mapa
+  ticker→CNPJ vem dos FCAs de 2018+ (o CNPJ não muda). Ticker muda de nome no tempo (`AXIA3` era
+  `ELET3`): junção entre anos é por ISIN/CNPJ, nunca por ticker.
+- **Proventos em dinheiro declarados (`corporate_actions`) não têm histórico**: `dividend`/`jcp`
+  desde 2025-12, `income` desde 2024-05; `split`/`bonus` vêm desde os anos 1990.
+- **Copom histórico**: `https://www.bcb.gov.br/api/servico/sitebcb/copom/atas?quantidade=400`
+  (`dataReferencia` = dia da decisão; 95 reuniões desde 2015, contíguas). `copomcomunicados/ultimas`
+  responde 400. **FOMC 2015–2020**: `fomchistorical{AAAA}.htm`; reunião que atravessa o mês vem
+  `Jan/Feb 31-1 Meeting`; 2020 tem 9 (2 extraordinárias). **IPCA**: o calendário do IBGE só tem
+  2017+ e ignora `de`/`ate`.
+- Um `\b` dentro de uma string Python **não raw** gerada por heredoc vira o caractere backspace
+  (`\x08`) no arquivo e a regex deixa de casar sem erro: confira com `grep -c $'\x08'`.
+
 ## Armazenamento
 
 - Parquet + DuckDB, particionado por `year`, escrita atômica (`tmp/` → `os.replace`). O lake é escrito **só** pelo `prepare`/`prepare-watch` (reconstrução de partição) — desde a F19 isso inclui `sector_map` (mapa papel→setor, refresh semanal do watch, F19.13). A camada de consulta (`QueryService`, HTTP e MCP) só executa `SELECT` sobre os Parquets: não existe caminho de escrita nela.

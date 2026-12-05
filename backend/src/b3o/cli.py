@@ -42,11 +42,13 @@ Regras que este arquivo respeita:
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import logging
 import resource
 import subprocess
+import threading
 import time
 import uuid
 from collections import Counter
@@ -82,6 +84,9 @@ from b3o.derive.screen import render_summary as render_screen_summary
 from b3o.derive.strike_events import classify_strike_events
 from b3o.fsutil import replace_file
 from b3o.ingest.bdi import BdiChapterStatus, chapter_status, probe_table_rows
+from b3o.ingest.corporate_actions import (
+    TABLE_DIR as CA_TABLE_DIR,
+)
 from b3o.ingest.corporate_actions import (
     CACollected,
     collect_corporate_actions,
@@ -122,7 +127,13 @@ from b3o.query.service import (
 from b3o.store.lake import read_cotahist_years, write_cotahist_year
 from b3o.store.state import load_ingest_state, skipped_lines_from_report, update_ingest_state
 from b3o.store.stock import metrics_stock_state, read_lending
-from b3o.timing import StageClock, TimingTransport, http_stats, source_deadline
+from b3o.timing import (
+    StageClock,
+    TimingTransport,
+    http_stats,
+    merge_http_stats,
+    source_deadline,
+)
 
 app = typer.Typer(
     help="Opções B3 — dados EOD públicos da B3, cálculo em Python, decisão no humano.",
@@ -283,6 +294,12 @@ class PrepareResult:
     failures: list[StageFailure] = field(default_factory=list)
     report_path: Path | None = None
     universe_count: int = 0
+    background: _CABackground | None = None
+    """Coleta de proventos que ainda pode estar rodando (`wait()` no `prepare` avulso)."""
+    started: float = 0.0
+    """`perf_counter` do início do ciclo (o fim do processo se mede a partir dele)."""
+    ready_seconds: float | None = None
+    """Duração até "dado pronto": métricas, stock, filtros, diário e sidecar gravados."""
 
 
 def run_prepare(
@@ -302,12 +319,20 @@ def run_prepare(
     Concorrência (medição de 05/12/2026, `data/out/prepare-perf-2026-12-05.md`):
     as fontes de rede independentes rodam em `_Job` (pool de threads) enquanto a
     thread principal reescreve o COTAHIST e deriva legs/eventos. Earnings (só o
-    download), proventos (só a rede) e setor começam logo depois do COTAHIST 304/200;
+    download) e setor começam logo depois do COTAHIST 304/200;
     rates, OI, negócios, agenda, PTAX e aluguel começam depois do calendário. A parte
     de cada fonte que lê o lake (montar o calendário de resultados, resolver ISIN dos
     proventos) roda na thread principal depois da reescrita. Liquidez → métricas →
     OI tardio → stock → filtros → diário continuam em série, e as linhas do resumo
     saem na mesma ordem de antes (a principal junta cada `_Job` na ordem antiga).
+
+    Proventos (`_CABackground`) ficam FORA do caminho crítico: a coleta (258
+    emissores × 1 s) roda em thread e client próprios e termina sozinha — o finalize
+    (ISIN/`ex_date` pelo lake + merge) espera a reescrita do `raw_cotahist` deste
+    ciclo e grava o resultado no `prepare_state` sob `_STATE_LOCK`. A principal
+    nunca espera por ela; métricas/stock usam a tabela `corporate_actions` já
+    gravada (coleta anterior). O `prepare` avulso espera no fim (`background.wait()`),
+    o watch não.
     """
     started = time.perf_counter()
     stamp = now or _now()
@@ -337,6 +362,10 @@ def run_prepare(
 
     client = client_factory()
     clock = StageClock()
+    raw_ready = threading.Event()
+    ca_bg: _CABackground | None = None
+    ca_note: str | None = None
+    ca_stage_index: int | None = None
     pool = ThreadPoolExecutor(max_workers=NETWORK_WORKERS, thread_name_prefix="prepare-net")
     jobs: list[_Job] = []
 
@@ -400,25 +429,30 @@ def run_prepare(
         previous_state = load_prepare_state(data_dir)
         ca_universe = list(previous_state.universe)
         last_ca = (previous_state.corporate_actions or {}).get("collected_on")
-        ca_skip = not ca_universe or last_ca == stamp.date().isoformat()
         early: dict[str, _Job] = {}
 
         def start_early() -> None:
+            nonlocal ca_bg, ca_note
             early["earnings"] = submit(
                 "earnings", lambda: _fetch_earnings(data_dir, reference_year, client)
             )
-            # 7b. Proventos declarados (F15.3): no máximo 1× por dia de parede; falha
-            #     vai para `f15_failures` (contrato §9.1/§9.2). Universo do
-            #     `prepare_state` anterior (§3/§9.1): o deste ciclo só sai da liquidez.
-            if not ca_skip:
-                early["corporate_actions"] = submit(
-                    "corporate_actions",
-                    lambda: _collect_corporate_actions(ca_universe, client),
+            # 7b. Proventos declarados (F15.3): no máximo 1× por dia de parede e
+            #     nunca duas coletas ao mesmo tempo; falha vai para `f15_failures`
+            #     (contrato §9.1/§9.2). Universo do `prepare_state` anterior
+            #     (§3/§9.1): o deste ciclo só sai da liquidez.
+            if not ca_universe:
+                ca_note = "no_universe"
+            elif last_ca == stamp.date().isoformat():
+                ca_note = "collected_today"
+            else:
+                ca_bg, ca_note = _CABackground.start(
+                    data_dir, ca_universe, client_factory, stamp, raw_ready
                 )
             early["sector"] = submit("sector", lambda: _refresh_sector(config, client, stamp))
 
         if fetch.status == "error":
             start_early()
+            raw_ready.set()  # sem reescrita: o finalize lê o lake como está
             failures.append(StageFailure("cotahist", fetch.error))
             lines.append(
                 f"cotahist   FALHOU ({fetch.error.code}): {fetch.error.message}"
@@ -451,11 +485,15 @@ def run_prepare(
             start_early()
             counts_by_market = dict(validation.counts_by_market)
             by_date: Counter[date] = Counter()
-            stats = write_cotahist_year(
-                _count_dates(iter_cotahist(fetch.path), by_date),
-                reference_year,
-                data_dir,
-            )
+            # `_RAW_LOCK`: o finalize de uma coleta do ciclo anterior (watch) não lê
+            # o `raw_cotahist` no meio desta reescrita.
+            with _RAW_LOCK:
+                stats = write_cotahist_year(
+                    _count_dates(iter_cotahist(fetch.path), by_date),
+                    reference_year,
+                    data_dir,
+                )
+            raw_ready.set()
             counts_by_date = dict(by_date)
             clock.mark("cotahist_write")
             lines.append(_cotahist_line(fetch, validation, stats, counts_by_market))
@@ -472,7 +510,9 @@ def run_prepare(
                 f"lake       vazio para {reference_year}: sem COTAHIST utilizável não há o "
                 "que derivar (exit 1)"
             )
-            return PrepareResult(exit_code=1, lines=lines, failures=failures)
+            return PrepareResult(
+                exit_code=1, lines=lines, failures=failures, background=ca_bg, started=started
+            )
         last_session = sessions[-1]
 
         # O retrato do estado é do LAKE INTEIRO, não do ano preparado (§4.4): a
@@ -564,36 +604,21 @@ def run_prepare(
             lines.append(_earnings_line(earnings_summary or {}))
         clock.job(early["earnings"], ok=earnings_error is None)
 
-        # 7b. Proventos: a rede já rodou; aqui resolve ISIN/ex_date pelo lake e grava.
+        # 7b. Proventos: fora do caminho crítico (`_CABackground`). A principal não
+        #     espera; o resultado (`collected_on`, contagens, falha) chega ao
+        #     `prepare_state` quando a coleta termina. A entrada de `stages` é
+        #     completada na gravação do sidecar (running/ok/failed).
         if ca_universe:
-            ca_job = early.get("corporate_actions")
-            if ca_job is None:
-                corporate_actions_summary = previous_state.corporate_actions
-                lines.append("proventos  já coletados hoje (1× por dia de parede)")
-                clock.add("corporate_actions", 0.0, ok=None)
+            if ca_bg is None:
+                lines.append(_CA_SKIP_LINES.get(ca_note or "", f"proventos  pulado ({ca_note})"))
+                clock.add("corporate_actions", 0.0, ok=None, note=ca_note)
             else:
-                corporate_actions_summary, ca_error = _stage(
-                    "corporate_actions",
-                    lambda: _load_corporate_actions(
-                        data_dir, ca_universe, client, stamp, collected=ca_job.result()
-                    ),
+                lines.append(
+                    "proventos  coleta em segundo plano (o resultado entra no "
+                    "prepare_state quando terminar)"
                 )
-                if ca_error is not None:
-                    f15_failures.append(ca_error)
-                    lines.append(f"proventos  FALHOU: {ca_error.error.message}")
-                else:
-                    summary = corporate_actions_summary or {}
-                    lines.append(
-                        f"proventos  {summary.get('rows', 0)} evento(s) declarado(s) · "
-                        f"{summary.get('isin_unmapped', 0)} ISIN sem par · "
-                        f"{len(summary.get('unknown_labels') or {})} rótulo(s) novo(s)"
-                        + (
-                            f" · {summary.get('skipped_issuers')} emissor(es) não tentados"
-                            if summary.get("skipped_issuers")
-                            else ""
-                        )
-                    )
-                clock.job(ca_job, ok=ca_error is None)
+                ca_stage_index = len(clock.stages)
+                clock.add("corporate_actions", 0.0, ok=None)
 
         # 8. OI: última janela do lake que cabe na janela de 20 sessões da fonte.
         oi_map, oi_summary, oi_error = _job_result(
@@ -727,43 +752,63 @@ def run_prepare(
 
         rss_mib = _rss_peak_mib()
         duration = time.perf_counter() - started
-        previous_state = load_prepare_state(data_dir)
-        # preparar um ano fechado não pode apagar o retrato do ano mais novo
-        counts_by_market_sidecar = dict(previous_state.counts_by_market)
-        if counts_by_market:
-            counts_by_market_sidecar[str(reference_year)] = counts_by_market
-        universe_sidecar = tuple(universe)
-        universe_session_sidecar = lake_last
-        if reference_year < lake_last.year and previous_state.universe:
-            universe_sidecar = previous_state.universe
-            universe_session_sidecar = previous_state.universe_session
-        prepare_state = PrepareState(
-            counts_by_market=counts_by_market_sidecar,
-            universe=universe_sidecar,
-            universe_session=universe_session_sidecar,
-            last_error=failures[-1].error.to_dict() if failures else None,
-            failures=tuple(failure.to_dict() for failure in failures),
-            f15_failures=tuple(failure.to_dict() for failure in f15_failures),
-            rss_peak_mib=rss_mib,
-            rates=rates_summary,
-            open_interest=oi_summary,
-            oi_late=oi_late_summary,
-            oi_date=max(oi_map) if oi_map else None,
-            earnings=earnings_summary,
-            corporate_actions=corporate_actions_summary,
-            fx=fx_summary,
-            lending=lending_summary,
-            liquidity=liquidity_summary,
-            cotahist=_cotahist_summary(fetch, validation, reference_year),
-            duration_seconds=round(duration, 1),
-            stages=tuple(clock.stages),
-            http=http_stats(client),
-            shortcut_miss=shortcut_miss,
-        )
-        try:
-            save_prepare_state(data_dir, prepare_state)
-        except OSError as exc:  # diagnóstico não derruba o prepare
-            lines.append(f"sidecar    não gravado ({exc}); o health fica sem contagens")
+        # `_STATE_LOCK` do load ao save: a coleta de proventos (deste ciclo ou de um
+        # anterior, no watch) grava o resultado dela no mesmo arquivo. Os campos de
+        # proventos vêm do disco — quem os mantém é a coleta, não o ciclo.
+        with _STATE_LOCK:
+            previous_state = load_prepare_state(data_dir)
+            # preparar um ano fechado não pode apagar o retrato do ano mais novo
+            counts_by_market_sidecar = dict(previous_state.counts_by_market)
+            if counts_by_market:
+                counts_by_market_sidecar[str(reference_year)] = counts_by_market
+            universe_sidecar = tuple(universe)
+            universe_session_sidecar = lake_last
+            if reference_year < lake_last.year and previous_state.universe:
+                universe_sidecar = previous_state.universe
+                universe_session_sidecar = previous_state.universe_session
+            if ca_universe:
+                corporate_actions_summary = previous_state.corporate_actions
+            stages = list(clock.stages)
+            http = http_stats(client)
+            if ca_bg is not None and ca_stage_index is not None:
+                ca_entry, ca_http = ca_bg.snapshot()
+                stages[ca_stage_index] = ca_entry
+                http = merge_http_stats(http, ca_http)
+            ca_f15 = [
+                dict(item)
+                for item in previous_state.f15_failures
+                if item.get("stage") == "corporate_actions" and ca_universe
+            ]
+            prepare_state = PrepareState(
+                counts_by_market=counts_by_market_sidecar,
+                universe=universe_sidecar,
+                universe_session=universe_session_sidecar,
+                last_error=failures[-1].error.to_dict() if failures else None,
+                failures=tuple(failure.to_dict() for failure in failures),
+                f15_failures=(
+                    *ca_f15,
+                    *(failure.to_dict() for failure in f15_failures),
+                ),
+                rss_peak_mib=rss_mib,
+                rates=rates_summary,
+                open_interest=oi_summary,
+                oi_late=oi_late_summary,
+                oi_date=max(oi_map) if oi_map else None,
+                earnings=earnings_summary,
+                corporate_actions=corporate_actions_summary,
+                fx=fx_summary,
+                lending=lending_summary,
+                liquidity=liquidity_summary,
+                cotahist=_cotahist_summary(fetch, validation, reference_year),
+                duration_seconds=round(duration, 1),
+                stages=tuple(stages),
+                http=http,
+                shortcut_miss=shortcut_miss,
+            )
+            try:
+                save_prepare_state(data_dir, prepare_state)
+            except OSError as exc:  # diagnóstico não derruba o prepare
+                lines.append(f"sidecar    não gravado ({exc}); o health fica sem contagens")
 
         lines.insert(
             0,
@@ -779,11 +824,17 @@ def run_prepare(
             failures=failures,
             report_path=report_path,
             universe_count=len(universe),
+            background=ca_bg,
+            started=started,
+            ready_seconds=round(duration, 1),
         )
     finally:
         # Retorno antecipado (arquivo inválido, lake vazio) não espera fonte lenta:
         # os jobs que ainda não começaram são cancelados; os em voo terminam no
-        # prazo deles antes de o client fechar.
+        # prazo deles antes de o client fechar. A coleta de proventos tem client
+        # próprio e segue; sem reescrita do raw (abortou antes) o finalize lê o
+        # lake como está — o `os.replace` da partição é atômico.
+        raw_ready.set()
         pool.shutdown(wait=True, cancel_futures=True)
         client.close()
 
@@ -861,6 +912,254 @@ class _Job:
             return self.future.result()
         finally:
             self.waited += time.perf_counter() - began
+
+
+_STATE_LOCK = threading.RLock()
+"""Serializa o ler-alterar-gravar do `prepare_state.json` NESTE processo.
+
+Escrevem nele: o fim de cada ciclo (completo/parcial), o atalho (`_record_aux_failure`,
+`_save_oi_late_state`) e a coleta de proventos ao terminar (`_CABackground`), que
+pode cair no meio do ciclo seguinte do watch. Cada um relê o arquivo sob o lock
+e só troca os próprios campos — nenhum sobrescreve o que o outro gravou."""
+
+_RAW_LOCK = threading.Lock()
+"""Reescrita do `raw_cotahist` × finalize dos proventos (que lê ISIN/sessões dele)."""
+
+_CA_LOCK = threading.Lock()
+_CA_RUNNING: _CABackground | None = None
+
+CA_LOCK_FILE = ".collect.lock"
+"""`flock` em `corporate_actions/`: uma coleta (rede + finalize) por vez entre
+processos (`prepare` avulso × `prepare-watch`). Solto quando o processo morre."""
+
+_CA_SKIP_LINES = {
+    "collected_today": "proventos  já coletados hoje (1× por dia de parede)",
+    "previous_running": (
+        "proventos  a coleta do ciclo anterior ainda roda; nenhuma nova neste ciclo"
+    ),
+    "other_process": "proventos  coleta em andamento em outro processo; nenhuma nova",
+}
+
+
+class _CABackground:
+    """Coleta de proventos fora do caminho crítico (thread e client próprios).
+
+    1. rede (`collect_corporate_actions`, 258 emissores × `sleep(1.0)`), em
+       paralelo com o resto do ciclo e, no watch, com o ciclo seguinte;
+    2. espera a reescrita do `raw_cotahist` do ciclo que a iniciou (`raw_ready`);
+    3. finalize (ISIN/`ex_date` pelo lake + merge + escrita) sob `_RAW_LOCK`;
+    4. publica no `prepare_state` sob `_STATE_LOCK`: `corporate_actions`
+       (`collected_on`, contagens — `None` em falha, como antes), a entrada
+       `corporate_actions` de `f15_failures`, a de `stages` e o `http` dela.
+
+    Uma por processo (`_CA_RUNNING`) e uma entre processos (`flock`). A thread
+    não é daemon: o interpretador espera por ela antes de sair (não se perde).
+    """
+
+    def __init__(
+        self,
+        data_dir: Path,
+        universe: list[str],
+        client: httpx.Client,
+        stamp: datetime,
+        raw_ready: threading.Event,
+        lock_handle: Any,
+    ) -> None:
+        self._data_dir = data_dir
+        self._universe = universe
+        self._client = client
+        self._stamp = stamp
+        self._raw_ready = raw_ready
+        self._lock_handle = lock_handle
+        self._began = time.perf_counter()
+        self.started_at = _now().isoformat(timespec="seconds")
+        self.summary: dict[str, object] | None = None
+        self.failure: StageFailure | None = None
+        self.entry: dict[str, object] | None = None
+        self.http: dict[str, dict[str, object]] | None = None
+        self.line = ""
+        self.published = False
+        self.done = threading.Event()
+        self._timings: dict[str, float] = {}
+        self._thread = threading.Thread(target=self._run, name="prepare-ca", daemon=False)
+
+    @classmethod
+    def start(
+        cls,
+        data_dir: Path,
+        universe: list[str],
+        client_factory: Callable[[], httpx.Client],
+        stamp: datetime,
+        raw_ready: threading.Event,
+    ) -> tuple[_CABackground | None, str | None]:
+        """Inicia a coleta, ou `(None, motivo)` quando outra ainda roda."""
+        global _CA_RUNNING
+        with _CA_LOCK:
+            if _CA_RUNNING is not None and not _CA_RUNNING.done.is_set():
+                return None, "previous_running"
+            handle = _try_ca_lock(data_dir)
+            if handle is None:
+                return None, "other_process"
+            try:
+                job = cls(data_dir, universe, client_factory(), stamp, raw_ready, handle)
+                job._thread.start()
+            except BaseException:
+                handle.close()
+                raise
+            _CA_RUNNING = job
+            return job, None
+
+    def wait(self) -> float:
+        """Espera a coleta terminar (e publicar); devolve quanto esperou."""
+        began = time.perf_counter()
+        self.done.wait()
+        return time.perf_counter() - began
+
+    def snapshot(self) -> tuple[dict[str, object], dict[str, dict[str, object]] | None]:
+        """Entrada de `stages` e `http` para o sidecar do ciclo (chame sob `_STATE_LOCK`)."""
+        with _STATE_LOCK:
+            if self.published and self.entry is not None:
+                return dict(self.entry), self.http
+            return self._entry("running"), None
+
+    def _entry(self, outcome: str) -> dict[str, object]:
+        entry: dict[str, object] = {
+            "stage": "corporate_actions",
+            "seconds": round(time.perf_counter() - self._began, 2),
+            "outcome": outcome,
+            # a principal nunca bloqueia nela antes do "dado pronto"
+            "waited": 0.0,
+            "parallel": True,
+            "background": True,
+            "started_at": self.started_at,
+        }
+        entry.update({key: round(value, 2) for key, value in self._timings.items()})
+        return entry
+
+    def _run(self) -> None:
+        log = logging.getLogger(__name__)
+        try:
+            try:
+                began = time.perf_counter()
+                with source_deadline(self._client, SOURCE_DEADLINE_S["corporate_actions"]):
+                    collected = _collect_corporate_actions(self._universe, self._client)
+                self._timings["collect_s"] = time.perf_counter() - began
+                began = time.perf_counter()
+                self._raw_ready.wait()
+                with _RAW_LOCK:
+                    self._timings["raw_wait_s"] = time.perf_counter() - began
+                    began = time.perf_counter()
+                    self.summary, self.failure = _stage(
+                        "corporate_actions",
+                        lambda: _load_corporate_actions(
+                            self._data_dir,
+                            self._universe,
+                            self._client,
+                            self._stamp,
+                            collected=collected,
+                        ),
+                    )
+                    self._timings["finalize_s"] = time.perf_counter() - began
+            except Exception as exc:  # noqa: BLE001 — thread de fundo: vira falha explícita
+                log.exception("proventos: coleta em segundo plano falhou")
+                self.summary = None
+                self.failure = StageFailure(
+                    "corporate_actions",
+                    SourceError(
+                        code="internal_error",
+                        message=f"proventos: {type(exc).__name__}: {exc}",
+                        hint="bug: veja o log do prepare; a coleta roda de novo no "
+                        "próximo caminho completo",
+                    ),
+                )
+            self.http = http_stats(self._client)
+            self.line = _ca_line(self.summary, self.failure)
+            self._publish()
+            log.info("%s (%.1fs)", self.line, time.perf_counter() - self._began)
+        finally:
+            self._client.close()
+            self._lock_handle.close()  # solta o flock
+            self.done.set()
+
+    def _publish(self) -> None:
+        entry = self._entry("failed" if self.failure is not None else "ok")
+        with _STATE_LOCK:
+            state = load_prepare_state(self._data_dir)
+            if state.cotahist is None and not state.universe:
+                logging.getLogger(__name__).warning(
+                    "proventos: prepare_state ausente/ilegível; resultado não registrado"
+                )
+            else:
+                f15 = [
+                    item for item in state.f15_failures if item.get("stage") != "corporate_actions"
+                ]
+                if self.failure is not None:
+                    f15.insert(0, self.failure.to_dict())
+                stages = list(state.stages)
+                index = next(
+                    (
+                        i
+                        for i, item in enumerate(stages)
+                        if item.get("stage") == "corporate_actions"
+                    ),
+                    None,
+                )
+                if index is None:
+                    stages.append(entry)
+                else:
+                    stages[index] = entry
+                try:
+                    save_prepare_state(
+                        self._data_dir,
+                        replace(
+                            state,
+                            corporate_actions=self.summary,
+                            f15_failures=tuple(f15),
+                            stages=tuple(stages),
+                            http=merge_http_stats(state.http, self.http),
+                        ),
+                    )
+                except OSError as exc:  # diagnóstico não derruba o serviço
+                    logging.getLogger(__name__).warning(
+                        "proventos: sidecar não gravado (%s)", exc
+                    )
+            self.entry = entry
+            self.published = True
+
+
+def _try_ca_lock(data_dir: Path) -> Any:
+    """`flock` exclusivo e não bloqueante da coleta; `None` se outro processo tem."""
+    path = Path(data_dir) / CA_TABLE_DIR / CA_LOCK_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = path.open("a")
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        handle.close()
+        return None
+    return handle
+
+
+def _ca_in_flight() -> bool:
+    with _CA_LOCK:
+        return _CA_RUNNING is not None and not _CA_RUNNING.done.is_set()
+
+
+def _ca_line(summary: Mapping[str, object] | None, failure: StageFailure | None) -> str:
+    if failure is not None:
+        return f"proventos  FALHOU: {failure.error.message}"
+    summary = summary or {}
+    labels = summary.get("unknown_labels")
+    return (
+        f"proventos  {summary.get('rows', 0)} evento(s) declarado(s) · "
+        f"{summary.get('isin_unmapped', 0)} ISIN sem par · "
+        f"{len(labels) if isinstance(labels, Mapping) else 0} rótulo(s) novo(s)"
+        + (
+            f" · {summary.get('skipped_issuers')} emissor(es) não tentados"
+            if summary.get("skipped_issuers")
+            else ""
+        )
+    )
 
 
 def _job_result(
@@ -1199,34 +1498,44 @@ def _run_partial(
     aux_lines, aux_errors = _aux_refresh(config, service, client, stamp, clock)
     lines.extend(aux_lines)
 
-    f15 = [item for item in previous.f15_failures if item.get("stage") not in aux_errors]
-    f15.extend(error.to_dict() for error in aux_errors.values() if error is not None)
-
     rss_mib = _rss_peak_mib()
     duration = time.perf_counter() - started
-    state = replace(
-        previous,
-        failures=tuple(failure.to_dict() for failure in failures),
-        last_error=failures[-1].error.to_dict() if failures else None,
-        f15_failures=tuple(f15),
-        rates=rates_summary,
-        earnings=earnings_summary,
-        open_interest=oi_summary,
-        oi_date=oi_date,
-        liquidity=liquidity_summary,
-        universe=tuple(universe),
-        universe_session=universe_session,
-        oi_late=tail.oi_late if tail.oi_late is not None else previous.oi_late,
-        rss_peak_mib=rss_mib,
-        duration_seconds=round(duration, 1),
-        stages=tuple(clock.stages),
-        http=http_stats(client),
-        shortcut_miss=miss,
-    )
-    try:
-        save_prepare_state(data_dir, state)
-    except OSError as exc:  # diagnóstico não derruba o prepare
-        lines.append(f"sidecar    não gravado ({exc}); o health fica sem contagens")
+    # Relê sob `_STATE_LOCK`: uma coleta de proventos de um ciclo anterior pode ter
+    # gravado o resultado dela durante este ciclo (watch).
+    with _STATE_LOCK:
+        current = load_prepare_state(data_dir)
+        f15 = [item for item in current.f15_failures if item.get("stage") not in aux_errors]
+        f15.extend(error.to_dict() for error in aux_errors.values() if error is not None)
+        stages = list(clock.stages)
+        if _ca_in_flight():  # a coleta que ainda roda continua visível no health
+            stages.extend(
+                item
+                for item in current.stages
+                if item.get("stage") == "corporate_actions" and item.get("outcome") == "running"
+            )
+        state = replace(
+            current,
+            failures=tuple(failure.to_dict() for failure in failures),
+            last_error=failures[-1].error.to_dict() if failures else None,
+            f15_failures=tuple(f15),
+            rates=rates_summary,
+            earnings=earnings_summary,
+            open_interest=oi_summary,
+            oi_date=oi_date,
+            liquidity=liquidity_summary,
+            universe=tuple(universe),
+            universe_session=universe_session,
+            oi_late=tail.oi_late if tail.oi_late is not None else current.oi_late,
+            rss_peak_mib=rss_mib,
+            duration_seconds=round(duration, 1),
+            stages=tuple(stages),
+            http=http_stats(client),
+            shortcut_miss=miss,
+        )
+        try:
+            save_prepare_state(data_dir, state)
+        except OSError as exc:  # diagnóstico não derruba o prepare
+            lines.append(f"sidecar    não gravado ({exc}); o health fica sem contagens")
     lines.insert(
         0,
         f"prepare {lake_last.isoformat()} · parcial ({miss}): COTAHIST 304, lake bruto "
@@ -2223,19 +2532,20 @@ def _record_aux_failure(data_dir: Path, stage: str, failure: StageFailure | None
     Remove a entrada antiga do estágio e grava a atual — ou nenhuma, quando ele
     voltou a funcionar. As outras fontes de `f15_failures` são preservadas.
     """
-    previous = load_prepare_state(data_dir)
-    if previous.cotahist is None and not previous.universe:
-        return
-    rest = tuple(item for item in previous.f15_failures if item.get("stage") != stage)
-    wanted = rest if failure is None else (*rest, failure.to_dict())
-    if tuple(previous.f15_failures) == wanted:
-        return
-    try:
-        save_prepare_state(data_dir, replace(previous, f15_failures=wanted))
-    except OSError as exc:  # diagnóstico não derruba o serviço
-        logging.getLogger(__name__).warning(
-            "%s: sidecar não gravado (%s); o health fica sem a falha", stage, exc
-        )
+    with _STATE_LOCK:
+        previous = load_prepare_state(data_dir)
+        if previous.cotahist is None and not previous.universe:
+            return
+        rest = tuple(item for item in previous.f15_failures if item.get("stage") != stage)
+        wanted = rest if failure is None else (*rest, failure.to_dict())
+        if tuple(previous.f15_failures) == wanted:
+            return
+        try:
+            save_prepare_state(data_dir, replace(previous, f15_failures=wanted))
+        except OSError as exc:  # diagnóstico não derruba o serviço
+            logging.getLogger(__name__).warning(
+                "%s: sidecar não gravado (%s); o health fica sem a falha", stage, exc
+            )
 
 
 def _save_oi_late_state(data_dir: Path, summary: dict[str, object]) -> None:
@@ -2246,22 +2556,23 @@ def _save_oi_late_state(data_dir: Path, summary: dict[str, object]) -> None:
     checagem. Só grava quando o conteúdo informativo mudou — o sidecar está na
     chave do cache do `health` e não pode ser reescrito à toa a cada hora.
     """
-    previous = load_prepare_state(data_dir)
-    if _oi_late_signature(previous.oi_late) == _oi_late_signature(summary):
-        return
-    if previous.cotahist is None and not previous.universe:
-        # Sidecar ausente/ilegível (o `load_prepare_state` devolve o default):
-        # reescrever aqui apagaria o diagnóstico de contagens do último prepare.
-        logging.getLogger(__name__).warning(
-            "oi tardio: prepare_state ausente/ilegível; status do BDI não registrado"
-        )
-        return
-    try:
-        save_prepare_state(data_dir, replace(previous, oi_late=summary))
-    except OSError as exc:  # diagnóstico não derruba o serviço
-        logging.getLogger(__name__).warning(
-            "oi tardio: sidecar não gravado (%s); o health fica sem o status do BDI", exc
-        )
+    with _STATE_LOCK:
+        previous = load_prepare_state(data_dir)
+        if _oi_late_signature(previous.oi_late) == _oi_late_signature(summary):
+            return
+        if previous.cotahist is None and not previous.universe:
+            # Sidecar ausente/ilegível (o `load_prepare_state` devolve o default):
+            # reescrever aqui apagaria o diagnóstico de contagens do último prepare.
+            logging.getLogger(__name__).warning(
+                "oi tardio: prepare_state ausente/ilegível; status do BDI não registrado"
+            )
+            return
+        try:
+            save_prepare_state(data_dir, replace(previous, oi_late=summary))
+        except OSError as exc:  # diagnóstico não derruba o serviço
+            logging.getLogger(__name__).warning(
+                "oi tardio: sidecar não gravado (%s); o health fica sem o status do BDI", exc
+            )
 
 
 def _oi_late_signature(summary: object) -> tuple[object, ...] | None:
@@ -2607,7 +2918,7 @@ def prepare(
 ) -> None:
     """Baixa as fontes, valida, reconstrói o lake e deriva o essencial."""
     if not watch:
-        raise typer.Exit(code=_run_once(config, year))
+        raise typer.Exit(code=_run_once(config, year, wait_background=True))
 
     while True:
         # um ciclo que explode não pode matar o watch: registra e tenta de novo
@@ -2623,8 +2934,19 @@ def prepare(
         time.sleep(interval * 60)
 
 
-def _run_once(config_path: Path, year: int | None, *, skip_unchanged: bool = False) -> int:
-    """Um ciclo do prepare; devolve o código de saída (0 = ok)."""
+def _run_once(
+    config_path: Path,
+    year: int | None,
+    *,
+    skip_unchanged: bool = False,
+    wait_background: bool = False,
+) -> int:
+    """Um ciclo do prepare; devolve o código de saída (0 = ok).
+
+    `wait_background` (o `prepare` avulso): depois do resumo — dado já gravado —
+    espera a coleta de proventos e imprime o resultado dela e o tempo até o fim.
+    O watch não espera: o ciclo seguinte vê a coleta em andamento e não abre outra.
+    """
     try:
         config = load_config(config_path)
     except SourceFailure as exc:
@@ -2643,6 +2965,22 @@ def _run_once(config_path: Path, year: int | None, *, skip_unchanged: bool = Fal
                 f"  - {failure.stage}: {failure.error.code} — {failure.error.message}"
             )
             typer.echo(f"    dica: {failure.error.hint}")
+    job = result.background
+    if wait_background and job is not None:
+        ready = result.ready_seconds
+        typer.echo("")
+        typer.echo(
+            "proventos  dado pronto"
+            + (f" em {ready:.1f}s" if ready is not None else "")
+            + "; esperando a coleta de proventos terminar…"
+        )
+        waited = job.wait()
+        typer.echo(job.line)
+        typer.echo(
+            f"prepare    fim em {time.perf_counter() - result.started:.1f}s "
+            f"(dado pronto em {ready if ready is not None else '?'}s; "
+            f"{waited:.1f}s esperando a coleta depois disso)"
+        )
     return result.exit_code
 
 

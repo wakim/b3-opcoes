@@ -17,9 +17,10 @@ from __future__ import annotations
 import json
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field
+from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
@@ -125,11 +126,16 @@ class _TimedStream(httpx.SyncByteStream):
             self._finish(error)
 
 
+_HOST_SLOTS: dict[tuple[str, int], threading.BoundedSemaphore] = {}
+_HOST_SLOTS_LOCK = threading.Lock()
+
+
 class TimingTransport(httpx.BaseTransport):
     """Transporte do `prepare` (thread-safe): mede, limita por host e impõe prazo.
 
-    - `per_host` conexões simultâneas por host: as fontes paralelas da B3 (OI,
-      negócios, aluguel, proventos) não abrem mais que isso no mesmo servidor. O
+    - `per_host` conexões simultâneas por host **no processo** (os semáforos são
+      compartilhados entre clients): as fontes paralelas da B3 (OI, negócios,
+      aluguel, proventos) não abrem mais que isso no mesmo servidor. O
       slot só volta quando o corpo foi lido/fechado (o export é streaming).
     - `deadline(segundos)` vale para a thread corrente: cada requisição tem o
       timeout cortado ao que sobra do prazo, e requisição depois do prazo falha na
@@ -141,7 +147,6 @@ class TimingTransport(httpx.BaseTransport):
         self._lock = threading.Lock()
         self._stats: dict[str, _SourceStats] = {}
         self._per_host = per_host
-        self._slots: dict[str, threading.BoundedSemaphore] = {}
         self._local = threading.local()
 
     @contextmanager
@@ -155,10 +160,13 @@ class TimingTransport(httpx.BaseTransport):
             self._local.deadline = previous
 
     def _slot(self, host: str) -> threading.BoundedSemaphore:
-        with self._lock:
-            slot = self._slots.get(host)
+        # O limite é do PROCESSO, não do client: a coleta de proventos tem client
+        # próprio e pode atravessar o ciclo seguinte do watch (que abre outro).
+        key = (host, self._per_host)
+        with _HOST_SLOTS_LOCK:
+            slot = _HOST_SLOTS.get(key)
             if slot is None:
-                slot = self._slots[host] = threading.BoundedSemaphore(self._per_host)
+                slot = _HOST_SLOTS[key] = threading.BoundedSemaphore(self._per_host)
             return slot
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
@@ -287,3 +295,38 @@ class StageClock:
             waited=round(waited, 2),
             parallel=True,
         )
+
+
+
+def merge_http_stats(
+    base: Mapping[str, Mapping[str, Any]] | None,
+    extra: Mapping[str, Mapping[str, Any]] | None,
+) -> dict[str, dict[str, object]] | None:
+    """Soma duas fotos de `http_stats` (clients diferentes do mesmo ciclo).
+
+    A coleta de proventos tem client próprio (atravessa o ciclo); a foto dela é
+    somada à do ciclo quando entra no `prepare_state`.
+    """
+    if not extra:
+        return None if base is None else {key: dict(value) for key, value in base.items()}
+    merged: dict[str, dict[str, Any]] = {key: dict(value) for key, value in (base or {}).items()}
+    for label, stats in extra.items():
+        current = merged.get(label)
+        if current is None:
+            merged[label] = dict(stats)
+            continue
+        statuses: dict[str, int] = dict(current.get("statuses") or {})
+        for code, count in (stats.get("statuses") or {}).items():
+            statuses[code] = statuses.get(code, 0) + int(count)
+        merged[label] = {
+            "requests": int(current.get("requests") or 0) + int(stats.get("requests") or 0),
+            "errors": int(current.get("errors") or 0) + int(stats.get("errors") or 0),
+            "seconds": round(
+                float(current.get("seconds") or 0.0) + float(stats.get("seconds") or 0.0), 2
+            ),
+            "max_seconds": max(
+                float(current.get("max_seconds") or 0.0), float(stats.get("max_seconds") or 0.0)
+            ),
+            "statuses": dict(sorted(statuses.items())),
+        }
+    return dict(sorted(merged.items()))

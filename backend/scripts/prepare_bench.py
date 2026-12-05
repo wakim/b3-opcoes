@@ -171,6 +171,12 @@ def main() -> int:
             datetime.fromisoformat(args.now) if args.now else cli._now() + timedelta(days=1)
         ),
     )
+    ready = time.perf_counter() - started
+    # Código novo: a coleta de proventos roda fora do caminho crítico; o
+    # `prepare` avulso espera por ela no fim. O antigo não tem `background`.
+    background = getattr(result, "background", None)
+    if background is not None:
+        background.wait()
     wall = time.perf_counter() - started
     state = json.loads((lake / "prepare_state.json").read_text(encoding="utf-8"))
     report = {
@@ -179,7 +185,13 @@ def main() -> int:
         "gil_enabled": getattr(sys, "_is_gil_enabled", lambda: True)(),
         "copy_seconds": round(copy_s, 1),
         "dropped": dropped,
-        "wall_seconds": round(wall, 2),
+        "ready_seconds": round(ready, 2),  # métricas/stock/filtros/sidecar gravados
+        "wall_seconds": round(wall, 2),  # fim do processo (coleta de proventos incluída)
+        "ca_stage": next(
+            (s for s in state.get("stages") or [] if s.get("stage") == "corporate_actions"),
+            None,
+        ),
+        "corporate_actions": state.get("corporate_actions"),
         "exit_code": result.exit_code,
         "stages": state.get("stages"),
         "http": state.get("http"),
@@ -191,8 +203,9 @@ def main() -> int:
         "lines": result.lines,
     }
     Path(args.out).write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
-    print(json.dumps({k: report[k] for k in ("wall_seconds", "virtual_sleep_total",
-                                               "rss_peak_mib", "exit_code")}))
+    print(json.dumps({k: report[k] for k in ("ready_seconds", "wall_seconds",
+                                               "virtual_sleep_total", "rss_peak_mib",
+                                               "exit_code")}))
     for stage in report["stages"] or []:
         print(f"  {stage['stage']:<24} {stage['seconds']:>8.2f}  {stage['outcome']}"
               + (f"  {stage.get('note')}" if stage.get("note") else ""))

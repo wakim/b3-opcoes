@@ -10414,6 +10414,12 @@ def _mapping_or_none(value: object) -> dict[str, object] | None:
 
 
 def _error_mapping(value: object) -> dict[str, str] | None:
+    """`{code, message, hint}` e, quando houver, `stage` (entradas de `failures`).
+
+    Sem o `stage` o ler-alterar-gravar do sidecar perdia de qual fonte era cada
+    falha: `_shortcut_check` via `previous_failures:None` (o caminho parcial nunca
+    valia) e a troca da entrada de uma fonte em `f15_failures` não achava a antiga.
+    """
     if not isinstance(value, Mapping):
         return None
     code = value.get("code")
@@ -10421,7 +10427,11 @@ def _error_mapping(value: object) -> dict[str, str] | None:
     hint = value.get("hint")
     if not all(isinstance(part, str) for part in (code, message, hint)):
         return None
-    return {"code": str(code), "message": str(message), "hint": str(hint)}
+    mapping = {"code": str(code), "message": str(message), "hint": str(hint)}
+    stage = value.get("stage")
+    if isinstance(stage, str):
+        return {"stage": stage, **mapping}
+    return mapping
 
 
 def _as_list(value: object) -> Iterable[object]:

@@ -1470,3 +1470,11 @@ Em qualquer outro caso: adote o default, registre, siga.
 - **Decisão do dono:** (5) sensibilidade com `DF·|Δ|`; (7) `pnl_pct` passa a ser **em %**, e o valor antigo em fração continua disponível com nome explícito (`pnl_frac`) para o PWA migrar.
 - **Consequência:** muda número exibido; não toca `metrics_*` nem `model_version`. O PWA deixa de multiplicar por 100.
 - **Proibido:** campo `_pct` em fração.
+
+## ADR-117 — prioridade da curva por sessão segue a cascata do ingest (`di1_futures` entre PRE e Selic)
+
+- **Data:** 2026-12-05 · **Status:** decidida pelo dono (auditoria de fórmulas, achado 11) · **Custo de reverter:** barato
+- **Contexto:** `RATE_SOURCE_PRIORITY` (`derive/conventions.py`, fonte única desde a auditoria E) só listava `b3_reference` e `selic_flat`. Uma sessão com ajustes de DI1 **e** Selic usaria a Selic plana, ao contrário da cascata do ingest (`ingest/rates.py`: PRE → DI1 → Selic). Medido em 05/12/2026: 11 sessões `b3_reference`, 721 `selic_flat`, 0 `di1_futures`, **0** sessões com duas fontes.
+- **Decisão do dono:** `{"b3_reference": 0, "di1_futures": 1, "selic_flat": 2}`, a mesma ordem do ingest.
+- **Consequência:** nenhum número muda hoje. `metrics --date` de 2026-11-18 e 2026-12-04 com o código antigo e com o novo dão o mesmo sha em `metrics_series`/`underlying`/`term` 2026. O `model_version` continua 10.
+- **Proibido:** uma ordem de prioridade diferente da cascata do ingest.

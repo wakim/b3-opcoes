@@ -38,12 +38,13 @@ from datetime import date
 
 from b3o.derive.calendar import business_days as _business_days
 
-RATE_SOURCE_PRIORITY: dict[str, int] = {"b3_reference": 0, "selic_flat": 1}
-"""Precedência da curva por sessão: PRE da B3 manda; Selic plana é fallback (ADR-014).
+RATE_SOURCE_PRIORITY: dict[str, int] = {"b3_reference": 0, "di1_futures": 1, "selic_flat": 2}
+"""Precedência da curva por sessão, a mesma da cascata do ingest (`ingest/rates.py`):
+PRE da B3 manda, ajustes de DI1 vêm em seguida e a Selic plana é o último recurso
+(ADR-014, ADR-117).
 
-Fonte única de `metrics/pipeline.py` e `query/service.py` (auditoria E). `di1_futures`
-não está na tabela por decisão do dono pendente (achado 11): fonte fora dela cai em
-`len(tabela)`.
+Fonte única de `metrics/pipeline.py` e `query/service.py` (auditoria E). Fonte fora da
+tabela cai em `len(tabela)`.
 """
 
 SESSIONS_PER_YEAR = 252

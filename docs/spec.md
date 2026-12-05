@@ -434,7 +434,7 @@ Ticker e Série **não são destinos** — são navegação. Ficam fora da barra
 | **Ticker** | fechamento D-1 · 6 métricas · próximo resultado · **seletor de vencimento** · 4 gráficos · cadeia · builder de estrutura |
 | **Série** | contrato, gregas, histórico com marcas de ajuste, últimos pregões |
 
-**Sensibilidade da IV ao forward (F11.1, ADR-061):** `s = |Δ|·1%·F/vega` (pontos de IV por 1% de forward), calculada na `QueryService` a partir do `delta`/`vega_brl` gravados e do forward de `metrics_term` (spot como fallback, com flag); `s > 5` liga `iv_forward_sensitive`. Na API: `iv_fwd_sensitivity_pts` em cada linha da `chain`, na `series` (última linha, também o campo `iv_fwd_sensitivity_pts` no topo do payload; `flags` ganha as de sensibilidade) e por perna do `structure_eval`. No PWA: asterisco sem cor depois da IV (cadeia, série, lista "IV por perna" do builder) e linha "Sensibilidade da IV ao forward" que abre o verbete; ajuda curta no Leigo, texto técnico no Expert; os números são os mesmos nos dois perfis.
+**Sensibilidade da IV ao forward (F11.1, ADR-061):** `s = DF·|Δ|·1%·F/vega` (pontos de IV por 1% de forward; `DF` do vencimento da série pela curva DI, `du = round(t×252)`, `DF = 1` se `du <= 0`; sem curva → `null` + `sensitivity_unavailable`; ADR-116), calculada na `QueryService` a partir do `delta`/`vega_brl` gravados e do forward de `metrics_term` (spot como fallback, com flag); `s > 5` liga `iv_forward_sensitive`. Na API: `iv_fwd_sensitivity_pts` em cada linha da `chain`, na `series` (última linha, também o campo `iv_fwd_sensitivity_pts` no topo do payload; `flags` ganha as de sensibilidade) e por perna do `structure_eval`. No PWA: asterisco sem cor depois da IV (cadeia, série, lista "IV por perna" do builder) e linha "Sensibilidade da IV ao forward" que abre o verbete; ajuda curta no Leigo, texto técnico no Expert; os números são os mesmos nos dois perfis.
 
 **IV ATM 30 dias corridos (F12.1, ADR-067):** referência de comparação, nunca gravada. Campo `iv_atm_30cd` (% a.a.) + `iv_atm_30cd_flags` no `data` do `underlying` (`GET /api/t/{t}`, tool `underlying`), derivado do `iv_atm` por vencimento do `term` (ADR-114: a ATM de `derive/atm.py`, calculada na leitura sobre o smile de `metrics_series` e o forward de `metrics_term`; vencimento sem ATM → `null` + flag de `atm.py` em `flags` do `TermRow`): τ = dias corridos/365, variância total `iv²·τ` interpolada linear em τ entre o último vencimento ≤ 30/365 e o primeiro > 30/365; sem os dois lados → `null` + `no_30cd_bracket`. No PWA: métrica na tela do papel, ao lado da IV ATM 30d (Expert "IV ATM 30 dias corridos (sites)"; Leigo "Volatilidade em 30 dias corridos, como outros sites"); mesmos números nos perfis. O `iv_atm_30d` do painel segue a 30 pregões.
 
@@ -529,7 +529,7 @@ Regra de ouro: **posição só nasce e morre pela app** (`POST /api/positions` e
 ### 14.2 Marcação e derivados (EOD, nunca live)
 
 - Cada perna marcada pelo `mid` do dia; sem book, `close`, com flag `one_sided`.
-- `pnl_brl = Σ perna (mark − entry) × qty × sinal`; `pnl_pct = pnl / capital_committed`.
+- `pnl_brl = Σ perna (mark − entry) × qty × sinal`; `pnl_pct = 100·pnl / capital_committed` (em %, ADR-116) e `pnl_frac = pnl / capital_committed` (fração).
 - Gregas líquidas: `Δ` também em R$ de exposição (`Δ × qty × spot`), `Θ` em R$/dia, `ν` em R$/ponto.
 - `breakeven[]`: raízes do payoff linear por partes no vencimento.
 - `iv_at_entry` vs `iv_atual` por subjacente — é a medida direta de "a tese de vol se realizou".
@@ -625,7 +625,7 @@ Aluguel (ADR-080): `lent_qty` = ações em aberto na fonte, `lend_rate_pct` = ta
 ### 15.8 Custo de ida e volta, posição no histórico e mudanças (leitura)
 
 `roundtrip_vol_pts = spread_brl / vega_brl` (pontos de vol); `spread` nulo, `vega <= 0,0001` → `null` + `roundtrip_unavailable` **na linha** (as `flags` da `ChainRow` e as do `SeriesDetail`). Aparece em `chain` e em `series` (nesta, o bid/ask vêm do `raw_cotahist` da data da última linha, preço por ação = valor ÷ `quote_factor`, lado `<= 0` → `None`).
-`history_position`: `pct_252(x) = 100·#{x_s <= x_d}/n` nas últimas 252 sessões com `x` não nulo (mín. 60) para `rsi14`, `atr14_pct`, `vol_rel_20`, `rv_cc_30` (de `metrics_stock`) e `rv30`, `vrp`, `rr25` (de `metrics_underlying`). Comparação **entre papéis** é ranking e fica fora (ADR-024 item 3).
+`history_position`: `pct_252(x) = 100·#{x_s <= x_d}/n` nas últimas 252 sessões com `x` não nulo (mín. 60) para `rsi14`, `atr14_pct`, `vol_rel_20`, `rv_cc_30` (de `metrics_stock`) e `rv30`, `vrp`, `rr25` (de `metrics_underlying`, só linhas do `model_version` da sessão, janela das últimas 252 linhas do papel; hoje presente com < 60 observações → `null` + `warmup_short`, como o `skew_pct` do screen). Comparação **entre papéis** é ranking e fica fora (ADR-024 item 3).
 `changes`: diferença entre `d` e a sessão anterior do lake com linha do papel para `close_brl` (%), `iv_atm_30d`, `rr25`, `rv20` (pts) e `vol_rel_20` (**x**, `vol_rel_20(d) − vol_rel_20(d−1)`, não a razão entre as duas razões de volume), mais eventos novos (`corporate_actions` com `sessão anterior < approved_on <= d`, `strike_events` com `date = d`).
 
 ### 15.9 Pipeline e prova do atalho

@@ -1754,6 +1754,7 @@ class PositionSummary:
     capital_limit_brl: float | None
     pnl_brl: float | None
     pnl_pct: float | None
+    pnl_frac: float | None
     delta: float | None
     delta_exposure_brl: float | None
     gamma: float | None
@@ -1790,6 +1791,7 @@ class PortfolioTotals:
     capital_committed_brl: float | None
     pnl_brl: float | None
     pnl_pct: float | None
+    pnl_frac: float | None
     delta: float | None
     delta_exposure_brl: float | None
     gamma: float | None
@@ -5084,6 +5086,7 @@ class QueryService:
         series_day = last[0]
         paper = self._option_papers([code], series_day)[1].get(code)
         saved = self._stored_term(paper, series_day).get(maturity) if paper else None
+        series_curve = _dedup_curve(self.rates_curve(series_day))
         sens, sens_flags = _iv_sensitivity(
             None if last[3] is None else float(last[3]),
             None if last[6] is None else float(last[6]),
@@ -5092,6 +5095,8 @@ class QueryService:
             else saved.forward_cents / 100.0,
             self._spot_brl(paper, series_day) if paper else None,
             has_iv=last[2] is not None,
+            t_value=None if last[13] is None else float(last[13]),
+            curve=series_curve,
         )
         site_pct, site_flags = _iv_site_fields(
             price_brl=float(last[1]) / 100.0,
@@ -5099,7 +5104,7 @@ class QueryService:
             t_value=float(last[13]),
             side=str(last[9]),
             spot_brl=self._spot_brl(paper, series_day) if paper else None,
-            curve=_dedup_curve(self.rates_curve(series_day)),
+            curve=series_curve,
         )
         flags = [str(flag) for flag in (last[8] or ())] + sens_flags + site_flags
         if paper is None:
@@ -5880,18 +5885,48 @@ class QueryService:
         self, ticker: str, session: date, rows: list[dict[str, object]]
     ) -> dict[str, object]:
         history = [row for row in rows if row["refdate"] <= session][-252:]
+        # Só linhas do `model_version` da sessão (o rank não mistura modelos, regra 6)
+        # e `warmup_short` quando hoje existe mas há < 60 observações (regra do
+        # `skew_pct` do screen, F17.5).
+        session_rows = self.metrics_underlying_rows(start=session, end=session)
+        model_version = (
+            max(item.model_version for item in session_rows)
+            if session_rows
+            else load_ingest_state(self.data_dir).model_version
+        )
+        # Janela = as últimas 252 linhas do papel (a mesma de antes da ADR-116 e dos
+        # campos de `metrics_stock` acima); só o filtro de modelo e a flag são novos.
+        # Trocar para 252 sessões do calendário mudaria 55 números em 02–03/12/2026
+        # (papéis com buraco no histórico) — decisão do dono, não deste achado.
         underlying = [
             item
             for item in self.metrics_underlying_rows(end=session)
-            if item.underlying == ticker
+            if item.underlying == ticker and item.model_version == model_version
         ][-252:]
         result: dict[str, object] = {}
         for name in ("rsi14", "atr14_pct", "vol_rel_20", "rv_cc_30"):
             values = [row.get(name) for row in history]
             result[f"{name}_pct_252"] = _pct_252(values, values[-1] if values else None)
+        flags: list[str] = []
         for name in ("rv30", "vrp", "rr25"):
-            values = [getattr(item, name) for item in underlying]
-            result[f"{name}_pct_252"] = _pct_252(values, values[-1] if values else None)
+            values = []
+            today_ok = False
+            for item in underlying:
+                number = _float_or_none(getattr(item, name))
+                finite = number is not None and math.isfinite(number)
+                if finite:
+                    values.append(number)
+                today_ok = finite and item.refdate == session  # a última linha decide
+            result[f"n_obs_{name}"] = len(values)
+            if not values or not today_ok:
+                result[f"{name}_pct_252"] = None
+            elif len(values) < 60:
+                result[f"{name}_pct_252"] = None
+                if "warmup_short" not in flags:
+                    flags.append("warmup_short")
+            else:
+                result[f"{name}_pct_252"] = percentile_inclusive(values, window=252, min_obs=60)
+        result["flags"] = flags
         return result
 
     def _context_changes(
@@ -6935,6 +6970,7 @@ class QueryService:
                     "kind": item.kind,
                     "pnl_brl": item.pnl_brl,
                     "pnl_pct": item.pnl_pct,
+                    "pnl_frac": item.pnl_frac,
                     "days_to_expiry": item.days_to_expiry,
                     "maturity": item.maturity,
                     "flags": list(item.flags),
@@ -7465,7 +7501,9 @@ class QueryService:
         if closed_here and snapshot is None:
             pnl = None
         capital = record.capital_committed_brl
-        pnl_pct = pnl / capital if pnl is not None and capital is not None and capital > 0 else None
+        # ADR-116: `pnl_pct` em % (5,0 = 5%); `pnl_frac` é a fração (0,05).
+        pnl_frac = pnl / capital if pnl is not None and capital is not None and capital > 0 else None
+        pnl_pct = None if pnl_frac is None else 100.0 * pnl_frac
         maturities = [leg.maturity for leg in record.legs if leg.maturity is not None]
         maturity = min(maturities) if maturities else None
         days = None
@@ -7542,6 +7580,7 @@ class QueryService:
             capital_limit_brl=record.capital_limit_brl,
             pnl_brl=pnl,
             pnl_pct=pnl_pct,
+            pnl_frac=pnl_frac,
             delta=None if greeks is None or not greeks.complete else greeks.delta,
             delta_exposure_brl=(
                 None if greeks is None or not greeks.complete else greeks.delta_exposure_brl
@@ -7619,6 +7658,7 @@ class QueryService:
             capital_limit_brl=detail.capital_limit_brl,
             pnl_brl=detail.pnl_brl,
             pnl_pct=detail.pnl_pct,
+            pnl_frac=detail.pnl_frac,
             delta=detail.delta,
             delta_exposure_brl=detail.delta_exposure_brl,
             gamma=detail.gamma,
@@ -7653,6 +7693,11 @@ class QueryService:
             capital_committed_brl=capital,
             pnl_brl=pnl,
             pnl_pct=(
+                100.0 * pnl / capital
+                if pnl is not None and capital is not None and capital > 0
+                else None
+            ),
+            pnl_frac=(
                 pnl / capital
                 if pnl is not None and capital is not None and capital > 0
                 else None
@@ -8131,6 +8176,9 @@ class QueryService:
         result: list[ChainRow] = []
         stored = self._stored_term(ticker, session) if rows else {}
         spot_brl = self._spot_brl(ticker, session) if rows else None
+        # Uma curva por sessão (ADR-116): o DF da sensibilidade sai dela, sem
+        # reler `rates_di` por linha.
+        sens_curve = _dedup_curve(self.rates_curve(session)) if rows else []
         for row in rows:
             factor = int(row[18]) if row[18] else 1
             saved = stored.get(row[1])
@@ -8145,6 +8193,8 @@ class QueryService:
                 forward_brl,
                 spot_brl,
                 has_iv=row[7] is not None,
+                t_value=None if row[5] is None else float(row[5]),
+                curve=sens_curve,
             )
             # `best_bid/ask == 0` no lake significa "sem oferta" (é o que a regra
             # §6.9 usa). Expor 0,0 sugere "oferta a zero": ausência vira `None`.
@@ -10612,20 +10662,27 @@ def _iv_sensitivity(
     spot_brl: float | None,
     *,
     has_iv: bool,
+    t_value: float | None,
+    curve: Sequence[tuple[int, float]] | None,
 ) -> tuple[float | None, list[str]]:
-    """`(s, flags)` da sensibilidade da IV ao forward (F11.1, ADR-061).
+    """`(s, flags)` da sensibilidade da IV ao forward (F11.1, ADR-061, ADR-116).
 
     Forward de `metrics_term`; sem ele, o spot do papel na sessão, com a flag
     `sensitivity_spot_fallback` (o forward real difere do spot só pelo carry).
-    Sem delta/vega válidos ou sem nenhum dos dois preços → `None` +
-    `sensitivity_unavailable`. Série sem IV não leva flag: ela já é `null` na IV.
+    `s = DF·|Δ|·1%·F/vega`; `DF` do vencimento da série (`du = round(t × 252)`,
+    `_structure_df`: `du <= 0` é `DF = 1`). Sem curva, sem `t`, sem delta/vega
+    válidos ou sem nenhum dos dois preços → `None` + `sensitivity_unavailable`.
+    Série sem IV não leva flag: ela já é `null` na IV.
     """
     flags: list[str] = []
     anchor = forward_brl if forward_brl is not None and forward_brl > 0 else None
     if anchor is None and spot_brl is not None and spot_brl > 0:
         anchor = spot_brl
         flags.append("sensitivity_spot_fallback")
-    pts = iv_forward_sensitivity_pts(delta, vega_brl, anchor)
+    df = None
+    if t_value is not None and math.isfinite(t_value) and curve:
+        df = _structure_df(t_value, curve)
+    pts = iv_forward_sensitivity_pts(delta, vega_brl, anchor, df)
     if pts is None:
         return None, (["sensitivity_unavailable"] if has_iv else [])
     if pts > SENSITIVITY_THRESHOLD_PTS:

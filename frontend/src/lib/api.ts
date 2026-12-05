@@ -1092,7 +1092,9 @@ export interface PositionSummary {
   capital_committed_brl: number | null
   capital_limit_brl: number | null
   pnl_brl: number | null
+  /** Em % (5,0 = 5%) — ADR-116. A fração está em `pnl_frac`. */
   pnl_pct: number | null
+  pnl_frac: number | null
   delta: number | null
   delta_exposure_brl: number | null
   gamma: number | null
@@ -1109,7 +1111,9 @@ export interface PositionTotals {
   open_positions: number
   capital_committed_brl: number | null
   pnl_brl: number | null
+  /** Em % (5,0 = 5%) — ADR-116. A fração está em `pnl_frac`. */
   pnl_pct: number | null
+  pnl_frac: number | null
   delta: number | null
   delta_exposure_brl: number | null
   gamma: number | null
@@ -1601,7 +1605,9 @@ export interface BriefPositionItem {
   underlying: string | null
   kind: string
   pnl_brl: number | null
+  /** Em % (ADR-116). */
   pnl_pct: number | null
+  pnl_frac: number | null
   days_to_expiry: number | null
   maturity: string | null
   flags: string[]

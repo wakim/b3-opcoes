@@ -266,11 +266,17 @@ O gráfico "Fechamento do papel" mostra esse número pregão a pregão. Desdobra
 
 ## P&L da posição
 
-**O que é** — o resultado financeiro das pernas registradas: `Σ sinal × quantidade × (marca − entrada)`. `pnl_brl` está em reais; `pnl_pct` divide esse resultado pelo capital comprometido. Posição fechada usa a marcação gravada no evento de fechamento.
+**O que é** — o resultado financeiro das pernas registradas: `Σ sinal × quantidade × (marca − entrada)`. `pnl_brl` está em reais; `pnl_pct` divide esse resultado pelo capital comprometido e vem **em %** (5,0 = 5%); a mesma razão como fração (0,05) está em `pnl_frac` (ADR-116). Posição fechada usa a marcação gravada no evento de fechamento.
 
 **Erro comum** — tratar P&L como realizado enquanto a posição está aberta. Na Carteira, posição aberta é marcação EOD; só o evento `close` fixa o resultado realizado. Sem capital comprometido, o percentual é `null`, nunca zero.
 
 **Na carteira (F6)** — marca ausente, zero ou não finita vira `null` + `mark_missing`; o fechamento é bloqueado até todas as pernas terem marca positiva.
+
+## P&L como fração (`pnl_frac`)
+
+**O que é** — o mesmo `pnl_brl ÷ capital comprometido` do P&L da posição, **como fração**: 0,05 = 5%. É o valor que o campo `pnl_pct` tinha antes da ADR-116; o `pnl_pct` agora é `100 × pnl_frac`, em %.
+
+**Erro comum** — somar ou comparar `pnl_frac` com um campo `_pct`: unidades diferentes (fração × %). Sem capital comprometido, os dois são `null`, nunca zero.
 
 ## Exposição delta em reais
 
@@ -434,7 +440,7 @@ O gráfico "Fechamento do papel" mostra esse número pregão a pregão. Desdobra
 
 ## Sensibilidade da IV ao forward
 
-**O que é** — `s = |Δ| · 1% · F / vega`, em **pontos de IV por 1% de forward**: quanto a volatilidade implícita da série se moveria se o preço a termo `F` do vencimento estivesse 1% diferente. O numerador é a variação do preço da opção em R$ (delta × 1% de `F`); o vega é o gravado, em R$ por ponto de vol. Acima de **5** pontos a série leva a flag `iv_forward_sensitive` e a IV aparece com `*`.
+**O que é** — `s = DF · |Δ| · 1% · F / vega`, em **pontos de IV por 1% de forward**: quanto a volatilidade implícita da série se moveria se o preço a termo `F` do vencimento estivesse 1% diferente. O numerador é a variação do preço da opção em R$ (`DF` × delta × 1% de `F`: o delta gravado é o de spot, `N(d1)`, e a derivada do preço em relação ao forward é `DF·N(d1)`; `DF` é o desconto do vencimento pela curva DI, e vale 1 no vencimento da própria sessão — sem curva, a medida fica `null` + `sensitivity_unavailable`, ADR-116); o vega é o gravado, em R$ por ponto de vol. Acima de **5** pontos a série leva a flag `iv_forward_sensitive` e a IV aparece com `*`.
 
 **Erro comum** — achar que a IV da tela é "o mercado dizendo a volatilidade". A IV sai do **fechamento** da opção e de um forward; quando o valor da opção é quase todo intrínseco (série muito dentro do dinheiro, como uma put de strike 1,5× o spot), o vega é pequeno diante do delta e uma pequena diferença de forward — ou de convenção de juros e dividendos entre sites — vira dezenas de pontos de IV. Não é erro de conta: é a IV daquela série que mal está no preço. O mesmo acontece perto do vencimento: no dinheiro, `s ≈ 1,25/√T`, então com 14–20 pregões até o vencimento até uma opção ATM passa de 5.
 
@@ -792,7 +798,7 @@ Os campos `_pct` são porcento (0–100, não fração), `_brl` são reais por a
 
 ## Posição no próprio histórico (`history_position`)
 
-**O que é** — para `rsi14`, `atr14_pct`, `vol_rel_20`, `rv_cc_30`, `rv30`, `vrp` e `rr25`: em que percentil o valor de hoje está entre os valores **do próprio papel** nas últimas 252 sessões com dado (mínimo 60). Os campos saem com o sufixo `_pct_252` (`rsi14_pct_252`, `atr14_pct_pct_252`, `vol_rel_20_pct_252`, `rv_cc_30_pct_252`, `rv30_pct_252`, `vrp_pct_252`, `rr25_pct_252`).
+**O que é** — para `rsi14`, `atr14_pct`, `vol_rel_20`, `rv_cc_30`, `rv30`, `vrp` e `rr25`: em que percentil o valor de hoje está entre os valores **do próprio papel** nas últimas 252 linhas do papel com dado (mínimo 60), usando só linhas do `model_version` da sessão pedida (o percentil não mistura modelos). Para `rv30`, `vrp` e `rr25`, hoje precisa ter valor: com valor e menos de 60 observações, o campo é `null` e a flag `warmup_short` aparece em `flags`; `n_obs_rv30`, `n_obs_vrp` e `n_obs_rr25` dizem quantas observações a janela tem. Os campos saem com o sufixo `_pct_252` (`rsi14_pct_252`, `atr14_pct_pct_252`, `vol_rel_20_pct_252`, `rv_cc_30_pct_252`, `rv30_pct_252`, `vrp_pct_252`, `rr25_pct_252`).
 
 **Erro comum** — comparar esse percentil com o de outro papel (isso seria comparação entre papéis, fora do produto). É uma leitura contra o passado do próprio papel.
 

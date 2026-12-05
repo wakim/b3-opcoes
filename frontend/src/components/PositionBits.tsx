@@ -15,7 +15,8 @@ export function formatPnlBrl(value: number | null): string {
 
 export function formatPnlPct(value: number | null): string {
   if (value == null) return '—'
-  const pct = value * 100
+  // `pnl_pct` já vem em % (ADR-116): não multiplica.
+  const pct = value
   return `${pct > 0 ? '+' : pct < 0 ? '−' : ''}${fmt(Math.abs(pct))}%`
 }
 

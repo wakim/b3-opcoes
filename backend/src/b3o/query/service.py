@@ -583,6 +583,15 @@ class PrepareState:
     duration_seconds: float | None = None
     """Tempo do prepare inteiro (parede)."""
 
+    stages: tuple[dict[str, object], ...] = ()
+    """`[{stage, seconds, outcome[, note]}]` na ordem do pipeline (diagnóstico)."""
+
+    http: dict[str, dict[str, object]] | None = None
+    """`{fonte: {requests, errors, seconds, max_seconds, statuses}}` do ciclo."""
+
+    shortcut_miss: str | None = None
+    """Por que o atalho "nada novo" do watch não valeu neste ciclo (`None` fora do watch)."""
+
     def to_dict(self) -> dict[str, object]:
         """JSON do sidecar (datas ISO, chaves ordenadas na gravação)."""
         return {
@@ -610,6 +619,9 @@ class PrepareState:
             "liquidity": self.liquidity,
             "cotahist": self.cotahist,
             "duration_seconds": self.duration_seconds,
+            "stages": list(self.stages),
+            "http": self.http,
+            "shortcut_miss": self.shortcut_miss,
         }
 
     @classmethod
@@ -667,6 +679,11 @@ class PrepareState:
             liquidity=_mapping_or_none(raw.get("liquidity")),
             cotahist=_mapping_or_none(raw.get("cotahist")),
             duration_seconds=_float_or_none(raw.get("duration_seconds")),
+            stages=tuple(item for item in _as_list(raw.get("stages")) if isinstance(item, Mapping)),
+            http=_mapping_or_none(raw.get("http")),
+            shortcut_miss=raw.get("shortcut_miss")
+            if isinstance(raw.get("shortcut_miss"), str)
+            else None,
         )
 
 

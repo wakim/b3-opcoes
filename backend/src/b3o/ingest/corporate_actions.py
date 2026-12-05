@@ -141,6 +141,8 @@ class CAResult:
     isin_unmapped: int = 0
     unknown_factor_convention: int = 0
     path: Path | None = None
+    skipped: int = 0
+    """Emissores não tentados depois de `MAX_CONSECUTIVE_FAILURES` falhas seguidas."""
 
     @property
     def ok(self) -> bool:
@@ -256,6 +258,26 @@ def parse_listed_supplement(
     return rows, dict(unknown), unknown_factor
 
 
+MAX_CONSECUTIVE_FAILURES: Final = 3
+"""Falhas seguidas (cada uma já com os retries do `_fetch_one`) que encerram a coleta.
+
+Com a lista da B3 fora do ar, insistir nos ~258 emissores custaria ~258 × 367 s; três
+falhas seguidas já dizem que a fonte caiu. Os emissores não tentados contam em
+`skipped` e a coleta parcial é gravada (o merge nunca apaga linha)."""
+
+
+@dataclass(slots=True)
+class CACollected:
+    """Fase de rede da coleta (só HTTP; não lê o lake)."""
+
+    rows: list[CARow] = field(default_factory=list)
+    errors: list[SourceError] = field(default_factory=list)
+    issuers: int = 0
+    skipped: int = 0
+    unknown: Counter[str] = field(default_factory=Counter)
+    unknown_factor: int = 0
+
+
 def fetch_corporate_actions(
     issuers: list[str] | tuple[str, ...],
     *,
@@ -267,34 +289,65 @@ def fetch_corporate_actions(
 
     `issuers` são os prefixos de 4 caracteres dos tickers do universo (quem chama
     monta, sem `IBOV11`). Um emissor que falha entra em `errors` e os demais
-    seguem. Nunca levanta por falha de fonte: o estágio do prepare decide.
+    seguem, até `MAX_CONSECUTIVE_FAILURES` falhas seguidas. Nunca levanta por falha
+    de fonte: o estágio do prepare decide.
     """
-    wanted = sorted({issuer.strip().upper() for issuer in issuers if issuer.strip()})
-    rows: list[CARow] = []
-    errors: list[SourceError] = []
-    unknown: Counter[str] = Counter()
-    unknown_factor = 0
+    collected = collect_corporate_actions(issuers, client=client, retry_delays=retry_delays)
+    return finalize_corporate_actions(collected, data_dir)
 
-    for issuer in wanted:
+
+def collect_corporate_actions(
+    issuers: list[str] | tuple[str, ...],
+    *,
+    client: httpx.Client,
+    retry_delays: tuple[float, ...] = DEFAULT_RETRY_DELAYS,
+) -> CACollected:
+    """Fase de rede: pode rodar em paralelo com a reescrita do lake (não o lê)."""
+    wanted = sorted({issuer.strip().upper() for issuer in issuers if issuer.strip()})
+    collected = CACollected(issuers=len(wanted))
+    consecutive = 0
+
+    for position, issuer in enumerate(wanted):
         try:
             payload_rows, labels, factor_gap = _fetch_one(
                 issuer, client=client, retry_delays=retry_delays
             )
         except SourceFailure as exc:
-            errors.append(exc.error)
+            collected.errors.append(exc.error)
             log.warning("proventos %s: %s", issuer, exc.error.message)
+            consecutive += 1
+            if consecutive >= MAX_CONSECUTIVE_FAILURES:
+                collected.skipped = len(wanted) - position - 1
+                log.warning(
+                    "proventos: %d falhas seguidas; desisto dos %d emissor(es) restantes",
+                    consecutive,
+                    collected.skipped,
+                )
+                break
             continue
-        rows.extend(payload_rows)
-        unknown.update(labels)
-        unknown_factor += factor_gap
+        consecutive = 0
+        collected.rows.extend(payload_rows)
+        collected.unknown.update(labels)
+        collected.unknown_factor += factor_gap
         time.sleep(CALL_INTERVAL_SECONDS)
+    return collected
+
+
+def finalize_corporate_actions(collected: CACollected, data_dir: Path) -> CAResult:
+    """Fase local: resolve ISIN/`ex_date` pelo lake (já reescrito), faz merge e grava."""
+    rows = collected.rows
+    errors = collected.errors
+    unknown = collected.unknown
+    unknown_factor = collected.unknown_factor
+    wanted_count = collected.issuers
 
     if not rows and errors:
         return CAResult(
             errors=tuple(errors),
-            issuers=len(wanted),
+            issuers=wanted_count,
             unknown_labels=dict(unknown),
             unknown_factor_convention=unknown_factor,
+            skipped=collected.skipped,
         )
 
     isin_map = _isin_map(data_dir)
@@ -326,11 +379,12 @@ def fetch_corporate_actions(
     return CAResult(
         rows=tuple(merged),
         errors=tuple(errors),
-        issuers=len(wanted),
+        issuers=wanted_count,
         unknown_labels=dict(unknown),
         isin_unmapped=unmapped,
         unknown_factor_convention=unknown_factor,
         path=Path(data_dir) / TABLE_DIR / PART_FILE,
+        skipped=collected.skipped,
     )
 
 

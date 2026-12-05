@@ -1,0 +1,53 @@
+# syntax=docker/dockerfile:1
+#
+# EXPERIMENTO (fora do produto): Python 3.15 free-threaded (sem GIL) para medir o
+# `prepare`. A imagem de produção continua sendo o `Dockerfile` (python:3.15-slim,
+# com GIL). Não há imagem oficial `python:3.15t`: o intérprete vem do `uv`
+# (build gerenciado `cpython-3.15.*+freethreaded`).
+#
+# Dependências: o `uv.lock` NÃO serve aqui — duckdb só publica wheel `cp312-abi3`
+# (o ABI estável não vale no build sem GIL) e psycopg-binary não tem `cp315t`.
+# Por isso: `uv pip install` das mesmas versões mínimas do pyproject, com
+#   - duckdb compilado do sdist (C++, demorado);
+#   - psycopg puro Python + libpq do sistema no lugar de psycopg[binary].
+FROM debian:trixie-slim
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates build-essential cmake ninja-build git libpq5 \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /usr/local/bin/
+
+ENV UV_LINK_MODE=copy \
+    UV_PYTHON_INSTALL_DIR=/opt/python \
+    PYTHONUNBUFFERED=1 \
+    VIRTUAL_ENV=/opt/venv \
+    PATH="/opt/venv/bin:$PATH"
+
+RUN uv python install 3.15t && uv venv --python 3.15t /opt/venv
+
+# Linha por pacote nativo: o log do build mostra wheel × sdist de cada um.
+RUN uv pip install "numpy>=2.5.5"
+RUN uv pip install "pyarrow>=26.0.1"
+RUN uv pip install "pydantic>=2.14.4"
+RUN uv pip install "sqlalchemy>=2.0" "pyyaml>=6.0.4"
+RUN uv pip install "psycopg>=3.2"
+# duckdb: nenhuma versão publica wheel cp315t (só cp312-abi3) → compila do sdist.
+# Com 4 jobs o cc1plus foi morto por OOM na VM de 5,5 GiB (medido 05/12/2026):
+# 1 job, e o `pipefail` impede que o `tail` esconda a falha.
+ENV CMAKE_BUILD_PARALLEL_LEVEL=1
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+RUN uv pip install -v "duckdb>=2.0.1" 2>&1 | tail -n 40
+RUN uv pip install "httpx>=0.28.1" "typer>=0.29.2" "alembic>=1.16" \
+        "fastapi>=0.165.0" "uvicorn>=0.54.0" "mcp>=2.3.0" "ruff>=0.17.6"
+
+WORKDIR /app
+COPY backend/config.yaml /app/config.yaml
+COPY backend/src /app/src
+COPY backend/scripts /app/scripts
+COPY backend/pyproject.toml README.md /app/
+RUN uv pip install --no-deps -e /app
+
+ENV B3_DATA_DIR=/data PYTHON_GIL=0
+CMD ["python", "-c", "import sys; print(sys.version, sys._is_gil_enabled())"]

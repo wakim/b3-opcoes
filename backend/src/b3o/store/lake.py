@@ -42,6 +42,7 @@ import time
 import uuid
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 
 import duckdb
@@ -360,8 +361,14 @@ def read_cotahist_years(
     data_dir: Path,
     years: Iterable[int],
     markets: frozenset[str] = KEPT_MARKETS,
+    *,
+    start: date | None = None,
 ) -> Iterator[CotahistRow]:
     """Lê as partições dos anos pedidos, uma linha por vez (gerador de verdade).
+
+    `start` filtra `refdate >= start` na leitura do Parquet (estatística do row
+    group: a partição é gravada ordenada por `refdate`, ADR-073) — a liquidez lê 25
+    sessões sem converter o ano inteiro em `CotahistRow` (13,7 s → ~0,1 s).
 
     O filtro `markets` é defensivo: o lake já só guarda `KEPT_MARKETS`, mas quem lê não
     deve depender disso. Partição ausente e Parquet corrompido falham de forma explícita
@@ -414,20 +421,30 @@ def read_cotahist_years(
                     hint="schema do lake mudou: rode `b3o prepare` para reescrever a partição",
                 )
             )
-        yield from _iter_rows(parquet, markets, path)
+        yield from _iter_rows(parquet, markets, path, start=start)
 
 
 def _iter_rows(
     parquet: pq.ParquetFile,
     markets: frozenset[str],
     path: Path,
+    *,
+    start: date | None = None,
 ) -> Iterator[CotahistRow]:
     """Itera um Parquet por lotes, materializando `CotahistRow` só no lote corrente."""
     try:
-        for batch in parquet.iter_batches(
-            batch_size=READ_BATCH_ROWS,
-            columns=RAW_COTAHIST_COLUMNS,
-        ):
+        if start is None:
+            batches: Iterable[pa.RecordBatch] = parquet.iter_batches(
+                batch_size=READ_BATCH_ROWS,
+                columns=RAW_COTAHIST_COLUMNS,
+            )
+        else:
+            batches = pq.read_table(
+                path,
+                columns=RAW_COTAHIST_COLUMNS,
+                filters=[("refdate", ">=", start)],
+            ).to_batches(max_chunksize=READ_BATCH_ROWS)
+        for batch in batches:
             columns = [batch.column(i).to_pylist() for i in range(len(RAW_COTAHIST_COLUMNS))]
             for values in zip(*columns, strict=True):
                 row = CotahistRow(*values)

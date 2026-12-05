@@ -49,9 +49,9 @@ import resource
 import subprocess
 import time
 import uuid
-import zipfile
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -82,8 +82,17 @@ from b3o.derive.screen import render_summary as render_screen_summary
 from b3o.derive.strike_events import classify_strike_events
 from b3o.fsutil import replace_file
 from b3o.ingest.bdi import BdiChapterStatus, chapter_status, probe_table_rows
-from b3o.ingest.corporate_actions import fetch_corporate_actions
-from b3o.ingest.earnings import build_earnings, fetch_earnings, write_earnings
+from b3o.ingest.corporate_actions import (
+    CACollected,
+    collect_corporate_actions,
+    finalize_corporate_actions,
+)
+from b3o.ingest.earnings import (
+    EarningsFetchResult,
+    build_earnings,
+    fetch_earnings,
+    write_earnings,
+)
 from b3o.ingest.errors import SourceError, SourceFailure
 from b3o.ingest.fetch import BROWSER_UA, FetchResult, fetch_cotahist
 from b3o.ingest.fx import fetch_fx
@@ -113,6 +122,7 @@ from b3o.query.service import (
 from b3o.store.lake import read_cotahist_years, write_cotahist_year
 from b3o.store.state import load_ingest_state, skipped_lines_from_report, update_ingest_state
 from b3o.store.stock import metrics_stock_state, read_lending
+from b3o.timing import StageClock, TimingTransport, http_stats, source_deadline
 
 app = typer.Typer(
     help="Opções B3 — dados EOD públicos da B3, cálculo em Python, decisão no humano.",
@@ -166,8 +176,11 @@ def build_client(*, transport: httpx.BaseTransport | None = None) -> httpx.Clien
     """Client de borda: UA de browser, timeout de leitura longo e redirects.
 
     `read=120` não é folga: o export do OI (3 MB) já estourou 60 s e até 170 s
-    sob carga (medido no B5); o retry dos módulos cobre o resto. O teste afirma o
-    timeout construído — abaixar isso é bug, não otimização.
+    sob carga (medido no B5); o retry dos módulos cobre o resto. Abaixar isso é
+    bug, não otimização. O que limita o pior caso é o prazo TOTAL por fonte
+    (`SOURCE_DEADLINE_S`, aplicado pelo `TimingTransport`): sem ele uma data de
+    OI travada custava 6 × 120 s + 14 s = 734 s (medido 05/12/2026). O transporte
+    também mede requisições por fonte e limita a 2 conexões simultâneas por host.
     """
     return httpx.Client(
         headers={
@@ -181,7 +194,8 @@ def build_client(*, transport: httpx.BaseTransport | None = None) -> httpx.Clien
             pool=CONNECT_TIMEOUT_S,
         ),
         follow_redirects=True,
-        transport=transport,
+        # Instrumentação (diagnóstico do prepare): conta requisições/tempo por fonte.
+        transport=TimingTransport(transport or httpx.HTTPTransport()),
     )
 
 
@@ -194,8 +208,13 @@ def _now() -> datetime:
     return datetime.now(_TZ)
 
 
-def _up_to_date(config: Config, fetch: FetchResult, service: QueryService) -> date | None:
-    """Sessão do lake quando o ciclo do watch não tem nada a fazer; senão `None`.
+def _shortcut_check(
+    config: Config, fetch: FetchResult, service: QueryService
+) -> tuple[date | None, str | None]:
+    """`(sessão, None)` quando o ciclo não tem nada a fazer; senão `(None, motivo)`.
+
+    O motivo vai para o `prepare_state.shortcut_miss`: é o que explica por que um
+    ciclo com COTAHIST 304 refez o caminho completo.
 
     Nada a fazer = o COTAHIST respondeu 304 **e** o lake foi construído com este
     mesmo arquivo (sha256) e o mesmo `model_version` **e** o último prepare não
@@ -203,37 +222,39 @@ def _up_to_date(config: Config, fetch: FetchResult, service: QueryService) -> da
     `metrics_underlying` já cobre a última sessão do lake.
     """
     if fetch.status != "not_modified" or fetch.sha256 is None:
-        return None
+        return None, f"cotahist_{fetch.status}"
     try:
         state = load_ingest_state(config.data_dir)
         previous = load_prepare_state(config.data_dir)
     except SourceFailure:
-        return None
-    if (
-        state.sha256 != fetch.sha256
-        or state.last_session is None
-        or state.model_version != config.model_version
-        or previous.failures
-    ):
-        return None
+        return None, "state_unreadable"
+    if state.sha256 != fetch.sha256:
+        return None, "sha256_changed"
+    if state.last_session is None:
+        return None, "no_last_session"
+    if state.model_version != config.model_version:
+        return None, "model_version_changed"
+    if previous.failures:
+        stages = ",".join(sorted({str(item.get("stage")) for item in previous.failures}))
+        return None, f"previous_failures:{stages}"
     try:
         rows = service.metrics_underlying_rows(start=state.last_session)
     except SourceFailure:
-        return None
+        return None, "metrics_unreadable"
     if not any(row.refdate >= state.last_session for row in rows):
-        return None
+        return None, "metrics_behind"
     # F15 (§9.3): sem linha de `metrics_stock` na última sessão o watch nunca
     # calcularia a sessão nova — o atalho só vale com as duas tabelas em dia.
     last_stock, _versions = metrics_stock_state(config.data_dir)
     if last_stock is None or last_stock < state.last_session:
-        return None
+        return None, "metrics_stock_behind"
     try:
         pending = service.journal.pending_predictions(state.last_session)
     except SourceFailure:
-        return None
+        return None, "journal_unreadable"
     if pending:
-        return None
-    return state.last_session
+        return None, "pending_predictions"
+    return state.last_session, None
 
 
 # --------------------------------------------------------------------------- #
@@ -277,6 +298,16 @@ def run_prepare(
     `client_factory` e `now` existem para o teste: com `httpx.MockTransport` o
     pipeline roda ponta a ponta sem rede, e o `now` injetado mantém o teste longe
     do relógio de parede na parte que pode ser determinística.
+
+    Concorrência (medição de 05/12/2026, `data/out/prepare-perf-2026-12-05.md`):
+    as fontes de rede independentes rodam em `_Job` (pool de threads) enquanto a
+    thread principal reescreve o COTAHIST e deriva legs/eventos. Earnings (só o
+    download), proventos (só a rede) e setor começam logo depois do COTAHIST 304/200;
+    rates, OI, negócios, agenda, PTAX e aluguel começam depois do calendário. A parte
+    de cada fonte que lê o lake (montar o calendário de resultados, resolver ISIN dos
+    proventos) roda na thread principal depois da reescrita. Liquidez → métricas →
+    OI tardio → stock → filtros → diário continuam em série, e as linhas do resumo
+    saem na mesma ordem de antes (a principal junta cada `_Job` na ordem antiga).
     """
     started = time.perf_counter()
     stamp = now or _now()
@@ -302,8 +333,18 @@ def run_prepare(
     liquidity_summary: dict[str, object] | None = None
     oi_map: dict[date, dict[str, int]] = {}
     oi_late_summary: dict[str, object] | None = None
+    shortcut_miss: str | None = None
 
     client = client_factory()
+    clock = StageClock()
+    pool = ThreadPoolExecutor(max_workers=NETWORK_WORKERS, thread_name_prefix="prepare-net")
+    jobs: list[_Job] = []
+
+    def submit(name: str, action: Callable[[], Any]) -> _Job:
+        job = _Job(pool, client, name, SOURCE_DEADLINE_S[name], action)
+        jobs.append(job)
+        return job
+
     try:
         # 1-2. COTAHIST: download condicional, validação e reconstrução do ano.
         fetch = fetch_cotahist(
@@ -333,65 +374,59 @@ def run_prepare(
                 config.cotahist_base_url,
                 client=client,
             )
+        clock.mark("cotahist_fetch", ok=fetch.status != "error")
         if skip_unchanged and year is None:
             check_service = QueryService(data_dir)
-            current = _up_to_date(config, fetch, check_service)
+            current, shortcut_miss = _shortcut_check(config, fetch, check_service)
+            clock.mark("shortcut_check", note=shortcut_miss)
             if current is not None:
-                lines = [
-                    f"prepare    nada novo: COTAHIST 304 e lake/métricas já em "
-                    f"{current.isoformat()} ({time.perf_counter() - started:.1f}s)"
-                ]
-                # F18.2: o OI publica depois do COTAHIST e o atalho acima é o
-                # caminho normal do ciclo — a sessão com métrica e sem OI é
-                # sondada mesmo quando não há arquivo novo.
-                oi_late_summary, late_lines = _late_open_interest(
-                    config, check_service, None, client, stamp
+                return _run_shortcut(config, check_service, current, client, stamp, started)
+            partial = _partial_session(config, fetch, shortcut_miss)
+            if partial is not None:
+                return _run_partial(
+                    config,
+                    check_service,
+                    partial,
+                    reference_year,
+                    client,
+                    stamp,
+                    started,
+                    clock,
+                    shortcut_miss,
                 )
-                lines.extend(late_lines)
-                # F18.3: a primeira carga de negócios do BDI é grande (~21
-                # sessões); no atalho ela só roda quando ainda falta sessão.
-                _trades_summary, trades_error, trades_lines = _load_trades_bdi(
-                    data_dir, check_service, None, client, quiet=True
+
+        # Fontes que não dependem do calendário do lake começam assim que o arquivo
+        # passou na validação (ou não veio): rodam junto com a reescrita do ano.
+        previous_state = load_prepare_state(data_dir)
+        ca_universe = list(previous_state.universe)
+        last_ca = (previous_state.corporate_actions or {}).get("collected_on")
+        ca_skip = not ca_universe or last_ca == stamp.date().isoformat()
+        early: dict[str, _Job] = {}
+
+        def start_early() -> None:
+            early["earnings"] = submit(
+                "earnings", lambda: _fetch_earnings(data_dir, reference_year, client)
+            )
+            # 7b. Proventos declarados (F15.3): no máximo 1× por dia de parede; falha
+            #     vai para `f15_failures` (contrato §9.1/§9.2). Universo do
+            #     `prepare_state` anterior (§3/§9.1): o deste ciclo só sai da liquidez.
+            if not ca_skip:
+                early["corporate_actions"] = submit(
+                    "corporate_actions",
+                    lambda: _collect_corporate_actions(ca_universe, client),
                 )
-                lines.extend(trades_lines)
-                _macro_summary, macro_error, macro_lines = _refresh_macro(
-                    config, check_service.lake_calendar(), client, stamp, quiet=True
-                )
-                lines.extend(macro_lines)
-                # F19.13: o mapa setorial também é atualizado no atalho "nada novo"
-                # (é o caminho normal do watch; como no OI/negócios/agenda). O pulo
-                # semanal é local — só lê `sector_refresh_state.json`.
-                _sector_summary, sector_error, sector_lines = _refresh_sector(
-                    config, client, stamp
-                )
-                lines.extend(sector_lines)
-                # F19.6: o atalho "nada novo" também avalia os filtros — sem este
-                # gancho um watch que responde 304 o dia inteiro nunca gravaria
-                # `filter_hit` (é o caminho normal, como no OI/negócios/agenda).
-                filters_summary, filters_error = _stage(
-                    "filters",
-                    lambda: _evaluate_filters(config, check_service, current),
-                )
-                if filters_error is not None:
-                    lines.append(f"filtros    FALHOU: {filters_error.error.message}")
-                else:
-                    lines.extend(_filters_line(filters_summary or {}))
-                if oi_late_summary is not None:
-                    _save_oi_late_state(data_dir, oi_late_summary)
-                _record_aux_failure(data_dir, "trades_bdi", trades_error)
-                _record_aux_failure(data_dir, "macro_refresh", macro_error)
-                _record_aux_failure(data_dir, "sector_map", sector_error)
-                return PrepareResult(
-                    exit_code=0,
-                    lines=lines,
-                )
+            early["sector"] = submit("sector", lambda: _refresh_sector(config, client, stamp))
+
         if fetch.status == "error":
+            start_early()
             failures.append(StageFailure("cotahist", fetch.error))
             lines.append(
                 f"cotahist   FALHOU ({fetch.error.code}): {fetch.error.message}"
             )
         else:
+            # Uma passada valida e conta os mercados (D3); outra parseia e grava.
             validation = validate_cotahist(fetch.path)
+            clock.mark("cotahist_validate", ok=validation.ok)
             if not validation.ok:
                 detail = "; ".join(error.message for error in validation.errors)
                 if not detail:
@@ -413,8 +448,8 @@ def run_prepare(
                     failures=failures,
                 )
 
-            # D3: contagem por mercado de TODAS as linhas 01 (inclusive as descartadas)
-            counts_by_market = _count_markets(fetch.path)
+            start_early()
+            counts_by_market = dict(validation.counts_by_market)
             by_date: Counter[date] = Counter()
             stats = write_cotahist_year(
                 _count_dates(iter_cotahist(fetch.path), by_date),
@@ -422,6 +457,7 @@ def run_prepare(
                 data_dir,
             )
             counts_by_date = dict(by_date)
+            clock.mark("cotahist_write")
             lines.append(_cotahist_line(fetch, validation, stats, counts_by_market))
 
         # 3. Calendário do lake: a sessão de referência vem daqui (P-C).
@@ -447,6 +483,22 @@ def run_prepare(
             failures.append(StageFailure("lake", exc.error))
             lake_sessions = sessions
         lake_last = lake_sessions[-1] if lake_sessions else last_session
+        clock.mark("lake_calendar")
+
+        # Fontes que dependem do calendário (todas escrevem a própria tabela).
+        rates_job = submit(
+            "rates", lambda: fetch_rates_di(last_session, client=client, data_dir=data_dir)
+        )
+        oi_job = submit(
+            "open_interest",
+            lambda: _load_open_interest(data_dir, service, sessions, client),
+        )
+        trades_job = submit(
+            "trades_bdi", lambda: _load_trades_bdi(data_dir, service, lake_sessions, client)
+        )
+        macro_job = submit("macro", lambda: _refresh_macro(config, lake_sessions, client, stamp))
+        fx_job = submit("fx", lambda: _load_fx(data_dir, lake_sessions, client))
+        lending_job = submit("lending", lambda: _load_lending(data_dir, lake_sessions, client))
 
         # 4-5. Legs e eventos de strike (B2, puros) persistidos no padrão do lake.
         legs_summary, legs_error = _stage(
@@ -457,6 +509,7 @@ def run_prepare(
             lines.append(f"legs       FALHOU: {legs_error.error.message}")
         else:
             lines.append(_legs_line(legs_summary or {}))
+        clock.mark("legs", ok=legs_error is None)
 
         events_summary, events_error = _stage(
             "strike_events", lambda: _write_strike_events(data_dir, reference_year)
@@ -466,10 +519,11 @@ def run_prepare(
             lines.append(f"eventos    FALHOU: {events_error.error.message}")
         else:
             lines.append(_events_line(events_summary or {}))
+        clock.mark("strike_events", ok=events_error is None)
 
         # 6. Curva DI da última sessão do lake (P-M: fallback e rate_source).
         try:
-            rates = fetch_rates_di(last_session, client=client, data_dir=data_dir)
+            rates = rates_job.result()
         except SourceFailure as exc:
             failures.append(StageFailure("rates", exc.error))
             lines.append(f"rates      FALHOU: {exc.message}")
@@ -487,9 +541,11 @@ def run_prepare(
                     f"rates      {rates.source_final} · {len(rates.points)} nós "
                     f"({last_session.isoformat()})"
                 )
+        clock.job(rates_job, ok=rates_summary is not None)
 
         # 7. Calendário de resultados: ITR/DFP/FCA do ano corrente E do anterior
-        #    (o DFP corrente é quase vazio; sem o anterior não há actual 31-12).
+        #    (o DFP corrente é quase vazio; sem o anterior não há actual 31-12). O
+        #    download já rodou em paralelo; a montagem lê o lake (reescrito acima).
         earnings_summary, earnings_error = _stage(
             "earnings",
             lambda: _load_earnings(
@@ -498,6 +554,7 @@ def run_prepare(
                 reference_year,
                 last_session,
                 client,
+                fetched=early["earnings"].result(),
             ),
         )
         if earnings_error is not None:
@@ -505,24 +562,21 @@ def run_prepare(
             lines.append(f"earnings   FALHOU: {earnings_error.error.message}")
         else:
             lines.append(_earnings_line(earnings_summary or {}))
+        clock.job(early["earnings"], ok=earnings_error is None)
 
-        # 7b. Proventos declarados da B3 (F15.3): no máximo 1× por dia de parede,
-        #     e falha vai para `f15_failures` — fonte nova bloqueada não pode forçar
-        #     o watch a reconstruir o ano a cada hora (contrato §9.1/§9.2).
-        #     O universo da F15 é o do `prepare_state` (contrato §3/§9.1): neste ponto
-        #     `universe` ainda é `[]` porque quem o preenche é o estágio 9 (liquidez),
-        #     mais abaixo — o `if universe:` antigo mantinha este estágio morto.
-        previous_for_ca = load_prepare_state(data_dir)
-        ca_universe = list(universe) or list(previous_for_ca.universe)
+        # 7b. Proventos: a rede já rodou; aqui resolve ISIN/ex_date pelo lake e grava.
         if ca_universe:
-            last_ca = (previous_for_ca.corporate_actions or {}).get("collected_on")
-            if last_ca == stamp.date().isoformat():
-                corporate_actions_summary = previous_for_ca.corporate_actions
+            ca_job = early.get("corporate_actions")
+            if ca_job is None:
+                corporate_actions_summary = previous_state.corporate_actions
                 lines.append("proventos  já coletados hoje (1× por dia de parede)")
+                clock.add("corporate_actions", 0.0, ok=None)
             else:
                 corporate_actions_summary, ca_error = _stage(
                     "corporate_actions",
-                    lambda: _load_corporate_actions(data_dir, ca_universe, client, stamp),
+                    lambda: _load_corporate_actions(
+                        data_dir, ca_universe, client, stamp, collected=ca_job.result()
+                    ),
                 )
                 if ca_error is not None:
                     f15_failures.append(ca_error)
@@ -533,49 +587,63 @@ def run_prepare(
                         f"proventos  {summary.get('rows', 0)} evento(s) declarado(s) · "
                         f"{summary.get('isin_unmapped', 0)} ISIN sem par · "
                         f"{len(summary.get('unknown_labels') or {})} rótulo(s) novo(s)"
+                        + (
+                            f" · {summary.get('skipped_issuers')} emissor(es) não tentados"
+                            if summary.get("skipped_issuers")
+                            else ""
+                        )
                     )
+                clock.job(ca_job, ok=ca_error is None)
 
         # 8. OI: última janela do lake que cabe na janela de 20 sessões da fonte.
-        oi_map, oi_summary, oi_error = _load_open_interest(
-            data_dir, service, sessions, client
+        oi_map, oi_summary, oi_error = _job_result(
+            oi_job, "open_interest", lambda error: ({}, {"errors": 1}, error)
         )
         if oi_error is not None:
             failures.append(oi_error)
             lines.append(f"oi         FALHOU: {oi_error.error.message}")
         else:
             lines.append(_oi_line(oi_summary or {}))
+        clock.job(oi_job, ok=oi_error is None)
 
         # 8a. Negócios do BDI sem truncamento (F18.3): tabela nova, sem métrica.
-        _trades_summary, trades_error, trades_lines = _load_trades_bdi(
-            data_dir, service, lake_sessions, client
+        _trades_summary, trades_error, trades_lines = _job_result(
+            trades_job,
+            "trades_bdi",
+            lambda error: ({}, error, [f"negócios   FALHOU: {error.error.message}"]),
         )
         if trades_error is not None:
             f15_failures.append(trades_error)
         lines.extend(trades_lines)
+        clock.job(trades_job, ok=trades_error is None)
 
         # 8a2. Agenda macro no lake (F18.4): IPCA/FOMC, no máximo 1× por dia.
-        _macro_summary, macro_error, macro_lines = _refresh_macro(
-            config, lake_sessions, client, stamp
+        _macro_summary, macro_error, macro_lines = _job_result(
+            macro_job,
+            "macro_refresh",
+            lambda error: (None, error, [f"agenda     FALHOU: {error.error.message}"]),
         )
         if macro_error is not None:
             f15_failures.append(macro_error)
         lines.extend(macro_lines)
+        clock.job(macro_job, ok=macro_error is None)
 
         # 8a3. Mapa papel→setor da B3 (F19.13): retrato semanal, 1 tentativa por dia
         #      de parede em falha. Fonte auxiliar: falha vai para `f15_failures` e o
         #      mapa anterior continua valendo (nunca derruba o prepare).
-        _sector_summary, sector_error, sector_lines = _refresh_sector(
-            config, client, stamp
+        _sector_summary, sector_error, sector_lines = _job_result(
+            early["sector"],
+            "sector_map",
+            lambda error: (None, error, [f"setor      FALHOU: {error.error.message}"]),
         )
         if sector_error is not None:
             f15_failures.append(sector_error)
         lines.extend(sector_lines)
+        clock.job(early["sector"], ok=sector_error is None)
 
         # 8b. PTAX (F15.12): uma chamada ao SGS para o intervalo do lake; falha
         #     vai para `f15_failures`, não derruba o prepare nem força o rebuild.
-        fx_summary, fx_error = _stage(
-            "fx", lambda: _load_fx(data_dir, lake_sessions, client)
-        )
+        fx_summary, fx_error = _stage("fx", fx_job.result)
         if fx_error is not None:
             f15_failures.append(fx_error)
             lines.append(f"ptax       FALHOU: {fx_error.error.message}")
@@ -586,11 +654,10 @@ def run_prepare(
                 f"{summary.get('points', 0)} ponto(s) do SGS · "
                 f"{summary.get('first')}→{summary.get('last')}"
             )
+        clock.job(fx_job, ok=fx_error is None)
 
         # 8c. Aluguel (F15.11): só as sessões da janela D-21 que faltam.
-        lending_summary, lending_error = _stage(
-            "lending", lambda: _load_lending(data_dir, lake_sessions, client)
-        )
+        lending_summary, lending_error = _stage("lending", lending_job.result)
         if lending_error is not None:
             f15_failures.append(lending_error)
             lines.append(f"aluguel    FALHOU: {lending_error.error.message}")
@@ -601,6 +668,7 @@ def run_prepare(
                 f"{summary.get('sessions', 0)} sessão(ões) · "
                 f"{summary.get('rate_rows', 0)} com taxa"
             )
+        clock.job(lending_job, ok=lending_error is None)
 
         # 9. Liquidez do papel (F0.11) + relatório com data (P-T).
         liquidity_summary, liquidity_error = _stage(
@@ -630,71 +698,15 @@ def run_prepare(
             )
             if report_path is not None:
                 lines.append(f"relatório  {report_path}")
+        clock.mark("liquidity", ok=liquidity_error is None)
 
-        # 9b. Métricas (F1) das sessões do lake que ainda não têm `metrics_*`:
-        #     sem isto o watch atualiza o bruto e a tela continua no dia anterior.
-        metrics_summary, metrics_error = _stage(
-            "metrics",
-            lambda: _run_pending_metrics(
-                config, service, lake_sessions, last_session, client
-            ),
+        # 9b-9c. Métricas, OI tardio, contexto, filtros e diário (em série).
+        tail = _derived_tail(
+            config, service, lake_sessions, last_session, lake_last, client, stamp, clock
         )
-        if metrics_error is not None:
-            failures.append(metrics_error)
-            lines.append(f"metrics    FALHOU: {metrics_error.error.message}")
-        else:
-            lines.extend(_metrics_lines(metrics_summary or {}))
-
-        # 9b2. OI tardio (F18.2): a sessão que já tem métrica e não tem OI pode
-        #      ter sido publicada no BDI depois do prepare. Uma sessão por ciclo;
-        #      falha aqui não derruba o prepare nem força o rebuild do ano.
-        oi_late_summary, late_lines = _late_open_interest(
-            config, service, lake_sessions, client, stamp
-        )
-        lines.extend(late_lines)
-
-        # 9d. Contexto do papel (F15.10): só com 9b verde. Falha de cálculo vai
-        #     para `failures` (não é fonte externa nova).
-        if metrics_error is None:
-            stock_summary, stock_error = _stage(
-                "stock_metrics",
-                lambda: _run_pending_stock_metrics(config, lake_sessions),
-            )
-            if stock_error is not None:
-                failures.append(stock_error)
-                lines.append(f"stock      FALHOU: {stock_error.error.message}")
-            else:
-                lines.extend(_stock_metrics_lines(stock_summary or {}))
-
-            # 9e. Filtros salvos (F19.6): avalia e grava `filter_hit`. Só roda com
-            #     métricas verdes; falha global do PostgreSQL vira StageFailure e
-            #     filtro individual inválido é isolado no sidecar (não derruba).
-            filters_summary, filters_error = _stage(
-                "filters", lambda: _evaluate_filters(config, service, lake_last)
-            )
-            if filters_error is not None:
-                failures.append(filters_error)
-                lines.append(f"filtros    FALHOU: {filters_error.error.message}")
-            else:
-                lines.extend(_filters_line(filters_summary or {}))
-
-        # 9c. Diário (F7): avalia no primeiro pregão posterior a `evaluate_on`.
-        #     Só roda com métricas verdes; falha global do lago não vira `void`.
-        if metrics_error is None:
-            journal_summary, journal_error = _stage(
-                "journal_eval",
-                lambda: evaluate_predictions(service, as_of=lake_last).to_dict(),
-            )
-            if journal_error is not None:
-                failures.append(journal_error)
-                lines.append(f"diário     FALHOU: {journal_error.error.message}")
-            else:
-                summary = journal_summary or {}
-                lines.append(
-                    f"diário     {summary.get('evaluated', 0)} avaliação(ões) · "
-                    f"hit {summary.get('hit', 0)} / miss {summary.get('miss', 0)} / "
-                    f"void {summary.get('void', 0)} · pending {summary.get('pending', 0)}"
-                )
+        failures.extend(tail.failures)
+        lines.extend(tail.lines)
+        oi_late_summary = tail.oi_late
 
         # 10. ingest_state + sidecar de diagnóstico (D3, último erro, RSS).
         try:
@@ -711,6 +723,7 @@ def run_prepare(
         except SourceFailure as exc:
             failures.append(StageFailure("ingest_state", exc.error))
             lines.append(f"estado     FALHOU: {exc.message}")
+        clock.mark("ingest_state")
 
         rss_mib = _rss_peak_mib()
         duration = time.perf_counter() - started
@@ -743,6 +756,9 @@ def run_prepare(
             liquidity=liquidity_summary,
             cotahist=_cotahist_summary(fetch, validation, reference_year),
             duration_seconds=round(duration, 1),
+            stages=tuple(clock.stages),
+            http=http_stats(client),
+            shortcut_miss=shortcut_miss,
         )
         try:
             save_prepare_state(data_dir, prepare_state)
@@ -765,7 +781,459 @@ def run_prepare(
             universe_count=len(universe),
         )
     finally:
+        # Retorno antecipado (arquivo inválido, lake vazio) não espera fonte lenta:
+        # os jobs que ainda não começaram são cancelados; os em voo terminam no
+        # prazo deles antes de o client fechar.
+        pool.shutdown(wait=True, cancel_futures=True)
         client.close()
+
+
+NETWORK_WORKERS = 6
+"""Threads das fontes de rede do `prepare` (I/O: o GIL é solto na espera)."""
+
+SOURCE_DEADLINE_S: dict[str, float] = {
+    "rates": 120.0,
+    "earnings": 180.0,
+    "corporate_actions": 600.0,
+    "open_interest": 300.0,
+    "oi_late": 300.0,
+    "trades_bdi": 180.0,
+    "macro": 90.0,
+    "sector": 90.0,
+    "fx": 90.0,
+    "lending": 180.0,
+}
+"""Prazo total (parede) por fonte, valendo para todas as requisições e retries dela.
+
+O `read=120` do client continua por requisição (o export do OI já levou 170 s);
+o prazo corta o pior caso de uma fonte travada: o OI ia a 6 × 120 s + 14 s = 734 s
+(medido 05/12/2026) e agora para em 300 s. Fontes de uma ou duas requisições
+pequenas ficam em 90 s; as de várias requisições (CVM: 6 zips; aluguel: até 21
+sessões × 2 tabelas; negócios: blocos de 25 MB) em 180 s; proventos (~258 chamadas
+com 1 s de intervalo ≈ 290 s no normal) em 600 s, além de desistir após 3 falhas
+seguidas (`MAX_CONSECUTIVE_FAILURES`)."""
+
+PARTIAL_REASONS = frozenset({"metrics_behind", "metrics_stock_behind", "pending_predictions"})
+"""Motivos do `shortcut_miss` em que o lake bruto está em dia (mesmo sha, mesmo modelo)
+e só falta o que vem depois dele: o ciclo roda o caminho parcial, sem reescrever o ano."""
+
+RETRYABLE_STAGES = frozenset(
+    {"rates", "open_interest", "earnings", "metrics", "stock_metrics", "filters", "journal_eval"}
+)
+"""Falhas do prepare anterior que o caminho parcial re-tenta sem reconstruir o ano.
+
+Falha em `legs`, `strike_events`, `liquidity`, `lake`, `ingest_state` ou `cotahist`
+continua forçando o caminho completo (o derivado do ano pode estar incompleto)."""
+
+
+class _Job:
+    """Uma fonte de rede rodando no pool, com prazo e tempo próprios.
+
+    `result()` devolve o valor (ou relança a exceção, como a chamada direta faria)
+    e mede quanto a thread principal esperou por ele.
+    """
+
+    def __init__(
+        self,
+        pool: ThreadPoolExecutor,
+        client: httpx.Client,
+        name: str,
+        deadline_s: float,
+        action: Callable[[], Any],
+    ) -> None:
+        self.name = name
+        self.seconds: float | None = None
+        self.waited = 0.0
+
+        def run() -> Any:
+            began = time.perf_counter()
+            try:
+                with source_deadline(client, deadline_s):
+                    return action()
+            finally:
+                self.seconds = time.perf_counter() - began
+
+        self.future: Future[Any] = pool.submit(run)
+
+    def result(self) -> Any:
+        began = time.perf_counter()
+        try:
+            return self.future.result()
+        finally:
+            self.waited += time.perf_counter() - began
+
+
+def _job_result(
+    job: _Job, stage: str, on_failure: Callable[[StageFailure], Any]
+) -> Any:
+    """Resultado de uma fonte que devolve tupla; `SourceFailure` vira a tupla de falha.
+
+    Antes, um `SourceFailure` fora do tratamento interno da fonte (ex.: leitura do
+    lake dentro de `_load_trades_bdi`) derrubava o prepare inteiro; agora vira
+    falha daquela fonte. Exceção que não é de fonte continua subindo (bug).
+    """
+    try:
+        return job.result()
+    except SourceFailure as exc:
+        return on_failure(StageFailure(stage, exc.error))
+
+
+@dataclass(slots=True)
+class _TailResult:
+    lines: list[str] = field(default_factory=list)
+    failures: list[StageFailure] = field(default_factory=list)
+    oi_late: dict[str, object] | None = None
+
+
+def _derived_tail(
+    config: Config,
+    service: QueryService,
+    lake_sessions: list[date],
+    rates_session: date,
+    lake_last: date,
+    client: httpx.Client,
+    stamp: datetime,
+    clock: StageClock,
+) -> _TailResult:
+    """9b-9c em série: métricas → OI tardio → contexto → filtros → diário.
+
+    Compartilhado pelo caminho completo e pelo parcial (mesma ordem, mesmas linhas).
+    """
+    out = _TailResult()
+    lines = out.lines
+
+    # 9b. Métricas (F1) das sessões do lake que ainda não têm `metrics_*`:
+    #     sem isto o watch atualiza o bruto e a tela continua no dia anterior.
+    metrics_summary, metrics_error = _stage(
+        "metrics",
+        lambda: _run_pending_metrics(config, service, lake_sessions, rates_session, client),
+    )
+    if metrics_error is not None:
+        out.failures.append(metrics_error)
+        lines.append(f"metrics    FALHOU: {metrics_error.error.message}")
+    else:
+        lines.extend(_metrics_lines(metrics_summary or {}))
+    clock.mark("metrics", ok=metrics_error is None)
+
+    # 9b2. OI tardio (F18.2): a sessão que já tem métrica e não tem OI pode
+    #      ter sido publicada no BDI depois do prepare. Uma sessão por ciclo;
+    #      falha aqui não derruba o prepare nem força o rebuild do ano.
+    with source_deadline(client, SOURCE_DEADLINE_S["oi_late"]):
+        out.oi_late, late_lines = _late_open_interest(
+            config, service, lake_sessions, client, stamp
+        )
+    lines.extend(late_lines)
+    clock.mark(
+        "oi_late",
+        ok=None
+        if out.oi_late is None
+        else out.oi_late.get("outcome") in ("imported", "not_published"),
+    )
+
+    if metrics_error is not None:
+        return out
+
+    # 9d. Contexto do papel (F15.10): só com 9b verde. Falha de cálculo vai
+    #     para `failures` (não é fonte externa nova).
+    stock_summary, stock_error = _stage(
+        "stock_metrics",
+        lambda: _run_pending_stock_metrics(config, lake_sessions),
+    )
+    if stock_error is not None:
+        out.failures.append(stock_error)
+        lines.append(f"stock      FALHOU: {stock_error.error.message}")
+    else:
+        lines.extend(_stock_metrics_lines(stock_summary or {}))
+    clock.mark("stock_metrics", ok=stock_error is None)
+
+    # 9e. Filtros salvos (F19.6): avalia e grava `filter_hit`. Só roda com
+    #     métricas verdes; falha global do PostgreSQL vira StageFailure e
+    #     filtro individual inválido é isolado no sidecar (não derruba).
+    filters_summary, filters_error = _stage(
+        "filters", lambda: _evaluate_filters(config, service, lake_last)
+    )
+    if filters_error is not None:
+        out.failures.append(filters_error)
+        lines.append(f"filtros    FALHOU: {filters_error.error.message}")
+    else:
+        lines.extend(_filters_line(filters_summary or {}))
+    clock.mark("filters", ok=filters_error is None)
+
+    # 9c. Diário (F7): avalia no primeiro pregão posterior a `evaluate_on`.
+    #     Só roda com métricas verdes; falha global do lago não vira `void`.
+    journal_summary, journal_error = _stage(
+        "journal_eval",
+        lambda: evaluate_predictions(service, as_of=lake_last).to_dict(),
+    )
+    if journal_error is not None:
+        out.failures.append(journal_error)
+        lines.append(f"diário     FALHOU: {journal_error.error.message}")
+    else:
+        summary = journal_summary or {}
+        lines.append(
+            f"diário     {summary.get('evaluated', 0)} avaliação(ões) · "
+            f"hit {summary.get('hit', 0)} / miss {summary.get('miss', 0)} / "
+            f"void {summary.get('void', 0)} · pending {summary.get('pending', 0)}"
+        )
+    clock.mark("journal_eval", ok=journal_error is None)
+    return out
+
+
+def _aux_refresh(
+    config: Config,
+    service: QueryService,
+    client: httpx.Client,
+    stamp: datetime,
+    clock: StageClock,
+) -> tuple[list[str], dict[str, StageFailure | None]]:
+    """Negócios, agenda e setor no ciclo que não reconstrói o ano (atalho e parcial)."""
+    data_dir = config.data_dir
+    lines: list[str] = []
+    # F18.3: a primeira carga de negócios do BDI é grande (~21 sessões); no
+    # atalho ela só roda quando ainda falta sessão.
+    with source_deadline(client, SOURCE_DEADLINE_S["trades_bdi"]):
+        try:
+            _trades, trades_error, trades_lines = _load_trades_bdi(
+                data_dir, service, None, client, quiet=True
+            )
+        except SourceFailure as exc:
+            trades_error = StageFailure("trades_bdi", exc.error)
+            trades_lines = [f"negócios   FALHOU: {exc.message}"]
+    lines.extend(trades_lines)
+    clock.mark("trades_bdi", ok=trades_error is None)
+    with source_deadline(client, SOURCE_DEADLINE_S["macro"]):
+        _macro, macro_error, macro_lines = _refresh_macro(
+            config, service.lake_calendar(), client, stamp, quiet=True
+        )
+    lines.extend(macro_lines)
+    clock.mark("macro", ok=macro_error is None)
+    # F19.13: o mapa setorial também é atualizado fora do caminho completo (é o
+    # caminho normal do watch). O pulo semanal é local — só lê o sidecar.
+    with source_deadline(client, SOURCE_DEADLINE_S["sector"]):
+        _sector, sector_error, sector_lines = _refresh_sector(config, client, stamp)
+    lines.extend(sector_lines)
+    clock.mark("sector", ok=sector_error is None)
+    return lines, {
+        "trades_bdi": trades_error,
+        "macro_refresh": macro_error,
+        "sector_map": sector_error,
+    }
+
+
+def _run_shortcut(
+    config: Config,
+    service: QueryService,
+    current: date,
+    client: httpx.Client,
+    stamp: datetime,
+    started: float,
+) -> PrepareResult:
+    """Ciclo "nada novo": só OI tardio, fontes auxiliares e filtros (sem sidecar novo)."""
+    data_dir = config.data_dir
+    clock = StageClock()
+    lines = [
+        f"prepare    nada novo: COTAHIST 304 e lake/métricas já em "
+        f"{current.isoformat()} ({time.perf_counter() - started:.1f}s)"
+    ]
+    # F18.2: o OI publica depois do COTAHIST e o atalho acima é o caminho normal
+    # do ciclo — a sessão com métrica e sem OI é sondada mesmo sem arquivo novo.
+    with source_deadline(client, SOURCE_DEADLINE_S["oi_late"]):
+        oi_late_summary, late_lines = _late_open_interest(config, service, None, client, stamp)
+    lines.extend(late_lines)
+    aux_lines, aux_errors = _aux_refresh(config, service, client, stamp, clock)
+    lines.extend(aux_lines)
+    # F19.6: o atalho também avalia os filtros — sem este gancho um watch que
+    # responde 304 o dia inteiro nunca gravaria `filter_hit`.
+    filters_summary, filters_error = _stage(
+        "filters",
+        lambda: _evaluate_filters(config, service, current),
+    )
+    if filters_error is not None:
+        lines.append(f"filtros    FALHOU: {filters_error.error.message}")
+    else:
+        lines.extend(_filters_line(filters_summary or {}))
+    if oi_late_summary is not None:
+        _save_oi_late_state(data_dir, oi_late_summary)
+    for stage, error in aux_errors.items():
+        _record_aux_failure(data_dir, stage, error)
+    return PrepareResult(exit_code=0, lines=lines)
+
+
+def _partial_session(
+    config: Config, fetch: FetchResult, miss: str | None
+) -> date | None:
+    """Última sessão do lake quando o ciclo pode rodar o caminho parcial; senão `None`.
+
+    Parcial = o COTAHIST não mudou (304, mesmo sha e modelo — `_shortcut_check` já
+    conferiu esses antes de chegar aos motivos abaixo) e o que falta é derivado
+    (métricas/contexto atrás, previsão pendente) ou fonte re-tentável que falhou.
+    """
+    if miss is None or fetch.status != "not_modified" or fetch.sha256 is None:
+        return None
+    if miss.startswith("previous_failures:"):
+        stages = {stage for stage in miss.split(":", 1)[1].split(",") if stage}
+        if not stages or not stages <= RETRYABLE_STAGES:
+            return None
+    elif miss not in PARTIAL_REASONS:
+        return None
+    try:
+        state = load_ingest_state(config.data_dir)
+    except SourceFailure:
+        return None
+    return state.last_session
+
+
+def _run_partial(
+    config: Config,
+    service: QueryService,
+    session: date,
+    reference_year: int,
+    client: httpx.Client,
+    stamp: datetime,
+    started: float,
+    clock: StageClock,
+    miss: str | None,
+) -> PrepareResult:
+    """Caminho parcial: re-tenta as fontes que falharam e calcula o derivado pendente.
+
+    Não reescreve COTAHIST, legs nem eventos (o sha do arquivo é o mesmo do lake).
+    Antes, `metrics_stock` atrás ou uma falha de rates/OI/earnings fazia o watch
+    refazer o ano inteiro a cada hora (608,8 s em 05/12/2026).
+    """
+    data_dir = config.data_dir
+    previous = load_prepare_state(data_dir)
+    failed = {str(item.get("stage")) for item in previous.failures}
+    lines: list[str] = []
+    failures: list[StageFailure] = []
+
+    sessions = service.lake_calendar(reference_year) or [session]
+    lake_sessions = service.lake_calendar() or sessions
+    last_session = sessions[-1]
+    lake_last = lake_sessions[-1]
+
+    rates_summary = previous.rates
+    if "rates" in failed:
+        try:
+            with source_deadline(client, SOURCE_DEADLINE_S["rates"]):
+                rates = fetch_rates_di(last_session, client=client, data_dir=data_dir)
+        except SourceFailure as exc:
+            failures.append(StageFailure("rates", exc.error))
+            lines.append(f"rates      FALHOU: {exc.message}")
+        else:
+            if rates.error is not None:
+                failures.append(StageFailure("rates", rates.error))
+                lines.append(f"rates      FALHOU: {rates.error.message}")
+            else:
+                rates_summary = {
+                    "refdate": last_session.isoformat(),
+                    "source": rates.source_final,
+                    "nodes": len(rates.points),
+                }
+                lines.append(
+                    f"rates      {rates.source_final} · {len(rates.points)} nós "
+                    f"({last_session.isoformat()}) — re-tentativa"
+                )
+        clock.mark("rates", ok=not any(f.stage == "rates" for f in failures))
+
+    earnings_summary = previous.earnings
+    if "earnings" in failed:
+        with source_deadline(client, SOURCE_DEADLINE_S["earnings"]):
+            summary, error = _stage(
+                "earnings",
+                lambda: _load_earnings(data_dir, service, reference_year, last_session, client),
+            )
+        if error is not None:
+            failures.append(error)
+            lines.append(f"earnings   FALHOU: {error.error.message}")
+        else:
+            earnings_summary = summary
+            lines.append(_earnings_line(summary or {}) + " — re-tentativa")
+        clock.mark("earnings", ok=error is None)
+
+    oi_summary = previous.open_interest
+    oi_date = previous.oi_date
+    liquidity_summary = previous.liquidity
+    universe = previous.universe
+    universe_session = previous.universe_session
+    if "open_interest" in failed:
+        with source_deadline(client, SOURCE_DEADLINE_S["open_interest"]):
+            try:
+                oi_map, oi_summary, oi_error = _load_open_interest(
+                    data_dir, service, sessions, client
+                )
+            except SourceFailure as exc:
+                oi_map, oi_error = {}, StageFailure("open_interest", exc.error)
+        clock.mark("open_interest", ok=oi_error is None)
+        if oi_error is not None:
+            failures.append(oi_error)
+            lines.append(f"oi         FALHOU: {oi_error.error.message}")
+        else:
+            lines.append(_oi_line(oi_summary or {}) + " — re-tentativa")
+            oi_date = max(oi_map) if oi_map else None
+            # O OI entra na liquidez (dias para liquidar): refaz o relatório.
+            summary, error = _stage(
+                "liquidity",
+                lambda: _build_and_write_liquidity(
+                    data_dir, reference_year, sessions, oi_map
+                ),
+            )
+            if error is not None:
+                failures.append(error)
+                lines.append(f"liquidez   FALHOU: {error.error.message}")
+            else:
+                liquidity_summary = summary
+                raw = (summary or {}).get("universe")
+                universe = tuple(str(item) for item in raw) if isinstance(raw, list) else ()
+                universe_session = lake_last
+                lines.append(
+                    f"liquidez   {len(universe)} papel(is) no universo · "
+                    f"OI de {(summary or {}).get('oi_date') or 'nenhuma data'}"
+                )
+            clock.mark("liquidity", ok=error is None)
+
+    tail = _derived_tail(
+        config, service, lake_sessions, last_session, lake_last, client, stamp, clock
+    )
+    failures.extend(tail.failures)
+    lines.extend(tail.lines)
+    aux_lines, aux_errors = _aux_refresh(config, service, client, stamp, clock)
+    lines.extend(aux_lines)
+
+    f15 = [item for item in previous.f15_failures if item.get("stage") not in aux_errors]
+    f15.extend(error.to_dict() for error in aux_errors.values() if error is not None)
+
+    rss_mib = _rss_peak_mib()
+    duration = time.perf_counter() - started
+    state = replace(
+        previous,
+        failures=tuple(failure.to_dict() for failure in failures),
+        last_error=failures[-1].error.to_dict() if failures else None,
+        f15_failures=tuple(f15),
+        rates=rates_summary,
+        earnings=earnings_summary,
+        open_interest=oi_summary,
+        oi_date=oi_date,
+        liquidity=liquidity_summary,
+        universe=tuple(universe),
+        universe_session=universe_session,
+        oi_late=tail.oi_late if tail.oi_late is not None else previous.oi_late,
+        rss_peak_mib=rss_mib,
+        duration_seconds=round(duration, 1),
+        stages=tuple(clock.stages),
+        http=http_stats(client),
+        shortcut_miss=miss,
+    )
+    try:
+        save_prepare_state(data_dir, state)
+    except OSError as exc:  # diagnóstico não derruba o prepare
+        lines.append(f"sidecar    não gravado ({exc}); o health fica sem contagens")
+    lines.insert(
+        0,
+        f"prepare {lake_last.isoformat()} · parcial ({miss}): COTAHIST 304, lake bruto "
+        f"em dia · {duration:.1f}s · rss pico {rss_mib:.0f} MiB · "
+        f"{len(failures)} falha(s) de fonte",
+    )
+    return PrepareResult(exit_code=0, lines=lines, failures=failures)
 
 
 def _stage(
@@ -849,50 +1317,6 @@ def _oi_line(summary: Mapping[str, object]) -> str:
 # --------------------------------------------------------------------------- #
 # Estágios do prepare
 # --------------------------------------------------------------------------- #
-
-
-def _count_markets(zip_path: Path) -> dict[str, int]:
-    """Conta as linhas `01` do zip por `tpmerc`, **sem parse** (D3).
-
-    Passada barata sobre os bytes: só o campo de mercado (3 bytes) é decodificado.
-    É a única forma de contar `017`/`021`/`030`: o parser descarta esses mercados
-    antes de entregar a linha, e mercado descartado sem contagem é silêncio
-    disfarçado (ADR-007).
-    """
-    counts: Counter[str] = Counter()
-    try:
-        with zipfile.ZipFile(zip_path) as archive:
-            member = _data_member(archive, zip_path)
-            with archive.open(member) as stream:
-                for raw in stream:
-                    if raw[:2] != b"01":
-                        continue
-                    market = raw[24:27].decode("latin-1").strip() or "?"
-                    counts[market] += 1
-    except (OSError, zipfile.BadZipFile) as exc:
-        raise SourceFailure(
-            SourceError(
-                code="bad_data",
-                message=f"não foi possível contar os mercados de {zip_path.name}: {exc}",
-                hint="o zip foi validado antes; erro aqui é I/O — rode o prepare de novo",
-            )
-        ) from exc
-    return dict(sorted(counts.items()))
-
-
-def _data_member(archive: zipfile.ZipFile, zip_path: Path) -> str:
-    """Membro de dados do zip (o COTAHIST tem um `.TXT`; o parser usa a mesma regra)."""
-    names = [name for name in archive.namelist() if not name.endswith("/")]
-    texts = [name for name in names if name.lower().endswith(".txt")]
-    if not names:
-        raise SourceFailure(
-            SourceError(
-                code="bad_data",
-                message=f"{zip_path.name} sem membro de dados",
-                hint="baixe o COTAHIST de novo (b3o prepare)",
-            )
-        )
-    return (texts or names)[0]
 
 
 def _count_dates(rows: Iterable[CotahistRow], by_date: Counter[date]) -> Iterator[CotahistRow]:
@@ -980,7 +1404,13 @@ def _write_legs(data_dir: Path, year: int) -> dict[str, object]:
 
 
 def _write_strike_events(data_dir: Path, year: int) -> dict[str, object]:
-    """Grava os eventos de ajuste de strike do ano (classificação do §6.6)."""
+    """Grava os eventos de ajuste de strike do ano (classificação do §6.6).
+
+    Lê o lake de novo (13,7 s) de propósito: alimentar legs e eventos com uma
+    leitura só deixava os dois acumuladores vivos juntos e subia o pico de RSS de
+    ~1,98 para ~2,45 GiB (medido 05/12/2026), sem ganho de parede — com a rede em
+    paralelo o caminho crítico é a coleta de proventos, não a CPU.
+    """
     target = data_dir / "strike_events" / f"year={year:04d}" / "part-0.parquet"
     events = classify_strike_events(read_cotahist_years(data_dir, [year]))
     by_kind = Counter(event.kind for event in events)
@@ -1086,9 +1516,15 @@ def _load_earnings(
     year: int,
     last_session: date,
     client: httpx.Client,
+    fetched: EarningsFetchResult | None = None,
 ) -> dict[str, object]:
-    """Baixa ITR/DFP/FCA do ano corrente **e do anterior** e grava o calendário."""
-    fetched = fetch_earnings((year, year - 1), data_dir / "cvm", client=client)
+    """Baixa ITR/DFP/FCA do ano corrente **e do anterior** e grava o calendário.
+
+    `fetched` vem pronto quando o download rodou em paralelo com a reescrita do
+    lake (ele só toca `data/cvm`); a montagem lê o lake e fica depois dela.
+    """
+    if fetched is None:
+        fetched = _fetch_earnings(data_dir, year, client)
     if fetched.failures:
         first = fetched.errors[0]
         raise SourceFailure(
@@ -1121,15 +1557,32 @@ def _load_earnings(
     }
 
 
+def _fetch_earnings(data_dir: Path, year: int, client: httpx.Client) -> EarningsFetchResult:
+    """Só a rede do calendário de resultados (cache `data/cvm`; não lê o lake)."""
+    return fetch_earnings((year, year - 1), data_dir / "cvm", client=client)
+
+
+def _collect_corporate_actions(universe: list[str], client: httpx.Client) -> CACollected:
+    """Só a rede dos proventos (pode rodar junto com a reescrita do lake)."""
+    issuers = sorted({ticker[:4] for ticker in universe if ticker != "IBOV11"})
+    return collect_corporate_actions(issuers, client=client)
+
+
 def _load_corporate_actions(
     data_dir: Path,
     universe: list[str],
     client: httpx.Client,
     stamp: datetime,
+    collected: CACollected | None = None,
 ) -> dict[str, object]:
-    """Coleta proventos declarados dos emissores do universo (F15.3)."""
-    issuers = sorted({ticker[:4] for ticker in universe if ticker != "IBOV11"})
-    result = fetch_corporate_actions(issuers, client=client, data_dir=data_dir)
+    """Coleta proventos declarados dos emissores do universo (F15.3).
+
+    A resolução de ISIN/`ex_date` lê o COTAHIST do lake: com `collected` vindo da
+    fase de rede em paralelo, esta parte roda depois da reescrita do ano.
+    """
+    if collected is None:
+        collected = _collect_corporate_actions(universe, client)
+    result = finalize_corporate_actions(collected, data_dir)
     if result.errors and not result.rows:
         first = result.errors[0]
         raise SourceFailure(
@@ -1143,6 +1596,7 @@ def _load_corporate_actions(
         "collected_on": stamp.date().isoformat(),
         "rows": len(result.rows),
         "errors": len(result.errors),
+        "skipped_issuers": result.skipped,
         "unknown_labels": result.unknown_labels,
         "isin_unmapped": result.isin_unmapped,
         "unknown_factor_convention": result.unknown_factor_convention,
@@ -1833,9 +2287,8 @@ def _build_and_write_liquidity(
     """Lê o recorte recente do lake, calcula a liquidez e escreve o relatório (P-T)."""
     window = sessions[-LIQUIDITY_SESSIONS:]
     cutoff = window[0]
-    recorte = (
-        row for row in read_cotahist_years(data_dir, [year]) if row.refdate >= cutoff
-    )
+    # Filtro no Parquet (row groups por `refdate`): 25 sessões, não o ano inteiro.
+    recorte = read_cotahist_years(data_dir, [year], start=cutoff)
     rows = build_liquidity(recorte, oi_map)
     last_session = sessions[-1]
     report = render_report(

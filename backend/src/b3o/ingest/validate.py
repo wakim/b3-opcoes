@@ -17,7 +17,8 @@ from __future__ import annotations
 import hashlib
 import logging
 import zipfile
-from dataclasses import dataclass
+from collections import Counter
+from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
 from typing import BinaryIO
@@ -98,6 +99,9 @@ class ValidationReport:
     #: `True` quando o trailer conta as linhas físicas (registros + header + trailer),
     #: convenção medida no arquivo de 2024; `False` quando conta só registros (2026).
     trailer_includes_header: bool = False
+    #: `{tpmerc: linhas}` de TODAS as linhas `01` (inclusive mercados descartados e
+    #: linhas tortas), contado na mesma passada (D3) — antes era uma 2ª leitura do zip.
+    counts_by_market: dict[str, int] = field(default_factory=dict)
 
 
 def validate_cotahist(zip_path: Path) -> ValidationReport:
@@ -159,6 +163,7 @@ def _scan(path: Path, sha256: str, stream: BinaryIO) -> ValidationReport:
     errors: list[SourceError] = []
     bad_width_count = 0
     bad_numeric_count = 0
+    markets: Counter[str] = Counter()
 
     def add_width(line_no: int, line: str) -> None:
         """Conta SEMPRE; a lista para nas 20 primeiras (D2: a contagem não mente)."""
@@ -178,6 +183,9 @@ def _scan(path: Path, sha256: str, stream: BinaryIO) -> ValidationReport:
         line_no += 1
         line = raw.rstrip(b"\r\n").decode("latin-1")
         tipreg = line[:2]
+        if raw[:2] == b"01":
+            # Mesma regra do antigo `cli._count_markets`: 3 bytes do campo, sem parse.
+            markets[raw[24:27].decode("latin-1").strip() or "?"] += 1
 
         if line_no == 1 and tipreg == HEADER_TIPREG:
             header_ok = True
@@ -268,6 +276,7 @@ def _scan(path: Path, sha256: str, stream: BinaryIO) -> ValidationReport:
         errors=tuple(errors),
         bad_width_count=bad_width_count,
         bad_numeric_count=bad_numeric_count,
+        counts_by_market=dict(sorted(markets.items())),
     )
 
 

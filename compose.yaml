@@ -254,6 +254,25 @@ services:
       - ./backend/scripts:/scripts:ro
     command: ["python", "-c", "import playwright; print('bench ok')"]
 
+  # EXPERIMENTO (fora do produto): Python 3.15 free-threaded (Dockerfile.nogil).
+  # Só roda com `--profile experiments`; não substitui `test`/`app`/`prepare`.
+  # Lê o lake oficial; o bench (`scripts/prepare_bench.py`) escreve só numa cópia em /tmp.
+  nogil:
+    image: localhost/b3o-nogil:latest
+    profiles: ["experiments"]
+    build:
+      context: .
+      dockerfile: Dockerfile.nogil
+    environment:
+      B3_DATA_DIR: /data
+      PYTHON_GIL: "0"
+      TZ: America/Sao_Paulo
+    volumes:
+      - b3o-lake:/data
+      - ./data/bench:/data/bench
+      - ./backend/src:/app/src
+      - ./backend/scripts:/app/scripts
+
 volumes:
   b3o-lake:
   b3o-node-modules:
